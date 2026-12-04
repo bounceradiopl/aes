@@ -402,7 +402,7 @@ class ProcessingWorker {
   // look at the samples it delivers (spec §5: no extra work for a station without the meter).
   void set_meter_wanted(bool wanted) { meter_wanted_.store(wanted, std::memory_order_relaxed); }
   bool meter_wanted() const { return meter_wanted_.load(std::memory_order_relaxed); }
-  // Any thread: the highest sample (linear, per side) of the last 50 ms the streams were given;
+  // Any thread: the highest sample (linear, per side) of the last two 50 ms windows the streams got;
   // nullopt unless the meter is wanted and a window was published within 200 ms (a worker that is
   // not delivering: the caller reads the station's mix instead).
   std::optional<std::array<float, 2>> output_meter() const;
@@ -558,7 +558,7 @@ class Station {
   // The peaks of the input with this delay line (its identity), if the station plays it now.
   std::optional<std::array<float, 2>> input_peak(const DelayLine* input) const;
   std::array<float, 2> mix_peak() const;
-  // The meter wall's 50 ms windows (the highest sample of the last window; reading resets nothing).
+  // The meter wall's 50 ms windows (the highest sample of the last two windows; reading resets nothing).
   std::optional<std::array<float, 2>> input_meter(const DelayLine* input) const;
   std::array<float, 2> mix_meter() const;
   uint64_t skipped_frames() const { return skipped_.load(std::memory_order_relaxed); }
@@ -603,8 +603,12 @@ class Station {
   uint32_t meter_windows_ = 0;  // 50 ms windows folded into the status accumulators
   std::array<float, kStationInputs * 2> status_input_{};  // station thread only
   std::array<float, 2> status_mix_{};
-  std::array<std::atomic<float>, kStationInputs * 2> input_meter_{};  // the last 50 ms window
+  // the meter wall's windows: the highest sample of the last two 50 ms windows (every window reaches
+  // a reader that is late by one); prev_* are the station thread's own copies of the older window
+  std::array<std::atomic<float>, kStationInputs * 2> input_meter_{};
   std::array<std::atomic<float>, 2> mix_meter_{};
+  std::array<float, kStationInputs * 2> prev_input_{};
+  std::array<float, 2> prev_mix_{};
   std::array<std::atomic<float>, kStationInputs * 2> input_peak_{};  // the last ~100 ms (status)
   std::array<std::atomic<const DelayLine*>, kStationInputs> owner_{};  // whose peaks a slot holds
   std::array<std::atomic<float>, 2> mix_peak_{};

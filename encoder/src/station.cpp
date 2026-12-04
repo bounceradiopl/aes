@@ -251,11 +251,13 @@ void Station::publish_meters() {
   const StationMixer::Peaks p = mixer_.take_peaks();
   for (int i = 0; i < kStationInputs; ++i)
     for (int s = 0; s < 2; ++s) {
-      input_meter_[i * 2 + s].store(p.input[i][s], std::memory_order_relaxed);
+      input_meter_[i * 2 + s].store(std::max(p.input[i][s], prev_input_[i * 2 + s]), std::memory_order_relaxed);
+      prev_input_[i * 2 + s] = p.input[i][s];
       status_input_[i * 2 + s] = std::max(status_input_[i * 2 + s], p.input[i][s]);
     }
   for (int s = 0; s < 2; ++s) {
-    mix_meter_[s].store(p.mix[s], std::memory_order_relaxed);
+    mix_meter_[s].store(std::max(p.mix[s], prev_mix_[s]), std::memory_order_relaxed);
+    prev_mix_[s] = p.mix[s];
     status_mix_[s] = std::max(status_mix_[s], p.mix[s]);
   }
   frames_since_peaks_ = 0;

@@ -137,8 +137,10 @@ class StationMixer {
 
 // A peak window with one writer (an audio thread) and any number of readers: add() keeps the
 // highest absolute sample per channel; every `window` frames the window is published and a new
-// one starts. last() is the newest published window, never reset by reading; it reads -120 dBFS
-// (0.0 linear) once nothing was published for `stale_ns` (a writer that stopped).
+// one starts. last() is the highest sample of the newest two published windows (so a reader that
+// reads every window, with timer jitter, never misses a peak; the cost is at most one window of
+// extra hold), never reset by reading; it reads -120 dBFS (0.0 linear) once nothing was
+// published for `stale_ns` (a writer that stopped).
 class PeakMeter {
  public:
   explicit PeakMeter(uint32_t window_frames, int64_t stale_ns = 200'000'000);
@@ -154,6 +156,7 @@ class PeakMeter {
   const int64_t stale_ns_;
   float acc_[2] = {0.0f, 0.0f};  // the writer's open window
   uint32_t count_ = 0;           // its frames so far
+  float prev_[2] = {0.0f, 0.0f};  // the window published before the newest (the writer's)
   std::atomic<float> last_[2];
   std::atomic<int64_t> published_ns_{kNever};
 };

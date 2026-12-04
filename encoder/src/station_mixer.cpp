@@ -89,8 +89,11 @@ PeakMeter::PeakMeter(uint32_t window_frames, int64_t stale_ns)
 }
 
 void PeakMeter::publish(float l, float r, int64_t now_ns) {
-  last_[0].store(l, std::memory_order_relaxed);
-  last_[1].store(r, std::memory_order_relaxed);
+  // the highest sample of this window and the one before: a reader that is a window late still sees it
+  last_[0].store(std::max(l, prev_[0]), std::memory_order_relaxed);
+  last_[1].store(std::max(r, prev_[1]), std::memory_order_relaxed);
+  prev_[0] = l;
+  prev_[1] = r;
   published_ns_.store(now_ns, std::memory_order_release);
 }
 
