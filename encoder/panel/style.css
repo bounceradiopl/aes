@@ -61,6 +61,8 @@ table.lines td.empty { color: var(--muted); font-size: 12.5px; }
 .edit-head select { width: auto; min-width: 220px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 18px 24px; align-items: start; }
 .station-grid { grid-template-columns: minmax(240px, 420px) auto; max-width: 900px; align-items: end; }
+.toggles { display: flex; flex-wrap: wrap; gap: 0 24px; }
+.card > .grid + p.hint { margin-top: 12px; }
 .blocks { display: grid; gap: 0; border-top: 1px solid var(--line-strong); }
 .blocks > .hint { padding: 12px 0; }
 .block { display: grid; gap: 12px; padding: 10px 0 18px; border-bottom: 1px solid var(--line-strong); }
@@ -124,6 +126,26 @@ details.eq-table p { margin: 8px 0 0; }
 .sdp-text { width: 100%; font-size: 11.5px; }
 .aes67-badge { margin-right: 4px; }
 
+/* ---- settings: a number with its unit ---- */
+.field-row .unit { color: var(--muted); font-size: 12px; }
+.field-row input[type=number] { max-width: 96px; }
+
+/* ---- meter wall: the public screen, one canvas per meter (meters.js) ---- */
+.meters { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+.meters .topbar { position: static; flex: none; }
+.mw-note { align-self: center; margin-right: 12px; color: var(--muted); font-size: 12px; }
+.mw-groups { flex: 1; min-height: 0; display: flex; justify-content: center; justify-content: safe center; overflow-x: auto; padding: 22px var(--gutter) 20px; }
+.mw-group { flex: 0 1 calc(var(--n) * 208px + 40px); min-width: calc(var(--n) * 64px + 40px); display: flex; flex-direction: column; min-height: 0; padding: 0 20px; border-left: 1px solid var(--line); }
+.mw-group:first-child { border-left: 0; }
+.mw-group h2 { flex: none; padding-bottom: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--line-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mw-row { flex: 1; min-height: 0; display: flex; gap: 8px; overflow-x: auto; scrollbar-width: thin; }
+.mw-meter { flex: 1 1 0; min-width: 56px; max-width: 200px; min-height: 0; display: flex; flex-direction: column; }
+.mw-meter canvas { flex: 1 1 0; min-height: 0; width: 100%; display: block; }
+.mw-name { padding-top: 6px; color: var(--ink); font-size: 12.5px; line-height: 18px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mw-state { min-height: 18px; color: var(--muted); font-size: 12px; line-height: 18px; text-align: center; white-space: nowrap; }
+/* the login card over the meters */
+.auth.over { position: fixed; inset: 0; z-index: 30; background: rgba(8, 7, 6, 0.72); }
+
 /* ---- dialogs ---- */
 dialog { width: min(620px, calc(100% - 32px)); }
 dialog#dlg-presets { width: min(760px, calc(100% - 32px)); }
@@ -142,6 +164,10 @@ dialog#dlg-presets { width: min(760px, calc(100% - 32px)); }
   .block-body { padding-left: 0; }
 }
 @media (max-width: 720px) {
+  .mw-groups { flex-direction: column; overflow-x: hidden; overflow-y: auto; padding-top: 14px; gap: 14px; }
+  .mw-group { flex: 1 0 150px; min-width: 0; padding: 0; border-left: 0; }
+  .mw-group h2 { margin-bottom: 8px; }
+  .mw-row { overflow-x: auto; }
   .input-body, .stream-body, .proc-body, .aes67-body, .station-grid, .settings-grid { grid-template-columns: 1fr; }
   .stream-body > *, .proc-body > * { grid-column: auto !important; }
   table.presets td.users, table.presets th:nth-child(3) { display: none; }

@@ -244,7 +244,7 @@
     (k.startsWith("_") || k === "password_set" || k === "license_key_set" ? undefined : v)));
 
   // ---------------------------------------------------------------- new items
-  L.newInput = () => ({ enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000 });
+  L.newInput = () => ({ enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000, meter: false });
 
   L.newStream = (codecs) => {
     const available = (codecs?.codecs || []).filter((c) => c.available);
@@ -260,7 +260,7 @@
 
   L.newAes67 = () => ({ enabled: false, name: "", address: "", ptime_us: 1000 });
 
-  L.newStation = () => ({ name: "", enabled: true, inputs: [L.newInput()], streams: [], processing: L.newProcessing(), aes67_output: L.newAes67() });
+  L.newStation = () => ({ name: "", enabled: true, meter_output: false, inputs: [L.newInput()], streams: [], processing: L.newProcessing(), aes67_output: L.newAes67() });
 
   // ---------------------------------------------------------------- AES67 output (Bounce Encoder 1.2)
   L.PTIMES = [[1000, "1 ms"], [1333, "1,333 ms"], [4000, "4 ms"]];
@@ -481,4 +481,61 @@
     const h = String(hostname || "").toLowerCase();
     return h === "localhost" || h === "[::1]" || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h);
   };
+  // ---------------------------------------------------------------- meter wall (spec §3)
+  // Ballistics and scale of one meter. Levels are dBFS; a meter's scale runs from floorRel dB
+  // under the reference up to full scale (the top).
+  L.METER = { floorRel: -50, decayDbPerS: 20 / 1.7, holdMs: 2000, clipDbfs: -0.1, clipMs: 2000 };
+
+  // Full scale on the reference scale: reference -9 gives +9.
+  L.meterTopRel = (ref) => -ref;
+
+  // Bar position 0..1 from the bottom, clamped. NaN and -Infinity give 0.
+  L.meterPos = (dbfs, ref) => {
+    const span = L.meterTopRel(ref) - L.METER.floorRel;
+    const p = (dbfs - ref - L.METER.floorRel) / span;
+    return p > 0 ? Math.min(1, p) : 0;
+  };
+
+  // Scale ticks. The top is labelled "FS"; a tick equal to the top is not repeated, and a tick
+  // above the top is not drawn.
+  L.meterTicks = (ref) => {
+    const top = L.meterTopRel(ref);
+    const span = top - L.METER.floorRel;
+    const label = (rel) => (rel > 0 ? `+${rel}` : rel === 0 ? "0" : `${MINUS}${-rel}`);
+    const ticks = [5, 0, -3, -6, -10, -15, -20, -25, -30, -40, -50]
+      .filter((rel) => rel < top)
+      .map((rel) => ({ rel, pos: (rel - L.METER.floorRel) / span, label: label(rel) }));
+    return [{ rel: top, pos: 1, label: "FS" }, ...ticks];
+  };
+
+  // Red from 0 dB (full scale on the reference scale) up, green below.
+  L.meterZone = (rel) => (rel >= 0 ? "red" : "green");
+
+  // One ballistics step. Attack is instant; the level falls 20 dB per 1.7 s. The hold keeps the
+  // highest level for holdMs, then it follows the falling level until a higher level is reached.
+  // A missing or NaN peak counts as silence; a missing, NaN or negative time step adds no fall.
+  L.meterStep = (st, peakDbfs, nowMs, dtMs) => {
+    const peak = peakDbfs >= -Infinity ? peakDbfs : -Infinity;
+    const dt = dtMs > 0 ? dtMs : 0;
+    const fall = Math.min((L.METER.decayDbPerS * dt) / 1000, 1e6); // capped: Infinity - Infinity is NaN
+    const level = Math.max(peak, st.level - fall);
+    let { hold, holdAt } = st;
+    if (level >= hold) {
+      hold = level;
+      holdAt = nowMs;
+    } else if (nowMs - holdAt >= L.METER.holdMs) {
+      hold = level;
+    }
+    const clipAt = peak >= L.METER.clipDbfs ? nowMs : st.clipAt;
+    return { level, hold, holdAt, clipAt };
+  };
+
+  // The clip lamp is lit for clipMs after the last clip: on from the clip up to, not including,
+  // clipAt + 2000 ms.
+  L.meterClip = (st, nowMs) => nowMs - st.clipAt < L.METER.clipMs;
+
+  // Which screen to show without a session: setup (no password yet, or no auth state), meters (a
+  // password and at least one meter), or login.
+  L.authScreen = (authState, layout) =>
+    !(authState && authState.password_set) ? "setup" : (layout && layout.groups && layout.groups.length ? "meters" : "login");
 })(typeof module !== "undefined" && module.exports ? module.exports : (window.EncoderLogic = {}));

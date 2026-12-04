@@ -243,6 +243,7 @@ json to_json(const EncoderConfig& c, bool api) {
   j["version"] = kEncoderConfigVersion;
   j["interface_ip"] = c.interface_ip;
   j["ptp_domain"] = c.ptp_domain;
+  j["meter_reference_dbfs"] = c.meter_reference_dbfs;
   j["http_bind"] = c.http_bind;
   j["http_port"] = c.http_port;
   if (!api) j["password_hash"] = c.password_hash;
@@ -259,7 +260,8 @@ json to_json(const EncoderConfig& c, bool api) {
                         {"sdp", in.sdp},
                         {"gain_db", in.gain_db},
                         {"delay_s", in.delay_s},
-                        {"latency_us", in.latency_us}});
+                        {"latency_us", in.latency_us},
+                        {"meter", in.meter}});
     for (const auto& s : st.streams) {
       json sj = {{"id", s.id},
                  {"enabled", s.enabled},
@@ -290,7 +292,8 @@ json to_json(const EncoderConfig& c, bool api) {
                          {{"enabled", st.aes67_output.enabled},
                           {"name", st.aes67_output.name},
                           {"address", st.aes67_output.address},
-                          {"ptime_us", st.aes67_output.ptime_us}}}});
+                          {"ptime_us", st.aes67_output.ptime_us}}},
+                        {"meter_output", st.meter_output}});
   }
   j["stations"] = std::move(stations);
   return j;
@@ -344,6 +347,7 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
     EncoderConfig c = default_encoder_config();
     read_field(j, "interface_ip", c.interface_ip, "");
     read_field(j, "ptp_domain", c.ptp_domain, "");
+    read_field(j, "meter_reference_dbfs", c.meter_reference_dbfs, "");
     read_field(j, "http_bind", c.http_bind, "");
     read_field(j, "http_port", c.http_port, "");
     read_field(j, "password_hash", c.password_hash, "");
@@ -357,6 +361,7 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
       read_field(sj, "id", st.id, sp);
       read_field(sj, "name", st.name, sp);
       read_field(sj, "enabled", st.enabled, sp);
+      read_field(sj, "meter_output", st.meter_output, sp);
       read_array(sj, "inputs", sp, kMaxInputsPerStation * kParseLimitFactor, [&](size_t k, const json& ij) {
         InputConfig in;
         const std::string ip = input_path(i, k) + ".";
@@ -366,6 +371,7 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
         read_field(ij, "gain_db", in.gain_db, ip);
         read_field(ij, "delay_s", in.delay_s, ip);
         read_field(ij, "latency_us", in.latency_us, ip);
+        read_field(ij, "meter", in.meter, ip);
         st.inputs.push_back(std::move(in));
       });
       read_array(sj, "streams", sp, kMaxStreamsPerStation * kParseLimitFactor, [&](size_t k, const json& tj) {
@@ -440,6 +446,8 @@ std::vector<EncoderConfigIssue> validate_config(const EncoderConfig& c) {
   if (!c.interface_ip.empty() && !parse_ipv4(c.interface_ip))
     add("interface_ip", "Nieprawidłowy adres karty sieciowej: „" + c.interface_ip + "”");
   if (c.ptp_domain < 0 || c.ptp_domain > 127) add("ptp_domain", "Domena PTP musi być w zakresie 0–127");
+  if (c.meter_reference_dbfs < kMinMeterReferenceDbfs || c.meter_reference_dbfs > kMaxMeterReferenceDbfs)
+    add("meter_reference_dbfs", "Poziom odniesienia mierników: od −24 do 0 dBFS");
   if (!parse_ipv4(c.http_bind)) add("http_bind", "Nieprawidłowy adres panelu: „" + c.http_bind + "”");
   const bool http_port_ok = c.http_port >= 1 && c.http_port <= 65535;
   if (!http_port_ok) add("http_port", "Port panelu musi być w zakresie 1–65535");

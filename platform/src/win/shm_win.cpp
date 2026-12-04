@@ -204,6 +204,28 @@ std::string computer_name() {
   return narrow(buf);
 }
 
+namespace {
+std::string computer_name_ex(COMPUTER_NAME_FORMAT format) {
+  DWORD n = 0;
+  GetComputerNameExW(format, nullptr, &n);  // fails with the needed size (characters, with the terminator)
+  if (n == 0) return {};
+  std::wstring buf(n, L'\0');
+  if (!GetComputerNameExW(format, buf.data(), &n)) return {};
+  buf.resize(n);
+  return narrow(buf.c_str());
+}
+}  // namespace
+
+ComputerNames computer_names() {
+  ComputerNames out;
+  const std::string netbios = computer_name_ex(ComputerNameNetBIOS);
+  out.dns_host = computer_name_ex(ComputerNameDnsHostname);
+  out.dns_domain = computer_name_ex(ComputerNameDnsDomain);
+  if (!netbios.empty()) out.bare.push_back(netbios);
+  if (!out.dns_host.empty()) out.bare.push_back(out.dns_host);
+  return out;
+}
+
 std::string executable_dir() {
   std::wstring buf(MAX_PATH, L'\0');
   for (;;) {

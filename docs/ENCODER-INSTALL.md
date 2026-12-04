@@ -1,6 +1,6 @@
 # Bounce Encoder: instalacja i konfiguracja
 
-Bounce Encoder to osobny program Windows, który odbiera strumienie **AES67**, sumuje je w sygnał stacji i wysyła do serwerów **Icecast** w wybranych kodekach (MP3, AAC-LC, HE-AAC, HE-AACv2, FLAC). Obsługuje do 16 stacji naraz. Od wersji 1.1 każda stacja może mieć własny **processing Stereo Tool** (Thimeo): kompresję, limiter, AGC i resztę toru z presetu Stereo Tool (rozdział 10). Bez processingu stacja wysyła swój miks bez zmian. Od wersji 1.2 stacja może też nadawać swój gotowy sygnał jako strumień **AES67** do sieci AoIP, np. do nadajnika FM albo kodeka linku (rozdział 11). Bounce Encoder nie wysyła metadanych ani RDS.
+Bounce Encoder to osobny program Windows, który odbiera strumienie **AES67**, sumuje je w sygnał stacji i wysyła do serwerów **Icecast** w wybranych kodekach (MP3, AAC-LC, HE-AAC, HE-AACv2, FLAC). Obsługuje do 16 stacji naraz. Od wersji 1.1 każda stacja może mieć własny **processing Stereo Tool** (Thimeo): kompresję, limiter, AGC i resztę toru z presetu Stereo Tool (rozdział 10). Bez processingu stacja wysyła swój miks bez zmian. Od wersji 1.2 stacja może też nadawać swój gotowy sygnał jako strumień **AES67** do sieci AoIP, np. do nadajnika FM albo kodeka linku (rozdział 11). Od wersji 1.3 panel ma też publiczny **ekran mierników** wybranych wejść i wyjść stacji, np. na monitor w studiu (rozdział 12). Bounce Encoder nie wysyła metadanych ani RDS.
 
 ```
 AES67 ─► wejście 1 (gain, opóźnienie) ─┐
@@ -22,7 +22,7 @@ BounceAES Master (sterownik ASIO) i Bounce Encoder to dwa niezależne programy. 
 
 - Windows 10 lub 11, **64-bit**.
 - Karta sieciowa podłączona do sieci AoIP (najlepiej osobna, w VLAN-ie AoIP), a na przełączniku IGMP snooping z querierem.
-- Zegar PTPv2 w sieci (Orban, Omnia, konsola albo BounceAES Master w roli mastera), w tej samej domenie co źródła. Bez zsynchronizowanego PTP Bounce Encoder odbiera tylko źródła, które liczą czas tym samym zegarem co on, w praktyce prawie żadne (rozdział 13).
+- Zegar PTPv2 w sieci (Orban, Omnia, konsola albo BounceAES Master w roli mastera), w tej samej domenie co źródła. Bez zsynchronizowanego PTP Bounce Encoder odbiera tylko źródła, które liczą czas tym samym zegarem co on, w praktyce prawie żadne (rozdział 14).
 - Dostęp do serwera Icecast 2.4 (albo nowszego) z hasłem źródła.
 - Dla wyjścia AES67 stacji (rozdział 11): zegar PTP zsynchronizowany co najmniej raz od startu usługi i przełącznik przenoszący multicast (IGMP snooping z querierem); odbiornik (nadajnik, kodek linku, Axia, Orban) z opóźnieniem linku co najmniej 3 × czas pakietu.
 - Dla stacji z processingiem Stereo Tool: klucz licencji Stereo Tool na każdą taką stację, około jednego rdzenia procesora i 600 MB pamięci na stację (rozdział 10).
@@ -49,7 +49,7 @@ Pliki w `C:\ProgramData\Bounce Encoder\`:
 | `public\panel.json` | adres i port panelu dla ikony w zasobniku (bez danych poufnych), zapisywany przy każdym starcie usługi |
 | `stereotool\presets\*.sts` | presety Stereo Tool wgrane w panelu albo zapisane przyciskiem „Zapisz jako preset…” (rozdział 10) |
 | `stereotool\station-<id>\` | pliki Stereo Tool jednej stacji z processingiem (`<id>` to identyfikator stacji, np. `s3`); usuwane razem ze stacją |
-| `config.json.bad` | kopia pliku, którego nie dało się w całości wczytać (rozdział 14) |
+| `config.json.bad` | kopia pliku, którego nie dało się w całości wczytać (rozdział 15) |
 | `running.marker` | znacznik pracy usługi: jest, dopóki usługa działa; usuwa go już początek zatrzymania usługi (także gdy Windows przy restarcie nie czeka na koniec zatrzymania). Zostaje po awarii albo zabiciu procesu; wtedy następny start uruchamia stacje bez processingu (rozdział 10, „Po awarii usługi”) |
 
 Ostrzeżenia i błędy trafiają też do Dziennika zdarzeń Windows (Aplikacja, źródło „Bounce Encoder”).
@@ -115,10 +115,11 @@ Podpowiedź ikony pokazuje liczbę nadających strumieni, wejść z sygnałem i 
 | Port panelu | domyślnie 8070 |
 | Domyślny klucz licencji Stereo Tool | klucz używany przez stacje z processingiem, które nie mają własnego klucza (rozdział 10). Pole jak hasło: zapisany klucz nigdy nie jest wyświetlany, puste pole oznacza „bez zmian”, **Usuń klucz** go kasuje |
 | Port bazowy interfejsu WWW Stereo Tool | domyślnie 8100. Stacja z processingiem dostaje port bazowy + swój numer (0–15), więc porty 8100–8115. Interfejs nasłuchuje zawsze tylko na `127.0.0.1`. Zmiana uruchamia od nowa Stereo Tool stacji, których port się zmienia (kilka sekund bez processingu) |
+| Poziom odniesienia mierników (0 na skali) | poziom w dBFS, który na ekranie mierników jest zerem skali: od −24 do 0, domyślnie −9 (rozdział 12) |
 
 Adres i port panelu zmieniają się po ponownym uruchomieniu usługi (`services.msc` → Bounce Encoder → Uruchom ponownie). Ikona w zasobniku i skrót *Panel Bounce Encoder* w menu Start same odczytają nowy adres (z `public\panel.json`). Link na ostatniej stronie instalatora prowadzi zawsze do `http://127.0.0.1:8070`.
 
-**Zalecenie:** ustaw adres panelu na kartę sieci administracyjnej (biurowej), a nie na kartę AoIP ani `0.0.0.0`. Panel ma logowanie, ale powinien być dostępny tylko z zaufanej sieci (rozdział 15).
+**Zalecenie:** ustaw adres panelu na kartę sieci administracyjnej (biurowej), a nie na kartę AoIP ani `0.0.0.0`. Panel ma logowanie, ale powinien być dostępny tylko z zaufanej sieci (rozdział 16).
 
 ## 5. Stacje (zakładka Stacje)
 
@@ -155,6 +156,7 @@ Każde wejście to jeden odbierany strumień AES67: L16 albo L24, 48 kHz, mono l
 | Gain wejścia | −60…+12 dB, co 0,5 dB. Zmiana jest płynna (rampa 5 ms) |
 | Opóźnienie | 0–60 s, co 0,1 s: przesuń suwak albo wpisz wartość w pole obok |
 | Opóźnienie odbioru | bufor na jitter sieci, w ms. Co najmniej ptime źródła + 1 ms (dla Orbana z ptime 1,333 ms: 2,334 ms), najwyżej 1000 ms. Domyślnie 5 ms |
+| Na ekranie mierników | pokazuje poziom wejścia (przed gainem) na publicznym ekranie mierników, bez logowania (rozdział 12) |
 
 Skąd wziąć SDP:
 - **Orban Optimod**: w ustawieniach wyjścia AES67 (przycisk pobrania SDP). Przykład jest w folderze programu: `przyklad-orban.sdp`.
@@ -308,7 +310,7 @@ Stereo Tool ma własne funkcje sieciowe: wyjście strumieniowe (Icecast/Shoutcas
 Żeby awaria wewnątrz Stereo Tool nie powtarzała się w kółko (usługa po awarii uruchamia się ponownie po 5 s), Bounce Encoder zapisuje przy starcie znacznik `C:\ProgramData\Bounce Encoder\running.marker`, który usuwa już początek zatrzymania usługi, więc zatrzymanie przerwane przez Windows przy restarcie (np. po aktualizacji) nie wyłącza processingu przy następnym starcie. Jeśli usługa przy starcie znajdzie znacznik z poprzedniego uruchomienia (awaria, zabicie procesu, wyłączenie zasilania), a wtedy działał processing, **każda stacja z processingiem startuje bez niego**: nadaje sygnał bez processingu, stan „wyłączony po awarii usługi · uruchom ponownie processing” (pełna przyczyna: „awaria przy poprzednim uruchomieniu — processing wyłączony, uruchom ponownie ręcznie”), a log ma ostrzeżenie z nazwami stacji. Processing stacji wraca po **Uruchom ponownie processing**, po zapisaniu tej stacji w panelu albo po zmianie jej ustawień processingu (preset, klucz). Przed ponownym włączeniem sprawdź log z poprzedniego uruchomienia; jeśli awaria wraca przy tym samym presecie, zgłoś go z logiem.
 
 ### Instalator bez Stereo Tool
-Repozytorium Bounce Encodera i pliki budowane na GitHubie (artefakty `BounceEncoder-setup` i `BounceEncoder-binaries`) są publiczne, więc nie zawierają niczego od Thimeo: ani `libStereoTool_64.dll`, ani noty `StereoTool-NOTICE.txt`. Z takim instalatorem processing pokazuje „brak biblioteki Stereo Tool …”, a reszta programu działa normalnie (stacje bez processingu). Instalacja takiego instalatora na miejscu wcześniejszej pełnej zostawia bibliotekę i notę na miejscu. Pełny instalator buduje się lokalnie z tych samych plików i biblioteki z SDK Thimeo (rozdział 17, „Budowanie ze źródeł”); tylko ten trafia do stacji.
+Repozytorium Bounce Encodera i pliki budowane na GitHubie (artefakty `BounceEncoder-setup` i `BounceEncoder-binaries`) są publiczne, więc nie zawierają niczego od Thimeo: ani `libStereoTool_64.dll`, ani noty `StereoTool-NOTICE.txt`. Z takim instalatorem processing pokazuje „brak biblioteki Stereo Tool …”, a reszta programu działa normalnie (stacje bez processingu). Instalacja takiego instalatora na miejscu wcześniejszej pełnej zostawia bibliotekę i notę na miejscu. Pełny instalator buduje się lokalnie z tych samych plików i biblioteki z SDK Thimeo (rozdział 18, „Budowanie ze źródeł”); tylko ten trafia do stacji.
 
 ### Stan processingu
 Stan widać w edycji stacji (pola **Stan**, **Procesor**, **Opóźnienie**, **Interfejs WWW**) i w skrócie na liście stacji. Pełna przyczyna jest w podpowiedzi i w logu.
@@ -343,7 +345,7 @@ Szacunek (1 rdzeń i około 600 MB na instancję Stereo Tool, 1 rdzeń na wejśc
 | 8 | około 18–20 rdzeni | 32 GB |
 | 16 | około 34–36 rdzeni | 32–64 GB, albo dwa komputery po 8 stacji |
 
-Jedna instancja Stereo Tool pracuje na jednym rdzeniu, więc **szybkość pojedynczego rdzenia jest ważniejsza niż liczba rdzeni**: lepiej sprawdzają się procesory z wysokim taktowaniem (np. stacjonarne). To szacunek: zużycie zależy od presetu. Przed pracą na antenie zmierz obciążenie na docelowym komputerze z docelowymi presetami i liczbą stacji (panel pokazuje CPU każdej stacji, TESTY.md) i plan zasilania ustaw na „Wysoka wydajność” (rozdział 13).
+Jedna instancja Stereo Tool pracuje na jednym rdzeniu, więc **szybkość pojedynczego rdzenia jest ważniejsza niż liczba rdzeni**: lepiej sprawdzają się procesory z wysokim taktowaniem (np. stacjonarne). To szacunek: zużycie zależy od presetu. Przed pracą na antenie zmierz obciążenie na docelowym komputerze z docelowymi presetami i liczbą stacji (panel pokazuje CPU każdej stacji, TESTY.md) i plan zasilania ustaw na „Wysoka wydajność” (rozdział 14).
 
 ### Identyfikatory stacji i porty
 - Nowa stacja zawsze dostaje nowy identyfikator (`s1`, `s2`, …), nigdy identyfikator usuniętej stacji, więc nie przejmie jej plików Stereo Tool (`stereotool\station-<id>\`, usuwane razem ze stacją).
@@ -389,7 +391,7 @@ Wyjście niesie dźwięk ze stałym opóźnieniem względem miksu stacji: opóź
 **Zalecane opóźnienie linku odbiornika (link offset): co najmniej 3 × czas pakietu**, czyli 3 ms przy 1 ms, 4 ms przy 1,333 ms i 12 ms przy 4 ms. Enkoder pracuje w Windows, a jego wątek wysyłający ma jitter większy niż sprzęt AoIP; zbyt małe opóźnienie linku w odbiorniku daje trzaski albo „spóźnione pakiety” po stronie odbiornika.
 
 ### Zegar PTP
-- Enkoder jest zawsze **slave'em PTP** (rozdział 13); wyjście używa tego samego zegara co wejścia. Nie zostaje masterem.
+- Enkoder jest zawsze **slave'em PTP** (rozdział 14); wyjście używa tego samego zegara co wejścia. Nie zostaje masterem.
 - **Zanim zegar PTP zsynchronizuje się po raz pierwszy od startu usługi, wyjście nie nadaje i nie ogłasza się** (stan „czeka na zegar PTP”). Zwykle trwa to kilka sekund po starcie.
 - **Po pierwszej synchronizacji wyjście nadaje dalej, także gdy master zniknie** (np. Orban wyłączony albo przerwa w sieci): zegar jest podtrzymywany na ostatniej częstotliwości, stan to „zegar podtrzymany (brak mastera PTP)” w kolorze ostrzeżenia, a log ma wpis. Odbiornik zsynchronizowany z innym zegarem może po dłuższym czasie odpłynąć. Po powrocie mastera wyjście wraca na jego zegar (z jednym krótkim ponownym ustawieniem, niżej).
 - **PTP wyłączony** w Ustawieniach…: wyjście nie nadaje (stan „PTP wyłączony — wyjście AES67 wymaga zegara PTP”).
@@ -416,30 +418,73 @@ Wyjście nadaje przez kartę AoIP wybraną w Ustawieniach…. **Przy włączonym
 ### Rozwiązywanie problemów
 | Objaw | Sprawdź |
 |---|---|
-| „czeka na zegar PTP”, brak pakietów | PTP musi zsynchronizować się choć raz od startu usługi: pasek stanu „PTP: zsynchronizowany”, domena PTP i karta AoIP (rozdział 13), master w sieci (Orban), zapora UDP 319/320 |
+| „czeka na zegar PTP”, brak pakietów | PTP musi zsynchronizować się choć raz od startu usługi: pasek stanu „PTP: zsynchronizowany”, domena PTP i karta AoIP (rozdział 14), master w sieci (Orban), zapora UDP 319/320 |
 | „PTP wyłączony — wyjście AES67 wymaga zegara PTP” | włącz PTP w Ustawieniach… |
 | „błąd: nie można nadawać multicastu przez kartę …” albo „nie można otworzyć gniazda nadawczego AES67” | karta AoIP w Ustawieniach… (rozłączona, zły adres); usługa ponawia sama; adres karty w Statystykach (Usługa → Karta sieciowa) |
 | Enkoder nadaje (rosną pakiety), odbiornik cichy | adres i port w SDP odbiornika (Kopiuj SDP / Pobierz SDP, albo **Dodaj źródło…** w BounceAES Master przez SAP); czas pakietu obsługiwany przez odbiornik (spróbuj 1 ms); IGMP snooping z querierem na przełączniku (multicast dociera tylko do portów, które go zażądały); zapora odbiornika; odbiornik na tej samej podsieci i karcie |
 | Odbiornik trzeszczy albo zgłasza spóźnione pakiety | opóźnienie linku odbiornika: co najmniej 3 × czas pakietu (wyżej); zegar PTP odbiornika w tej samej domenie; po utracie mastera zegar podtrzymany dryfuje względem odbiornika |
-| Rosną **Luki** | komputer nie nadąża: obciążenie procesora (najwyżej 50 %), plan zasilania „Wysoka wydajność”, ustawienia karty sieciowej (rozdział 13), liczba stacji z processingiem (rozdział 10); sprawdź też, czy stacja nie została zatrzymana |
+| Rosną **Luki** | komputer nie nadąża: obciążenie procesora (najwyżej 50 %), plan zasilania „Wysoka wydajność”, ustawienia karty sieciowej (rozdział 14), liczba stacji z processingiem (rozdział 10); sprawdź też, czy stacja nie została zatrzymana |
 | „Ten sam adres ogłasza …” | inne urządzenie (albo BounceAES Master) nadaje na tym samym adresie: zmień adres jednego z nich; enkoder sam adresu nie zmienia |
 | „zegar podtrzymany (brak mastera PTP)” | master PTP zniknął: sprawdź Orbana i sieć; wyjście nadaje dalej, wraca na zegar mastera samo |
 | Przy włączeniu processingu krótka przerwa na wyjściu | zamierzone: ponowne ustawienie (wyżej) |
 | Zapis stacji odrzucony: „pętla” albo „ten sam adres wyjścia AES67 co …” | wejście stacji odbiera wyjście tego enkodera: usuń je; dwie stacje na jednym adresie: zmień jeden adres |
 | Brak ogłoszenia SAP w odbiorniku, choć wyjście nadaje | SAP bywa niewidoczny przez przełącznik albo odbiornik go nie obsługuje: użyj SDP z przycisków; SAP idzie co 30 s |
 
-## 12. Statystyki i logi
+## 12. Ekran mierników
+
+Od wersji 1.3 panel ma **ekran mierników**: pionowe mierniki stereo (L i P) wybranych sygnałów, z nazwą pod spodem, na całą wysokość ekranu, jak mierniki konsoli. Ekran nadaje się na monitor w studiu albo w reżyserce. Pokazuje się **bez logowania**. Jest domyślnie wyłączony: dopóki nie wybierzesz żadnego miernika, panel zachowuje się jak w 1.2.
+
+### Które mierniki pokazać
+Wybór jest w edycji stacji (rozdział 5):
+- **Na ekranie mierników**: przełącznik przy każdym wejściu. Miernik pokazuje wejście przed jego gainem, czyli sygnał tak, jak przyszedł. Podpisem jest nazwa wejścia.
+- **Wyjście stacji na ekranie mierników**: przełącznik w sekcji stacji. Miernik pokazuje ten sam sygnał, który dostają strumienie Icecast i wyjście AES67 (rozdział 11), przed gainem strumienia. Gdy stacja ma processing i działa, jest to sygnał po Stereo Tool. Podpisem jest „wyjście”.
+
+Zapis stacji działa jak zwykle. Ekran pokazuje tylko włączone stacje, które mają co najmniej jeden wybrany miernik. Na ekranie stacje stoją w kolejności z panelu, a w stacji najpierw wejścia, na końcu wyjście. Stacja bez wybranych mierników nie dostaje żadnej dodatkowej pracy.
+
+### Kiedy pokazuje się ekran
+- Panel bez ważnej sesji pokazuje ekran mierników, gdy hasło jest ustawione i wybrano co najmniej jeden miernik. Przed ustawieniem pierwszego hasła zawsze jest ekran ustawienia hasła. Gdy nic nie wybrano, jest zwykłe logowanie.
+- Po wylogowaniu panel od razu przechodzi na ekran mierników.
+- Przycisk **Zaloguj** w prawym górnym rogu otwiera kartę logowania nad miernikami. **Anuluj** albo klawisz Escape wracają do mierników. Po zalogowaniu otwiera się zwykły panel.
+- Gdy sesja wygaśnie podczas pracy, panel przechodzi na ekran mierników z otwartą kartą logowania. Rozpoczęte zmiany w edytorze stacji zostają w szkicu, tak jak przy zwykłym logowaniu.
+- Gdy zmienisz wybór mierników (zapis stacji) przy otwartym ekranie, ekran sam układa się od nowa w ciągu chwili. Gdy wyłączysz ostatni miernik, ekran zmienia się na zwykłe logowanie.
+- Gdy usługa się zatrzyma albo połączenie się zerwie, na górze pojawia się napis „Ponowne łączenie…”, a ekran łączy się sam, gdy tylko może.
+
+### Jak czytać skalę
+Skala nie jest w dBFS, tylko **względem poziomu odniesienia**. Poziom odniesienia ustawia się w **Ustawienia…** (rozdział 4), w polu **Poziom odniesienia mierników (0 na skali)**: liczba całkowita od −24 do 0 dBFS, domyślnie −9 dBFS. Podpowiedź w oknie: „−9 dBFS: maksymalny dopuszczalny poziom EBU; −18 dBFS: poziom wyrównania EBU.” Zmiana działa od razu, także na otwartych ekranach.
+
+- **0 na skali to poziom odniesienia.** Wartość na skali to poziom w dBFS minus poziom odniesienia.
+- Skala zaczyna się 50 dB pod zerem, a **kończy na szczycie cyfrowym (0 dBFS)**, opisanym „FS”. Przy odniesieniu −9 dBFS szczyt cyfrowy jest więc na +9, przy −18 dBFS na +18, a przy 0 dBFS zero i FS są w tym samym miejscu.
+- Segmenty poniżej 0 są zielone. Segmenty od 0 do szczytu cyfrowego są czerwone.
+- Podziałki: +9 (FS, gdy to szczyt cyfrowy), +5, 0, −3, −6, −10, −15, −20, −25, −30, −40, −50. Podziałek powyżej szczytu cyfrowego nie ma.
+- Różowa lampka nad paskiem to przesterowanie: zapala się, gdy próbka osiągnie −0,1 dBFS lub więcej, i świeci 2 s. To jedyne miejsce, w którym ekran używa różowego koloru.
+- Jasna kreska to zatrzymany szczyt.
+- Miernik reaguje jak miernik szczytowy: rośnie natychmiast, opada o 20 dB w 1,7 s, a zatrzymany szczyt trzyma 2 s.
+- Napis „brak sygnału” pod nazwą i przygaszone paski oznaczają wejście bez pakietów albo wyłączone wejście. Podziałki zostają czytelne.
+
+### Monitor w studiu
+Przycisk **Pełny ekran** w prawym górnym rogu przełącza przeglądarkę na pełny ekran. Przy stałym monitorze otwórz adres panelu w przeglądarce w trybie kiosku (pełny ekran, bez pasków i kart; jak go włączyć, opisuje dokumentacja przeglądarki) i zostaw komputer przy monitorze włączony. Ekran sam łączy się ponownie po przerwie w usłudze. Karta przeglądarki, która jest w tle, zamyka podgląd i otwiera go z powrotem po powrocie na kartę.
+
+### Limit ekranów
+Usługa obsługuje **16 otwartych ekranów mierników naraz**. Serwer odmawia siedemnastemu ekranowi (503). Ten ekran pokazuje tylko „Ponowne łączenie…” (przeglądarka nie czyta treści odmowy) i próbuje co 10 s, aż zwolni się miejsce. Jedna przeglądarka otwiera najwyżej 6 połączeń z jednym adresem, więc nie otwieraj wielu kart z ekranem na jednym komputerze.
+
+### Jak otworzyć ekran
+Otwórz ekran pod **adresem IP** enkodera albo pod **nazwą tego komputera**, np. `http://192.168.1.20:8070` albo `http://ENKODER:8070` (także `http://localhost:8070` na samym enkoderze). Nazwa komputera to jego nazwa sieciowa, taka jak w Windows (Ustawienia → System → Informacje); dozwolone są też `ENKODER.local` i nazwa z domeną biura, np. `ENKODER.firma.local`, o ile komputer należy do tej domeny. Pod inną nazwą DNS (aliasem) panel pokazuje zwykłe logowanie zamiast mierników. To ochrona przed złośliwymi stronami WWW, które mogłyby podszyć się pod enkoder przez własną nazwę domeny.
+
+### Bezpieczeństwo
+**Ekran mierników jest publiczny w sieci lokalnej. Każdy komputer, który otworzy adres panelu, widzi nazwy stacji, nazwy wybranych wejść i ich poziomy, bez hasła.** Ekran jest tylko do odczytu i nie pokazuje adresów, portów, SDP, haseł, kluczy, nazw strumieni ani serwerów. **Nie wybieraj wejść, których nazwy są poufne** (nazwa wejścia jest podpisem miernika, więc nadaj wejściu neutralną nazwę). Panel nadal należy ustawić tylko w zaufanej sieci (rozdział 16). Dla ochrony przed złośliwymi stronami WWW ekran odpowiada tylko na adres IP albo nazwę tego komputera (także z `.local` albo z domeną komputera; część „Jak otworzyć ekran”); żądanie z inną nazwą dostaje odmowę 403.
+
+## 13. Statystyki i logi
 
 **Statystyki** (także z menu ikony w zasobniku):
 - **Zegar PTP**: stan, zegar (PTP albo własny), domena, grandmaster, odchyłka, opóźnienie ścieżki, korekta częstotliwości, utraty synchronizacji;
 - **Usługa**: wersja, czas działania, karta sieciowa, liczby stacji, wejść i strumieni;
 - **Stacje**: stan, czas działania, pominięte ramki (powinny zostać na 0);
-- **Wejścia**: pakiety, bajty, niedobory, przepełnienia (pakiety odrzucone, m.in. spoza okna czasu: bez synchronizacji PTP rosną stale, rozdział 13), błędy sekwencji, jitter, sygnał;
+- **Wejścia**: pakiety, bajty, niedobory, przepełnienia (pakiety odrzucone, m.in. spoza okna czasu: bez synchronizacji PTP rosną stale, rozdział 14), błędy sekwencji, jitter, sygnał;
 - **Strumienie**: stan, wysłane bajty, kb/s, ponowienia, odrzucone dane, ramki odrzucone w kolejce kodera („Ramki: kolejka”) i przez resampler („Ramki: resampler”: błąd albo brak miejsca przy przeliczaniu częstotliwości, powinny zostać na 0), czas obecnego połączenia z serwerem („Połączony”: liczony od nowa po każdym ponownym połączeniu).
 
 **Logi**: ostatnie 500 wpisów usługi, najnowsze na górze. Pełny log jest w `C:\ProgramData\Bounce Encoder\logs\bounce-encoder.log` (tylko dla administratorów).
 
-## 13. PTP, sieć i strojenie Windows
+## 14. PTP, sieć i strojenie Windows
 
 - Bounce Encoder jest zawsze **PTP slave**: podąża za grandmasterem w wybranej domenie i nigdy nie nadaje zegara. Pasek stanu na dole panelu pokazuje „PTP: zsynchronizowany”, „synchronizacja…” albo „zegar własny”.
 - **Bez synchronizacji PTP odbiór zwykle nie działa.** Bez mastera (albo zanim zegar się zsynchronizuje) program liczy czas mediów z własnego zegara komputera (czas systemowy w skali TAI, „zegar własny”). Pakiety AES67 niosą znaczniki czasu na zegarze nadawcy, a wejście przyjmuje tylko pakiety, których czas wypada w oknie od „teraz − opóźnienie odbioru” do „teraz + 0,5 s”. Nadawca na innym zegarze (urządzenie zsynchronizowane z grandmasterem, którego Bounce Encoder nie widzi, albo z własnym zegarem) jest więc odrzucany w całości: w Statystykach rosną **Przepełnienia**, wejście ma stan „brak sygnału”, a stacja nadaje ciszę.
@@ -450,17 +495,19 @@ Wyjście nadaje przez kartę AoIP wybraną w Ustawieniach…. **Przy włączonym
 - Karta sieciowa AoIP (Menedżer urządzeń → Właściwości → Zaawansowane): *Interrupt Moderation*, *Energy Efficient Ethernet* i *Flow Control* wyłączone; w zarządzaniu energią odznacz „Zezwalaj komputerowi na wyłączanie tego urządzenia”. Plan zasilania: „Wysoka wydajność”.
 - Wyłącz Wi-Fi i inne karty w tej samej podsieci co AoIP.
 
-## 14. Diagnostyka
+## 15. Diagnostyka
 
 | Objaw | Sprawdź |
 |---|---|
 | Ikona czerwona, panel się nie otwiera | `services.msc` → Bounce Encoder → Uruchom; log `C:\ProgramData\Bounce Encoder\logs\bounce-encoder.log`; Dziennik zdarzeń (Aplikacja, źródło „Bounce Encoder”) |
 | Ikona żółta | panel → Stacje: który strumień nie nadaje albo które wejście nie ma sygnału |
-| Wejście „brak sygnału” | czy źródło nadaje; SDP (adres, port); wybrana karta sieciowa AoIP (Ustawienia…); IGMP na przełączniku; zapora. Jeśli w Statystykach rosną **Przepełnienia** (pakiety przychodzą, ale są odrzucane): PTP niezsynchronizowany, więc czas źródła i Bounce Encodera się nie zgadza (rozdział 13): domena PTP, karta AoIP, w32time zajmujący porty 319/320, zapora |
+| Ekran mierników się nie pokazuje (jest logowanie) | hasło musi być ustawione i co najmniej jeden miernik wybrany: przełączniki „Na ekranie mierników” i „Wyjście stacji na ekranie mierników” w edycji stacji, stacja włączona; panel musi być otwarty pod adresem IP albo nazwą sieciową komputera enkodera (też z `.local` albo z domeną komputera), a nie pod aliasem DNS (rozdział 12) |
+| Ekran mierników pokazuje „Ponowne łączenie…” | usługa się zatrzymała albo zerwano połączenie z komputerem enkodera; może też być otwartych już 16 ekranów, a siedemnasty czeka (rozdział 12) |
+| Wejście „brak sygnału” | czy źródło nadaje; SDP (adres, port); wybrana karta sieciowa AoIP (Ustawienia…); IGMP na przełączniku; zapora. Jeśli w Statystykach rosną **Przepełnienia** (pakiety przychodzą, ale są odrzucane): PTP niezsynchronizowany, więc czas źródła i Bounce Encodera się nie zgadza (rozdział 14): domena PTP, karta AoIP, w32time zajmujący porty 319/320, zapora |
 | Wejście z błędem „nieprawidłowy SDP” | SDP musi opisywać L16/L24, 48 kHz, 1–2 kanały, adres multicast; wklej cały plik |
 | Wejście z błędem „dołączenie do grupy …” albo „gniazdo odbiorcze: …” | karta sieciowa AoIP (Ustawienia…) jest rozłączona albo ma inny adres; usługa ponawia próbę sama |
-| Trzaski, rośnie licznik niedoborów | zwiększ opóźnienie odbioru wejścia; ustawienia karty sieciowej (rozdział 13) |
-| PTP „zegar własny”, choć master jest w sieci | domena PTP (ta sama co w grandmasterze), karta AoIP (Ustawienia…), w32time zajmujący porty 319/320 (rozdział 13), zapora (UDP 319/320) |
+| Trzaski, rośnie licznik niedoborów | zwiększ opóźnienie odbioru wejścia; ustawienia karty sieciowej (rozdział 14) |
+| PTP „zegar własny”, choć master jest w sieci | domena PTP (ta sama co w grandmasterze), karta AoIP (Ustawienia…), w32time zajmujący porty 319/320 (rozdział 14), zapora (UDP 319/320) |
 | Strumień z komunikatem błędu | tabela w rozdziale 9 |
 | Wyjście AES67 nie nadaje, odbiornik cichy, rosną „Luki”, konflikt adresu | tabela „Rozwiązywanie problemów” w rozdziale 11 |
 | AAC niedostępny | brak `libfdk-aac-2.dll` w folderze programu: zainstaluj ponownie |
@@ -481,9 +528,10 @@ Windows czeka na zatrzymanie usługi do 10 s. Jeśli przy zatrzymaniu pojawia si
 
 Przy zatrzymaniu usługi ze stacjami z processingiem log ma wpis „Processing: instancje Stereo Tool (N) nie są usuwane przy zatrzymaniu usługi; pamięć zwalnia zakończenie procesu”. To zamierzone: usuwanie instancji Stereo Tool trwa około sekundy każda, a zakończenie procesu i tak zwalnia ich pamięć, więc usługa zatrzymuje się szybko. Wpis „Stereo Tool nie zakończył pracy w ciągu … s” znaczy, że Stereo Tool zawiesił się w wywołaniu (dołącz log do zgłoszenia) albo że stacja przy zatrzymaniu wciąż czekała na uruchomienie swojego Stereo Tool: uruchomienia idą jedno po drugim, około 1 s każde, więc zatrzymanie usługi zaraz po jej starcie z wieloma stacjami z processingiem też może go dać. Wtedy usługa kończy proces od razu, bez sprzątania pamięci (wpis „wątki Stereo Tool, które nie zakończyły pracy: N — proces kończy się natychmiast …”; pamięć zwalnia system), a zatrzymanie usługi jest zgłaszane normalnie.
 
-## 15. Znane ograniczenia
+## 16. Znane ograniczenia
 
 - **Panel tylko w zaufanej sieci.** Biblioteka HTTP panelu czyta bardzo długie pierwsze wiersze żądań w całości, zanim sprawdzi logowanie. Komputer z dostępem do portu panelu może w ten sposób zająć dużo pamięci usługi. Ustaw adres panelu na kartę sieci administracyjnej albo `127.0.0.1` (rozdział 4) i nie wystawiaj portu 8070 do internetu (z zewnątrz tylko przez odwrotne proxy z HTTPS i własnym uwierzytelnieniem). Poprawka przyjdzie z aktualizacją biblioteki, wspólną dla BounceAES Master i Bounce Encoder.
+- **Ekran mierników jest publiczny w sieci lokalnej** (rozdział 12): pokazuje nazwy stacji i wybranych wejść oraz poziomy każdemu, kto otworzy adres panelu. Naraz działa najwyżej 16 ekranów. Ekran otwiera się tylko pod adresem IP albo nazwą sieciową tego komputera (także z `.local` albo z domeną komputera); pod aliasem DNS jest zwykłe logowanie.
 - Panel obsługuje jedno żądanie na połączenie (zabezpieczenie przed przemycaniem żądań); dla panelu nie ma to odczuwalnego kosztu.
 - Brak TLS do Icecasta, brak metadanych ICY (tytułów) i RDS: to robią inne systemy.
 - Stereo Tool: tylko processing audio stacji (bez wyjścia FM/MPX, RDS, UECP i okna Stereo Tool), tylko wersja 11.07 dołączona do pełnego instalatora (rozdział 10), tylko na stacji (nie na pojedynczym strumieniu). Interfejs WWW Stereo Tool działa tylko na komputerze enkodera (rozdział 10). Po awarii Stereo Tool trzeba uruchomić ponownie usługę.
@@ -491,7 +539,7 @@ Przy zatrzymaniu usługi ze stacjami z processingiem log ma wpis „Processing: 
 - Adres i port panelu zmieniają się dopiero po restarcie usługi.
 - Brak kodeka AAC (pliku `libfdk-aac-2.dll`) wyłącza tylko strumienie AAC (rozdział 8).
 
-## 16. Licencje kodeków i Stereo Tool
+## 17. Licencje kodeków i Stereo Tool
 
 Bounce Encoder jest na licencji GPL-3.0-or-later. Kodeki MP3 i AAC oraz Stereo Tool to osobne biblioteki ładowane w czasie pracy; libogg, libFLAC i libsamplerate są wkompilowane w program:
 
@@ -509,9 +557,11 @@ Licencja FDK AAC nie jest zgodna z GPL, dlatego licencja Bounce Encoder ma dodat
 
 Pełne teksty licencji i nota Stereo Tool (`StereoTool-NOTICE.txt`, tylko z pełnym instalatorem) są w folderze programu (`licencje\`), zasady w pliku `LICENCJE.md`.
 
-## 17. Aktualizacja, odinstalowanie, podpisywanie
+## 18. Aktualizacja, odinstalowanie, podpisywanie
 
 **Aktualizacja:** uruchom nowy instalator. Zatrzyma usługę i ikonę, wymieni pliki i uruchomi usługę ponownie. Konfiguracja zostaje.
+
+**Co nowego w 1.3.0:** **ekran mierników** (rozdział 12): pionowe mierniki stereo wybranych wejść i wyjść stacji na całą wysokość ekranu, widoczne bez logowania, np. na monitorze w studiu. Mierniki wybiera się przełącznikami w edycji stacji („Na ekranie mierników” przy wejściu, „Wyjście stacji na ekranie mierników” przy stacji). Zero skali to **poziom odniesienia** z Ustawień… (domyślnie −9 dBFS, od −24 do 0), czerwone segmenty są nad zerem, a szczyt cyfrowy jest na górze. Przycisk **Zaloguj** otwiera zwykłe logowanie nad miernikami. Ekran jest domyślnie wyłączony, a stacje i panel bez wybranych mierników działają jak w 1.2. Uwaga: ekran widzą wszystkie komputery w sieci lokalnej, więc nie wybieraj wejść o poufnych nazwach. Rozdziały od Statystyk w górę mają numery o jeden większe niż w 1.2.
 
 **Co nowego w 1.2.0:** **wyjście AES67 stacji** (rozdział 11): każda stacja może nadawać swój gotowy sygnał (ten sam co strumienie Icecast, po Stereo Tool tylko gdy stacja ma processing) jako strumień AES67 L24 48 kHz stereo na adres `239.69.110.N`, z ogłoszeniem SAP i SDP do skopiowania lub pobrania, do nadajnika FM albo kodeka linku. Enkoder zostaje slave'em PTP: czeka na pierwszą synchronizację, a po niej nadaje dalej na podtrzymanym zegarze. Konflikt adresu jest ostrzeżeniem, adres nigdy nie zmienia się sam. Wyjście jest domyślnie wyłączone, a stacje bez niego działają jak w 1.1. Rozdziały od Statystyk w górę mają numery o jeden większe niż w 1.1. Instalator pokazuje polskie litery poprawnie (wcześniej wersja zbudowana na Windows mogła wyświetlać „krzaczki”).
 

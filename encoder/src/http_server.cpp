@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -37,8 +38,11 @@ using json = nlohmann::ordered_json;
 // Not "bam_session" (BounceAES Master): browsers keep cookies per host, not per port, and both
 // panels run on the same computer.
 constexpr const char* kCookie = "bounce_encoder_session";
-constexpr int kHttpThreads = 32;  // every open panel tab holds one thread for its live feed
+constexpr int kHttpThreads = 48;  // every open panel tab and every meter feed (at most 16) holds one thread
 constexpr int64_t kLiveIntervalNs = 200'000'000;
+constexpr int kMaxMeterFeeds = 16;
+constexpr int64_t kMeterIntervalNs = 50'000'000;     // one levels event per feed every 50 ms
+constexpr int64_t kMeterCacheNs = 40'000'000;        // the levels the feeds share are read from the engine this often
 
 using http::is_local;  // the address and a loopback Host (bam/http/guard.hpp)
 using http::is_local_address;
@@ -67,6 +71,92 @@ int64_t now_ns() { return platform::monotonic_ns() + g_clock_offset_ns.load(); }
 double round1(double v) { return std::round(v * 10.0) / 10.0; }
 
 json peaks(const float (&p)[2]) { return json::array({round1(p[0]), round1(p[1])}); }
+
+constexpr const char* kMeterHostRefusal = "Ekran mierników jest dostępny tylko pod adresem IP albo nazwą tego komputera";
+
+bool all_digits(const std::string& s, size_t max_len) {
+  return !s.empty() && s.size() <= max_len && s.find_first_not_of("0123456789") == std::string::npos;
+}
+
+// A dotted-decimal IPv4 literal: four parts of 1-3 digits, each 0-255.
+bool is_ipv4_literal(const std::string& s) {
+  int parts = 0;
+  size_t start = 0;
+  while (true) {
+    const size_t dot = s.find('.', start);
+    const std::string part = s.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+    if (!all_digits(part, 3) || std::stoi(part) > 255) return false;
+    ++parts;
+    if (dot == std::string::npos) break;
+    start = dot + 1;
+  }
+  return parts == 4;
+}
+
+std::string lower_ascii(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+// The Host names of this computer that the meter routes accept (ruling R12), lower-case: its bare
+// names, "<DNS host name>.local" and "<DNS host name>.<its own DNS domain>" (when it has one).
+// Collected once at server start. No other suffix: "<name>.evil.example" must not pass.
+std::set<std::string> own_host_names() {
+  const platform::ComputerNames n = platform::computer_names();
+  std::set<std::string> out;
+  for (const std::string& b : n.bare)
+    if (!b.empty()) out.insert(lower_ascii(b));
+  if (!n.dns_host.empty()) {
+    out.insert(lower_ascii(n.dns_host) + ".local");
+    if (!n.dns_domain.empty()) out.insert(lower_ascii(n.dns_host) + "." + lower_ascii(n.dns_domain));
+  }
+  return out;
+}
+
+// May the meter routes answer this request? Only when the Host header (port stripped, lower-cased)
+// is an IPv4 literal, a bracketed IPv6 literal, "localhost" or exactly one of `own_names`. Any other
+// name is one a web page could point at the encoder (DNS rebinding, rulings R11 and R12). A
+// missing, empty or repeated Host is refused.
+bool is_meter_host(const httplib::Request& req, const std::set<std::string>& own_names) {
+  if (req.get_header_value_count("Host") != 1) return false;
+  std::string host = lower_ascii(req.get_header_value("Host"));
+
+  if (!host.empty() && host[0] == '[') {  // [IPv6] or [IPv6]:port
+    const size_t close = host.find(']');
+    if (close == std::string::npos) return false;
+    const std::string rest = host.substr(close + 1);
+    if (!rest.empty() && !(rest[0] == ':' && all_digits(rest.substr(1), 5))) return false;
+    const std::string addr = host.substr(1, close - 1);
+    return addr.find(':') != std::string::npos && addr.find_first_not_of("0123456789abcdef:.") == std::string::npos;
+  }
+
+  const size_t colon = host.find(':');
+  if (colon != std::string::npos) {
+    if (!all_digits(host.substr(colon + 1), 5)) return false;
+    host.resize(colon);
+  }
+  if (host.empty()) return false;
+  return host == "localhost" || is_ipv4_literal(host) || own_names.count(host) > 0;
+}
+
+// The meter wall layout as the public route shows it: names and opaque keys, nothing else (spec §6).
+json meter_layout_json(const MeterLayout& l) {
+  json groups = json::array();
+  for (const MeterGroup& g : l.groups) {
+    json meters = json::array();
+    for (const MeterInfo& m : g.meters)
+      meters.push_back({{"key", m.key}, {"label", m.label}, {"kind", m.output ? "output" : "input"}});
+    groups.push_back({{"station", g.station}, {"meters", std::move(meters)}});
+  }
+  return {{"version", l.version}, {"reference_dbfs", l.reference_dbfs}, {"groups", std::move(groups)}};
+}
+
+// {"s0i0": [left dBFS, right dBFS, signal 0/1], ...}
+json meter_levels_json(const MeterLevels& l) {
+  json m = json::object();
+  for (const MeterLevel& v : l.levels) m[v.key] = json::array({round1(v.peak_db[0]), round1(v.peak_db[1]), v.signal ? 1 : 0});
+  return m;
+}
 
 int64_t uptime_s(int64_t started_ns, int64_t now_ns) { return started_ns > 0 ? (now_ns - started_ns) / 1'000'000'000 : 0; }
 
@@ -567,6 +657,17 @@ struct EncoderHttpServer::Impl {
   std::mutex change_mutex;  // one configuration change (build, validate, save, apply) at a time
   std::thread thread;
   std::atomic<bool> stopping{false};
+  std::atomic<int> meter_feeds{0};  // open public meter feeds (kMaxMeterFeeds)
+  const std::set<std::string> own_names = own_host_names();  // Host names the meter routes accept besides IPs and localhost
+  // The levels every meter feed sends: read from the engine at most every kMeterCacheNs, so 16
+  // feeds do not take the engine lock 320 times a second.
+  struct MeterSnapshot {
+    uint64_t version = 0;
+    std::string levels_event;  // the complete "event: levels" text
+  };
+  std::mutex meter_mutex;
+  std::shared_ptr<const MeterSnapshot> meter_snapshot_;
+  int64_t meter_read_ns = 0;
   std::atomic<bool> listen_returned{false};  // the listen thread is past listen_after_bind()
   uint16_t port = 0;
 
@@ -741,6 +842,34 @@ struct EncoderHttpServer::Impl {
     }
     return PasswordResult::Saved;
   }
+
+  // Version 0 and no meters until a panel password is set, as /api/meters shows (the panel then
+  // shows the password setup). `fresh`: read now (a feed is opening and needs the current version).
+  std::shared_ptr<const MeterSnapshot> meter_snapshot(bool fresh) {
+    std::lock_guard lock(meter_mutex);
+    const int64_t t = platform::monotonic_ns();
+    if (fresh || !meter_snapshot_ || t - meter_read_ns >= kMeterCacheNs) {
+      auto snap = std::make_shared<MeterSnapshot>();
+      json m = json::object();
+      if (!engine.config().password_hash.empty()) {
+        const MeterLevels l = engine.meter_levels();
+        snap->version = l.version;
+        m = meter_levels_json(l);
+      }
+      snap->levels_event = "event: levels\ndata: " + json{{"v", snap->version}, {"m", std::move(m)}}.dump() + "\n\n";
+      meter_snapshot_ = std::move(snap);
+      meter_read_ns = t;
+    }
+    return meter_snapshot_;
+  }
+
+  // One open meter feed. The count goes down when this is destroyed: with the response, however the
+  // feed ended (client gone, layout change, server stop).
+  struct MeterSlot {
+    std::atomic<int>& count;
+    explicit MeterSlot(std::atomic<int>& c) : count(c) {}
+    ~MeterSlot() { count.fetch_sub(1); }
+  };
 
   using Access = http::Access;
   static constexpr Access kPublic = Access::Public;
@@ -1106,6 +1235,46 @@ struct EncoderHttpServer::Impl {
         const std::string msg = "event: status\ndata: " + status_json(engine.status()).dump() + "\n\n";
         if (!sink.write(msg.data(), msg.size())) return false;
         platform::sleep_ns(kLiveIntervalNs);
+        return !stopping.load();
+      });
+    });
+
+    // ---- the meter wall (public, read only; spec §6) ----
+    get("/api/meters", kPublic, [this](const httplib::Request& req, httplib::Response& res) {
+      if (!is_meter_host(req, own_names)) return send_error(res, 403, kMeterHostRefusal);
+      MeterLayout layout;
+      if (engine.config().password_hash.empty()) {
+        layout.reference_dbfs = engine.config().meter_reference_dbfs;  // version 0, no groups
+      } else {
+        layout = engine.meter_layout();
+      }
+      res.set_header("Cache-Control", "no-store");
+      send_json(res, meter_layout_json(layout));
+    });
+
+    // Server-sent events: levels every 50 ms. No session. When the layout changes the feed sends a
+    // layout event and ends (the panel fetches the layout again). At most kMaxMeterFeeds at once.
+    get("/api/meters/live", kPublic, [this](const httplib::Request& req, httplib::Response& res) {
+      if (!is_meter_host(req, own_names)) return send_error(res, 403, kMeterHostRefusal);  // before a slot is taken
+      if (meter_feeds.fetch_add(1) >= kMaxMeterFeeds) {
+        meter_feeds.fetch_sub(1);
+        return send_error(res, 503, "Za dużo otwartych ekranów mierników (16)");
+      }
+      auto slot = std::make_shared<MeterSlot>(meter_feeds);
+      const uint64_t start_version = meter_snapshot(true)->version;
+      res.set_header("Cache-Control", "no-store");
+      res.set_header("X-Accel-Buffering", "no");
+      res.set_chunked_content_provider("text/event-stream", [this, slot, start_version](size_t, httplib::DataSink& sink) {
+        if (stopping) return false;
+        const auto snap = meter_snapshot(false);
+        if (snap->version != start_version) {
+          const std::string msg = "event: layout\ndata: " + json{{"v", snap->version}}.dump() + "\n\n";
+          sink.write(msg.data(), msg.size());
+          sink.done();  // the terminating chunk: the response ends cleanly (no browser error)
+          return true;  // httplib stops writing once the sink is done
+        }
+        if (!sink.write(snap->levels_event.data(), snap->levels_event.size())) return false;
+        platform::sleep_ns(kMeterIntervalNs);
         return !stopping.load();
       });
     });

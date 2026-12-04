@@ -352,6 +352,60 @@ TEST_CASE("station mixer reports peaks per input and for the mix") {
   CHECK(cleared.mix[1] == 0.0f);
 }
 
+TEST_CASE("encoder dsp: peak meter windows are published, read without reset, and go stale") {
+  be::PeakMeter m(480, 1'000'000);  // window 480 frames, stale after 1 ms
+  std::vector<float> buf(960, 0.0f);
+  buf[2 * 100] = -0.5f;      // L
+  buf[2 * 300 + 1] = 0.25f;  // R
+  m.add(buf.data(), 470, 0);
+  CHECK(m.last(0)[0] == 0.0f);  // nothing published before a full window
+  CHECK_FALSE(m.fresh(0));
+  m.add(buf.data() + 940, 10, 0);
+  CHECK(m.fresh(10));
+  auto a = m.last(10);
+  CHECK(a[0] == doctest::Approx(0.5f));
+  CHECK(a[1] == doctest::Approx(0.25f));
+  CHECK(m.last(10)[0] == doctest::Approx(0.5f));  // reading does not reset
+  CHECK(m.last(2'000'000)[0] == 0.0f);            // stale
+  CHECK(m.fresh(1'000'000));                      // exactly stale_ns after the window: still fresh
+  CHECK_FALSE(m.fresh(2'000'000));
+
+  // the next window starts empty; the loud one is still read until a second quiet window follows
+  // (every window reaches a reader that reads slower than the windows come)
+  std::vector<float> quiet(960, 0.0f);
+  m.add(quiet.data(), 480, 100);
+  CHECK(m.last(110)[0] == doctest::Approx(0.5f));
+  m.add(quiet.data(), 480, 150);
+  CHECK(m.last(160)[0] == 0.0f);
+  CHECK(m.last(160)[1] == 0.0f);
+  // a block that spans windows publishes each one
+  buf.assign(1920, 0.0f);
+  buf[2 * 500] = 0.75f;  // second window of the block
+  m.add(buf.data(), 960, 200);
+  CHECK(m.last(210)[0] == doctest::Approx(0.75f));
+  // publish() for a writer with its own peaks
+  m.publish(0.1f, 0.2f, 300);
+  CHECK(m.last(310)[1] == doctest::Approx(0.2f));
+}
+
+TEST_CASE("encoder dsp: a peak meter read after a loud window and a quiet one still sees the loud one") {
+  be::PeakMeter m(480, 1'000'000);
+  std::vector<float> loud(960, 0.0f), quiet(960, 0.0f);
+  loud[2 * 10] = 0.9f;  // L, one short over inside the window
+  m.add(loud.data(), 480, 0);
+  m.add(quiet.data(), 480, 50);  // the reader was late: two windows were published since its last read
+  CHECK(m.last(60)[0] == doctest::Approx(0.9f));
+  CHECK(m.last(60)[1] == 0.0f);
+  m.add(quiet.data(), 480, 100);  // a third window: the loud one is now two windows old
+  CHECK(m.last(110)[0] == 0.0f);
+  // publish() (the station's path) follows the same rule
+  be::PeakMeter p(480, 1'000'000);
+  p.publish(0.8f, 0.1f, 0);
+  p.publish(0.0f, 0.0f, 50);
+  CHECK(p.last(60)[0] == doctest::Approx(0.8f));
+  CHECK(p.last(60)[1] == doctest::Approx(0.1f));
+}
+
 TEST_CASE("stream conditioner keeps a 1 kHz sine's level at every stream rate") {
   for (uint32_t rate : {48000u, 44100u, 32000u, 24000u, 22050u}) {
     CAPTURE(rate);

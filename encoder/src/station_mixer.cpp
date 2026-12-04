@@ -82,4 +82,51 @@ StationMixer::Peaks StationMixer::take_peaks() {
   return p;
 }
 
+PeakMeter::PeakMeter(uint32_t window_frames, int64_t stale_ns)
+    : window_(window_frames == 0 ? 1 : window_frames), stale_ns_(stale_ns) {
+  last_[0].store(0.0f, std::memory_order_relaxed);
+  last_[1].store(0.0f, std::memory_order_relaxed);
+}
+
+void PeakMeter::publish(float l, float r, int64_t now_ns) {
+  // the highest sample of this window and the one before: a reader that is a window late still sees it
+  last_[0].store(std::max(l, prev_[0]), std::memory_order_relaxed);
+  last_[1].store(std::max(r, prev_[1]), std::memory_order_relaxed);
+  prev_[0] = l;
+  prev_[1] = r;
+  published_ns_.store(now_ns, std::memory_order_release);
+}
+
+void PeakMeter::add(const float* stereo, size_t frames, int64_t now_ns) {
+  size_t done = 0;
+  while (done < frames) {
+    const size_t n = std::min<size_t>(frames - done, window_ - count_);
+    float l = acc_[0], r = acc_[1];
+    const float* p = stereo + done * 2;
+    for (size_t f = 0; f < n; ++f) {
+      l = std::max(l, std::fabs(p[f * 2]));
+      r = std::max(r, std::fabs(p[f * 2 + 1]));
+    }
+    acc_[0] = l;
+    acc_[1] = r;
+    count_ += static_cast<uint32_t>(n);
+    done += n;
+    if (count_ >= window_) {
+      publish(acc_[0], acc_[1], now_ns);
+      acc_[0] = acc_[1] = 0.0f;
+      count_ = 0;
+    }
+  }
+}
+
+bool PeakMeter::fresh(int64_t now_ns) const {
+  const int64_t at = published_ns_.load(std::memory_order_acquire);
+  return at != kNever && now_ns - at <= stale_ns_;
+}
+
+std::array<float, 2> PeakMeter::last(int64_t now_ns) const {
+  if (!fresh(now_ns)) return {0.0f, 0.0f};
+  return {last_[0].load(std::memory_order_relaxed), last_[1].load(std::memory_order_relaxed)};
+}
+
 }  // namespace bam::encoder

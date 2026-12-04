@@ -1206,6 +1206,31 @@ TEST_CASE("processing: a preset set while the instance is being built is loaded 
   CHECK(starts == 1);
 }
 
+TEST_CASE("processing: the output meter measures only while wanted, and only while the worker delivers") {
+  UseFake use;
+  Collector col;
+  Input input;
+  input.dc = 0.5f;  // through the fake's default gain (0.5): 0.25 at the streams
+  PW w(settings(col), "meter");
+  REQUIRE(feed_until(w, input, be::ProcessingState::Running));
+  feed(w, input, 9600);
+  CHECK_FALSE(w.meter_wanted());
+  CHECK_FALSE(w.output_meter().has_value());  // not wanted: the output thread never looked at a sample
+  w.set_meter_wanted(true);
+  feed(w, input, 9600);
+  const auto m = w.output_meter();
+  REQUIRE(m.has_value());
+  CHECK((*m)[0] == doctest::Approx(0.25f));
+  CHECK((*m)[1] == doctest::Approx(0.25f));
+  // a worker that delivers nothing any more (faded out) is not fresh after 200 ms
+  w.fade_out();
+  feed(w, input, 4800);
+  REQUIRE(wait_until([&] { return w.faded_out(); }));
+  CHECK(wait_until([&] { return !w.output_meter().has_value(); }, 2000));
+  w.set_meter_wanted(false);
+  CHECK_FALSE(w.output_meter().has_value());
+}
+
 TEST_CASE("processing: fade_out() ramps the output down over 240 frames, then hands over nothing") {
   UseFake use;
   Collector col;

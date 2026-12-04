@@ -860,7 +860,14 @@ void ProcessingWorker::wait_job() {
   }
 }
 
+std::optional<std::array<float, 2>> ProcessingWorker::output_meter() const {
+  const int64_t now = platform::monotonic_ns();
+  if (!out_meter_.fresh(now)) return std::nullopt;
+  return out_meter_.last(now);
+}
+
 void ProcessingWorker::deliver(const float* stereo, size_t frames, uint64_t pos) {
+  if (meter_wanted_.load(std::memory_order_relaxed)) out_meter_.add(stereo, frames, platform::monotonic_ns());
   if (output_tap_) output_tap_(stereo, frames, pos);
   if (streams_)
     for (const auto& s : *streams_) s->push(stereo, frames);

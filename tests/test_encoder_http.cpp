@@ -172,7 +172,7 @@ TEST_CASE("encoder HTTP: login, sessions and 401 without a session") {
   const json h = json::parse(health->body);
   CHECK(h["service"] == "ok");
   CHECK(h["product"] == "Bounce Encoder");
-  CHECK(h["version"] == "1.2.0");
+  CHECK(h["version"] == "1.3.0");
 
   const json state = json::parse(f.client->Get("/api/auth-state")->body);
   CHECK(state["password_set"] == false);
@@ -272,7 +272,7 @@ TEST_CASE("encoder HTTP: the embedded panel files") {
     CHECK(r->body.size() == a.size);
     CHECK(std::memcmp(r->body.data(), a.data, a.size) == 0);
   }
-  for (const char* need : {"/index.html", "/app.js", "/logic.js", "/style.css", "/logo.svg", "/favicon.png", "/apple-touch-icon.png"})
+  for (const char* need : {"/index.html", "/app.js", "/logic.js", "/meters.js", "/style.css", "/logo.svg", "/favicon.png", "/apple-touch-icon.png"})
     CHECK_MESSAGE(embedded.count(need) == 1, need);
 
   // the logo the login screen and the top bar show
@@ -292,9 +292,10 @@ TEST_CASE("encoder HTTP: the embedded panel files") {
   const std::regex script(R"(<script\b([^>]*)>)");
   std::vector<std::string> scripts;
   for (auto it = std::sregex_iterator(html.begin(), html.end(), script); it != std::sregex_iterator(); ++it) scripts.push_back((*it)[1].str());
-  REQUIRE(scripts.size() == 2);
+  REQUIRE(scripts.size() == 3);
   CHECK(scripts[0] == R"( src="logic.js")");
-  CHECK(scripts[1] == R"( src="app.js")");
+  CHECK(scripts[1] == R"( src="meters.js")");  // the meter wall, before app.js uses it
+  CHECK(scripts[2] == R"( src="app.js")");
   CHECK_FALSE(std::regex_search(html, std::regex(R"(\son[a-z]+\s*=)")));  // no inline event handlers
   CHECK(html.find("javascript:") == std::string::npos);
 }
@@ -581,7 +582,7 @@ TEST_CASE("encoder HTTP: status of stations, inputs, streams and PTP") {
       },
       10000));
   CHECK(s["running"] == true);
-  CHECK(s["version"] == "1.2.0");
+  CHECK(s["version"] == "1.3.0");
   CHECK(s["ptp"]["enabled"] == false);
   CHECK(s["ptp"]["state"] == "disabled");
   CHECK(s["ptp"]["free_run"] == true);
@@ -2464,5 +2465,355 @@ TEST_CASE("encoder HTTP: AES67 output in the station API, the status and the SDP
     CHECK(sdp->get_header_value("Content-Disposition") == "attachment; filename=\"Ra_d.._.._io.sdp\"");
   }
 }
+
+// ---- the meter wall: public routes ----
+
+namespace {
+
+// One reader of /api/meters/live on its own thread and its own connection (read timeout 5 s). It
+// keeps reading until `stop` is set or the server ends the feed; `status` is the HTTP status.
+struct MeterFeed {
+  std::atomic<bool> stop{false};
+  std::atomic<bool> done{false};
+  std::atomic<int> status{0};
+  std::atomic<bool> ok{false};  // the response ended cleanly (terminating chunk received)
+  std::atomic<int> error{-1};   // httplib::Error of the finished request
+  std::mutex m;
+  std::string text;
+  std::thread thread;
+
+  explicit MeterFeed(uint16_t port) {
+    thread = std::thread([this, port] {
+      httplib::Client c(kLoopback, port);
+      c.set_read_timeout(5, 0);
+      auto res = c.Get(
+          "/api/meters/live",
+          [this](const httplib::Response& r) {
+            status = r.status;
+            return true;
+          },
+          [this](const char* d, size_t n) {
+            std::lock_guard lock(m);
+            text.append(d, n);
+            return !stop.load();
+          });
+      ok = static_cast<bool>(res);
+      error = static_cast<int>(res.error());
+      done = true;
+    });
+  }
+  ~MeterFeed() { close(); }
+  void close() {
+    stop = true;
+    if (thread.joinable()) thread.join();
+  }
+  bool has(const char* what) {
+    std::lock_guard lock(m);
+    return text.find(what) != std::string::npos;
+  }
+  std::string body() {
+    std::lock_guard lock(m);
+    return text;
+  }
+};
+
+// One attempt to open a feed: the status the server answered (0: no answer). Reads one chunk and goes.
+int try_meter_feed(uint16_t port, std::string* body = nullptr, const httplib::Headers& headers = {}) {
+  httplib::Client c(kLoopback, port);
+  c.set_read_timeout(5, 0);
+  int status = 0;
+  std::string got;
+  c.Get(
+      "/api/meters/live", headers,
+      [&](const httplib::Response& r) {
+        status = r.status;
+        return true;
+      },
+      [&](const char* d, size_t n) {
+        got.append(d, n);
+        return false;
+      });
+  if (body) *body = got;
+  return status;
+}
+
+constexpr int kFeedWaitMs = 20000;  // generous: the machine is often busy with other work
+
+json meter_station_json(const std::string& name = "Radio Test") {
+  json st = station_json(name, true, "zrodlo123");
+  st["inputs"][0]["meter"] = true;
+  st["meter_output"] = true;
+  return st;
+}
+
+}  // namespace
+
+TEST_CASE("encoder HTTP: meter wall routes are public, read only and carry no secrets") {
+  Fixture f;
+  // before the password: an empty layout, and a live feed that has no meters
+  json m = json::parse(f.client->Get("/api/meters")->body);
+  CHECK(m["version"] == 0);
+  CHECK(m["reference_dbfs"] == -9);
+  CHECK(m["groups"].empty());
+  {
+    std::string body;
+    CHECK(try_meter_feed(f.server->port(), &body) == 200);
+    CHECK(body.rfind("event: levels\ndata: {\"v\":0,\"m\":{}}\n\n", 0) == 0);
+  }
+
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", meter_station_json())->status == 200);
+  // without the session cookie
+  auto r = f.client->Get("/api/meters");
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  CHECK(r->get_header_value("Cache-Control") == "no-store");
+  m = json::parse(r->body);
+  REQUIRE(m["groups"].size() == 1);
+  CHECK(m["groups"][0]["station"] == "Radio Test");
+  REQUIRE(m["groups"][0]["meters"].size() == 2);
+  CHECK(m["groups"][0]["meters"][0] == json{{"key", "s0i0"}, {"label", "Wejscie"}, {"kind", "input"}});
+  CHECK(m["groups"][0]["meters"][1] == json{{"key", "s0o"}, {"label", "wyjście"}, {"kind", "output"}});
+  CHECK(m["reference_dbfs"] == -9);
+  CHECK(m["version"].get<int>() >= 1);
+  for (const char* secret : {"zrodlo123", "239.69.230.1", "15230", "v=0", "radio.mp3", "127.0.0.1", "source", "s1"})
+    CHECK_MESSAGE(r->body.find(secret) == std::string::npos, secret);
+
+  // the live feed without a session
+  std::string live;
+  auto lr = f.client->Get("/api/meters/live", [&](const char* d, size_t n) {
+    live.append(d, n);
+    return live.find("\n\n") == std::string::npos;
+  });
+  REQUIRE(live.rfind("event: levels\ndata: ", 0) == 0);
+  const json ev = json::parse(live.substr(20, live.find("\n\n") - 20));
+  CHECK(ev["v"] == m["version"]);
+  REQUIRE(ev["m"].contains("s0i0"));
+  CHECK(ev["m"]["s0i0"].size() == 3);
+  CHECK(ev["m"]["s0o"].size() == 3);
+  CHECK(ev["m"].size() == 2);
+  for (const char* secret : {"zrodlo123", "239.69.230.1", "15230", "radio.mp3", "Radio Test"})
+    CHECK_MESSAGE(live.find(secret) == std::string::npos, secret);
+
+  // the routes read only: write methods are not public
+  for (const char* path : {"/api/meters", "/api/meters/live"}) {
+    CHECK(f.client->Post(path, "{}", "application/json")->status != 200);
+    CHECK(f.client->Put(path, "{}", "application/json")->status != 200);
+    CHECK(f.client->Delete(path)->status != 200);
+  }
+}
+
+TEST_CASE("encoder HTTP: a meter feed ends with a layout event when the selection changes") {
+  Fixture f;
+  f.setup_and_login();
+  json st = meter_station_json();
+  auto r = f.post("/api/stations", st);
+  REQUIRE(r->status == 200);
+  const std::string id = json::parse(r->body)["id"];
+  const uint64_t v0 = json::parse(f.client->Get("/api/meters")->body)["version"];
+
+  MeterFeed feed(f.server->port());  // no cookie
+  REQUIRE(wait_for([&] { return feed.has("event: levels"); }, kFeedWaitMs));
+  CHECK(feed.status == 200);
+  CHECK_FALSE(feed.done.load());
+
+  st["meter_output"] = false;
+  REQUIRE(f.put("/api/stations/" + id, st)->status == 200);
+  REQUIRE(wait_for([&] { return feed.done.load(); }, kFeedWaitMs));  // the server ended it
+  const std::string text = feed.body();
+  const size_t at = text.rfind("event: layout\ndata: ");
+  REQUIRE(at != std::string::npos);
+  const json lay = json::parse(text.substr(at + 20, text.find("\n\n", at) - at - 20));
+  const json now = json::parse(f.client->Get("/api/meters")->body);
+  CHECK(lay["v"] == now["version"]);
+  CHECK(lay["v"].get<uint64_t>() > v0);
+  CHECK(now["groups"][0]["meters"].size() == 1);  // the output is gone
+  CHECK(text.find("event: levels", at) == std::string::npos);  // nothing after the layout event
+  // The response ends with its terminating chunk: no incomplete-chunked-encoding error in a browser.
+  CHECK(feed.ok.load());
+  CHECK(feed.error.load() == static_cast<int>(httplib::Error::Success));
+  feed.close();
+}
+
+TEST_CASE("encoder HTTP: at most 16 meter feeds") {
+  Fixture f;
+  f.setup_and_login();
+  json st = meter_station_json();
+  auto r = f.post("/api/stations", st);
+  REQUIRE(r->status == 200);
+  const std::string id = json::parse(r->body)["id"];
+  const uint16_t port = f.server->port();
+
+  // A feed that opens and gets levels. A slot that a closed client held is released when the server
+  // notices that the client is gone (its next write fails: a moment), so an open may need a retry.
+  const auto open_one = [&](std::unique_ptr<MeterFeed>& feed) {
+    return wait_for(
+        [&] {
+          feed = std::make_unique<MeterFeed>(port);
+          const bool ok = wait_for([&] { return feed->has("event: levels") || feed->done.load(); }, kFeedWaitMs);
+          return ok && feed->status == 200;
+        },
+        kFeedWaitMs);
+  };
+  const auto open_all = [&](std::vector<std::unique_ptr<MeterFeed>>& feeds) {
+    for (int i = 0; i < 16; ++i) {
+      feeds.emplace_back();
+      REQUIRE(open_one(feeds.back()));
+    }
+  };
+  const auto close_all = [](std::vector<std::unique_ptr<MeterFeed>>& feeds) {
+    for (auto& feed : feeds) feed->close();
+    feeds.clear();
+  };
+  const auto seventeenth_is_refused = [&] {
+    std::string body;
+    CHECK(try_meter_feed(port, &body) == 503);
+    CHECK(json::parse(body)["error"] == "Za dużo otwartych ekranów mierników (16)");
+  };
+
+  std::vector<std::unique_ptr<MeterFeed>> feeds;
+  open_all(feeds);
+  seventeenth_is_refused();
+
+  // a feed that closes frees its slot: a new one gets in
+  feeds[0]->close();
+  REQUIRE(open_one(feeds[0]));
+  seventeenth_is_refused();
+
+  // every feed gone (clients closed): 16 more open, and the 17th is still refused (the counter
+  // did not go below zero)
+  close_all(feeds);
+  open_all(feeds);
+  seventeenth_is_refused();
+
+  // every feed ended by the server (layout change): the slots come back too
+  st["meter_output"] = false;
+  REQUIRE(f.put("/api/stations/" + id, st)->status == 200);
+  for (auto& feed : feeds) REQUIRE(wait_for([&] { return feed->done.load(); }, kFeedWaitMs));
+  close_all(feeds);
+  open_all(feeds);
+  seventeenth_is_refused();
+  close_all(feeds);
+}
+
+TEST_CASE("encoder HTTP: the meter routes answer only to an IP address, localhost or this computer's name") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", meter_station_json())->status == 200);
+  const uint16_t port = f.server->port();
+  const bp::ComputerNames own = bp::computer_names();
+  REQUIRE_FALSE(own.bare.empty());
+  const std::string refusal = "Ekran mierników jest dostępny tylko pod adresem IP albo nazwą tego komputera";
+  const auto upper_case = [](std::string t) {
+    for (char& c : t) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return t;
+  };
+
+  // Short timeouts everywhere: a regression (a refused feed that streams) must fail, not hang.
+  // /api/meters/live is read through try_meter_feed, which stops after the first chunk.
+  const auto get_meters = [&](const std::string& host) {
+    httplib::Client c(kLoopback, port);
+    c.set_read_timeout(5, 0);
+    return c.Get("/api/meters", httplib::Headers{{"Host", host}});
+  };
+  // A feed slot of a test client that went is freed when the server notices (its next write fails),
+  // so an allowed host may need a retry; a refusal never does.
+  const auto feed_opens = [&](const std::string& host) {
+    return wait_for([&] { return try_meter_feed(port, nullptr, {{"Host", host}}) == 200; }, kFeedWaitMs);
+  };
+
+  // the default Host of the client (127.0.0.1:<port>) passes on both routes
+  CHECK(f.client->Get("/api/meters")->status == 200);
+  CHECK(try_meter_feed(port) == 200);
+
+  // allowed Host values: IPs, localhost, the computer's own names (ruling R12)
+  std::vector<std::string> allowed = {"localhost", "LOCALHOST:1234", "Localhost", "[::1]:8070", "[::1]", "[fe80::1]:8070",
+                                      "192.168.1.20", "192.168.1.20:8070", "10.0.0.1:80"};
+  for (const std::string& bare : own.bare) {
+    allowed.push_back(bare);
+    allowed.push_back(upper_case(bare));
+    allowed.push_back(bare + ":8070");
+  }
+  if (!own.dns_host.empty()) {
+    allowed.push_back(own.dns_host + ".local");
+    allowed.push_back(upper_case(own.dns_host) + ".LOCAL:8070");
+    if (!own.dns_domain.empty()) {
+      allowed.push_back(own.dns_host + "." + own.dns_domain);
+      allowed.push_back(upper_case(own.dns_host + "." + own.dns_domain) + ":8070");
+    } else {
+      MESSAGE("this computer has no DNS domain: <name>.<domain> is not tested");
+    }
+  }
+  for (const std::string& host : allowed) {
+    auto r = get_meters(host);
+    REQUIRE_MESSAGE(r, host);
+    CHECK_MESSAGE(r->status == 200, host);
+    CHECK_MESSAGE(feed_opens(host), host);
+  }
+
+  // refused Host values
+  std::vector<std::string> refused = {"evil.example", "evil.example:8070", "127.0.0.1.evil.example", "1.2.3.evil.example",
+                                      "999.1.1.1", "[evil]", "[::1", "", " ", "localhost.evil.example"};
+  for (const std::string& bare : own.bare) {
+    refused.push_back(bare + ".evil.example");
+    refused.push_back(bare + "x");
+    refused.push_back("x" + bare);
+    refused.push_back(bare + ".local.evil.example");
+    refused.push_back(bare + ".example.local");  // another name under .local is not this computer
+  }
+  if (!own.dns_host.empty() && !own.dns_domain.empty())
+    refused.push_back(own.dns_host + "." + own.dns_domain + ".evil.example");
+  for (const std::string& host : refused) {
+    const std::string what = "Host: '" + host + "'";
+    auto r = get_meters(host);
+    REQUIRE_MESSAGE(r, what);
+    CHECK_MESSAGE(r->status == 403, what);
+    CHECK_MESSAGE(json::parse(r->body)["error"] == refusal, what);
+    std::string body;
+    CHECK_MESSAGE(try_meter_feed(port, &body, {{"Host", host}}) == 403, what);
+    CHECK_MESSAGE(body.find("event:") == std::string::npos, what);
+    const json err = json::parse(body, nullptr, false);
+    CHECK_MESSAGE((err.is_object() && err.value("error", "") == refusal), what);
+  }
+
+  // refused feeds take no slot: after many refusals a normal feed opens, and so do 16 at once
+  for (int i = 0; i < 20; ++i) CHECK(try_meter_feed(port, nullptr, {{"Host", "evil.example"}}) == 403);
+  std::vector<std::unique_ptr<MeterFeed>> feeds;
+  // (a slot of a feed that a test client closed is freed when the server notices: a retry may be needed)
+  for (int i = 0; i < 16; ++i) {
+    REQUIRE(wait_for(
+        [&] {
+          feeds.push_back(std::make_unique<MeterFeed>(port));
+          const bool ok = wait_for([&] { return feeds.back()->has("event: levels") || feeds.back()->done.load(); }, kFeedWaitMs);
+          if (ok && feeds.back()->status == 200) return true;
+          feeds.pop_back();
+          return false;
+        },
+        kFeedWaitMs));
+  }
+  CHECK(try_meter_feed(port) == 503);
+  for (auto& feed : feeds) feed->close();
+
+  // the other routes do not look at the Host
+  for (const char* path : {"/api/health", "/api/auth-state", "/"}) {
+    httplib::Client c(kLoopback, port);
+    c.set_read_timeout(5, 0);
+    auto r = c.Get(path, httplib::Headers{{"Host", "evil.example"}});
+    REQUIRE_MESSAGE(r, path);
+    CHECK_MESSAGE(r->status == 200, path);
+  }
+}
+
+TEST_CASE("encoder HTTP: a meter feed ends when the server stops") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", meter_station_json())->status == 200);
+  MeterFeed feed(f.server->port());
+  REQUIRE(wait_for([&] { return feed.has("event: levels"); }, kFeedWaitMs));
+  f.server->stop();
+  REQUIRE(wait_for([&] { return feed.done.load(); }, kFeedWaitMs));
+  feed.close();
+}
+
 
 #endif  // BAM_WITH_CODECS

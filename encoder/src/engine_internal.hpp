@@ -398,6 +398,14 @@ class ProcessingWorker {
   void fade_out() { fade_wanted_.store(true, std::memory_order_relaxed); }
   bool faded_out() const { return faded_out_.load(std::memory_order_acquire); }
   ProcessingStatus status() const;
+  // Any thread: whether the station output is on the meter wall. Only then does the output thread
+  // look at the samples it delivers (spec §5: no extra work for a station without the meter).
+  void set_meter_wanted(bool wanted) { meter_wanted_.store(wanted, std::memory_order_relaxed); }
+  bool meter_wanted() const { return meter_wanted_.load(std::memory_order_relaxed); }
+  // Any thread: the highest sample (linear, per side) of the last two 50 ms windows the streams got;
+  // nullopt unless the meter is wanted and a window was published within 200 ms (a worker that is
+  // not delivering: the caller reads the station's mix instead).
+  std::optional<std::array<float, 2>> output_meter() const;
   // Any thread: the state changes after event `since` (0: all kept), oldest first; returns the
   // seq to pass next time. Only the last kEventSlots - 1 are kept: the caller sees the gap in seq.
   uint64_t events_since(uint64_t since, std::vector<ProcessingEvent>* out) const;
@@ -446,6 +454,8 @@ class ProcessingWorker {
   AudioQueue in_;
   std::shared_ptr<Core> core_;
   std::function<void(const float*, size_t, uint64_t)> output_tap_;
+  PeakMeter out_meter_{kStationRate / 20};  // written by deliver() (the output thread) while wanted
+  std::atomic<bool> meter_wanted_{false};
 
   std::mutex streams_m_;
   std::shared_ptr<const std::vector<std::shared_ptr<StreamWorker>>> pending_streams_;
@@ -548,6 +558,9 @@ class Station {
   // The peaks of the input with this delay line (its identity), if the station plays it now.
   std::optional<std::array<float, 2>> input_peak(const DelayLine* input) const;
   std::array<float, 2> mix_peak() const;
+  // The meter wall's 50 ms windows (the highest sample of the last two windows; reading resets nothing).
+  std::optional<std::array<float, 2>> input_meter(const DelayLine* input) const;
+  std::array<float, 2> mix_meter() const;
   uint64_t skipped_frames() const { return skipped_.load(std::memory_order_relaxed); }
 
  private:
@@ -563,7 +576,7 @@ class Station {
   void apply_settings(int slot, const StationPlan::Input& w);
   void retire(std::shared_ptr<const void> p);
   void process(uint64_t from, size_t frames);
-  void publish_peaks();
+  void publish_meters();
 
   const ClockSource& clock_;
   const int64_t started_ns_;
@@ -587,7 +600,16 @@ class Station {
   uint64_t step_generation_ = 0;
   uint64_t frames_since_peaks_ = 0;
 
-  std::array<std::atomic<float>, kStationInputs * 2> input_peak_{};
+  uint32_t meter_windows_ = 0;  // 50 ms windows folded into the status accumulators
+  std::array<float, kStationInputs * 2> status_input_{};  // station thread only
+  std::array<float, 2> status_mix_{};
+  // the meter wall's windows: the highest sample of the last two 50 ms windows (every window reaches
+  // a reader that is late by one); prev_* are the station thread's own copies of the older window
+  std::array<std::atomic<float>, kStationInputs * 2> input_meter_{};
+  std::array<std::atomic<float>, 2> mix_meter_{};
+  std::array<float, kStationInputs * 2> prev_input_{};
+  std::array<float, 2> prev_mix_{};
+  std::array<std::atomic<float>, kStationInputs * 2> input_peak_{};  // the last ~100 ms (status)
   std::array<std::atomic<const DelayLine*>, kStationInputs> owner_{};  // whose peaks a slot holds
   std::array<std::atomic<float>, 2> mix_peak_{};
   std::atomic<uint64_t> skipped_{0};
