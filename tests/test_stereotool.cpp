@@ -25,7 +25,7 @@
 #include <thread>
 #include <vector>
 
-#include "../encoder/src/stereotool_api.hpp"  // the parameter indices the binding uses (11.07)
+#include "../encoder/src/stereotool_api.hpp"  // the parameter indices the binding uses (11.08)
 #include "bam/encoder/preset_store.hpp"
 #include "bam/encoder/stereotool.hpp"
 #include "bam/platform/dynlib.hpp"
@@ -132,7 +132,7 @@ TEST_CASE("stereotool: the library is loaded from the configured folder only, ne
   CHECK(info.error.empty());
   CHECK(fs::path(info.path).is_absolute());
   CHECK_MESSAGE(same_file(info.path, BAM_FAKE_STEREOTOOL_PATH), info.path);
-  CHECK(info.version == 11070);
+  CHECK(info.version == 11080);
 }
 
 TEST_CASE("stereotool: by default the library is searched in the program folder") {
@@ -402,10 +402,10 @@ TEST_CASE("stereotool: a create waiting for another one re-checks the abandoned 
 TEST_CASE("stereotool: a library that failed to load after a crash says the service needs a restart") {
   UseFake use;
   be::testing::set_stereotool_abandoned(1);  // e.g. a crash while it was loaded
-  fake().set("version", 11080);              // and it is not available
+  fake().set("version", 11070);              // and it is not available (the previous release)
   std::string err;
   CHECK(be::StereoToolInstance::create("", "station-hint", "", &err) == nullptr);
-  CHECK_MESSAGE(err.find("11080") != std::string::npos, err);
+  CHECK_MESSAGE(err.find("11070") != std::string::npos, err);
   CHECK_MESSAGE(err.find("uruchom ponownie usługę Bounce Encoder") != std::string::npos, err);
   be::testing::set_stereotool_abandoned(0);
   CHECK(be::StereoToolInstance::create("", "station-hint", "", &err) == nullptr);
@@ -436,27 +436,27 @@ TEST_CASE("stereotool: a crash while loading the library counts as an abandoned 
 }
 #endif
 
-TEST_CASE("stereotool: only version 11.07 is used (the parameter indices are those of 11.07)") {
+TEST_CASE("stereotool: only version 11.08 is used (the parameter indices are those of 11.08)") {
   UseFake use;
-  fake().set("version", 11080);
+  fake().set("version", 11070);  // the previous release
   auto info = be::stereotool_info();
   CHECK_FALSE(info.available);
-  CHECK(info.version == 11080);
-  CHECK_MESSAGE(info.error.find("11080") != std::string::npos, info.error);
+  CHECK(info.version == 11070);
   CHECK_MESSAGE(info.error.find("11070") != std::string::npos, info.error);
+  CHECK_MESSAGE(info.error.find("11080") != std::string::npos, info.error);
   std::string err;
   CHECK(be::StereoToolInstance::create("", "station-ver", "", &err) == nullptr);
   CHECK(err == info.error);
   CHECK(fake().value("create_calls") == 0);
   CHECK(fake().value("bind_calls") == 0);  // nothing but the version asked of a wrong library
 
-  // a failed load stays cached until a reload; here the same (fake) file answers 11070 now. A real
+  // a failed load stays cached until a reload; here the same (fake) file answers 11080 now. A real
   // DLL of another version stays loaded in the process, so it needs a service restart instead
-  fake().set("version", 11070);
+  fake().set("version", 11080);
   CHECK_FALSE(be::stereotool_info().available);
   info = be::stereotool_reload();
   REQUIRE_MESSAGE(info.available, info.error);
-  CHECK(info.version == 11070);
+  CHECK(info.version == 11080);
   CHECK(be::stereotool_info().available);
   CHECK(fake().value("bind_calls") == 1);
   auto st = make("station-ver-ok");

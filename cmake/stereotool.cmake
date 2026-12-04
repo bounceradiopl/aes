@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Thimeo Stereo Tool SDK (libStereoTool 11.07; commercial, not GPL) for Bounce Encoder 1.1.
+# Thimeo Stereo Tool SDK (libStereoTool 11.08; commercial, not GPL) for Bounce Encoder 1.1.
 # The zip is pinned by its SHA-256, and so is every file taken from it:
 #   include/libStereoTool.h, include/ParameterEnum.h
 #       only for the build-time check of the binding's own declarations (cmake/stereotool/
@@ -19,7 +19,7 @@
 #
 # The download URL carries no version: when Thimeo publishes a newer Stereo Tool under the same
 # name, a fresh download no longer matches the pinned SHA-256 and the configure stops with what to
-# do (a saved copy of the 11.07 zip keeps working: BAM_STEREOTOOL_SDK_ZIP or the cache folder).
+# do (a saved copy of the 11.08 zip keeps working: BAM_STEREOTOOL_SDK_ZIP or the cache folder).
 # Moving to a newer version is a deliberate change: the SHA-256s here, kStereoToolVersion and the
 # parameter indices (encoder/src/stereotool_api.hpp, checked by cmake/stereotool/sdk_check.cpp),
 # then the real-library test of the Windows CI.
@@ -27,17 +27,17 @@
 include(${CMAKE_CURRENT_LIST_DIR}/download.cmake)
 
 set(BAM_STEREOTOOL_SDK_URL "https://download.thimeo.com/Stereo_Tool_Generic_plugin.zip")
-set(BAM_STEREOTOOL_SDK_SHA256 ed07c086cd95523abf5e7d655fa1f32e556fca2539ff0e85b4e12ff3a4c3ec22)
+set(BAM_STEREOTOOL_SDK_SHA256 933979581a180ec7ba456c83a3b966b3c2b19c213b2a99814644b72f5f29ff0e)
 set(BAM_STEREOTOOL_SDK_ZIP "" CACHE FILEPATH "Local copy of Stereo_Tool_Generic_plugin.zip (pinned SHA-256; empty: download)")
 set(BAM_STEREOTOOL_CACHE "" CACHE PATH "Folder for the downloaded Stereo Tool SDK zip (empty: BAM_CODEC_CACHE, else the build folder)")
 
-set(_bam_st_dir "${PROJECT_BINARY_DIR}/_deps/stereotool-sdk/libStereoTool_1107")
+set(_bam_st_dir "${PROJECT_BINARY_DIR}/_deps/stereotool-sdk/libStereoTool_1108")
 set(_bam_st_files
   "include/libStereoTool.h|b6581abfa420dd5899bc591b6414d9434953f6894acfd21dea3dbb5f232c1e31"
-  "include/ParameterEnum.h|163386c9b297148ff8392f27ea852acc32c8987340c5192cb7d14c18b96e214a")
+  "include/ParameterEnum.h|aa9680cdf469574872d28c2e26b07136fbc6cddb051823c123937d0d54c9bd09")
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   list(APPEND _bam_st_files
-    "lib/Windows/64/libStereoTool_64.dll|48cbdc06f44a203f7fa2895b3ec79fc63557d61dcd687563c6a17388d6308c4e")
+    "lib/Windows/64/libStereoTool_64.dll|a918244ec9b3d74174fc66bb1aac171e04001805dbbae60f31b2d3b739c3ed8f")
 endif()
 
 # TRUE when every file is extracted and has its SHA-256.
@@ -102,9 +102,9 @@ function(_bam_st_zip out)
     endif()
     if(have)
       message(FATAL_ERROR "The Stereo Tool SDK downloaded from ${BAM_STEREOTOOL_SDK_URL} has SHA-256 ${have}, "
-        "not the pinned ${sha} (libStereoTool 11.07). The URL carries no version: Thimeo has most likely "
+        "not the pinned ${sha} (libStereoTool 11.08). The URL carries no version: Thimeo has most likely "
         "published a newer Stereo Tool under the same name.\n"
-        "To keep building 11.07: pass a saved copy of the 11.07 zip with -DBAM_STEREOTOOL_SDK_ZIP=<path> "
+        "To keep building 11.08: pass a saved copy of the 11.08 zip with -DBAM_STEREOTOOL_SDK_ZIP=<path> "
         "(or put it into the BAM_STEREOTOOL_CACHE folder as bam_stereotool-Stereo_Tool_Generic_plugin.zip; "
         "GitHub CI keeps it in its own cache entry, see .github/workflows/build.yml).\n"
         "To move to the new version: update the SHA-256s in cmake/stereotool.cmake, kStereoToolVersion "

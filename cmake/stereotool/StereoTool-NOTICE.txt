@@ -1,8 +1,8 @@
 Stereo Tool library (libStereoTool) - notice
 =============================================
 
-File:       libStereoTool_64.dll (libStereoTool 11.07, Windows x64)
-SHA-256:    48cbdc06f44a203f7fa2895b3ec79fc63557d61dcd687563c6a17388d6308c4e
+File:       libStereoTool_64.dll (libStereoTool 11.08, Windows x64)
+SHA-256:    a918244ec9b3d74174fc66bb1aac171e04001805dbbae60f31b2d3b739c3ed8f
 Copyright:  (C) Thimeo Holding B.V. (https://www.thimeo.com)
 Source:     Stereo Tool Generic plugin SDK, https://download.thimeo.com/Stereo_Tool_Generic_plugin.zip
 
@@ -28,7 +28,7 @@ the source repository).
 Po polsku
 ---------
 
-libStereoTool_64.dll (Stereo Tool 11.07, (C) Thimeo Holding B.V.) to biblioteka komercyjna, nie
+libStereoTool_64.dll (Stereo Tool 11.08, (C) Thimeo Holding B.V.) to biblioteka komercyjna, nie
 jest objęta licencją GPL Bounce Encodera. Bounce Encoder ładuje ją w czasie pracy jako osobny plik,
 tylko z folderu programu. Każda stacja z włączonym processingiem potrzebuje własnego klucza licencji
 Stereo Tool. Plik jest dołączony do instalatora dla BOUNCE SP. Z O.O. (licencjobiorcy); przekazanie

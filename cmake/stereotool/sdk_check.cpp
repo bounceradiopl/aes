@@ -42,7 +42,7 @@ static_assert(st::kParamJsonToken == PARAM_PASSWORD_JSON_TOKEN, "PARAM_PASSWORD_
 constexpr bool range(size_t i, int first, int last) {
   return st::kNetworkSwitches[i].first == first && st::kNetworkSwitches[i].first + st::kNetworkSwitches[i].count - 1 == last;
 }
-static_assert(std::size(st::kNetworkSwitches) == 14, "every range of kNetworkSwitches is checked below");
+static_assert(std::size(st::kNetworkSwitches) == 15, "every range of kNetworkSwitches is checked below");
 static_assert(range(0, PARAM_STREAMOUTPUT_Enabled, PARAM_STREAMOUTPUT_Enabled));
 static_assert(range(1, PARAM_STREAMOUTPUT_Enabled_0, PARAM_STREAMOUTPUT_Enabled_6));
 static_assert(range(2, PARAM_UECP_Enable, PARAM_UECP_Enable));
@@ -58,3 +58,4 @@ static_assert(range(11, PARAM_Input1_Livewire_Discovery_Enabled, PARAM_Input1_Ra
 static_assert(PARAM_Input1_Dante_Discovery_Enabled == PARAM_Input1_Livewire_Discovery_Enabled + 1);
 static_assert(range(12, NOSAVEPARAM_PollStsFileEnabled, NOSAVEPARAM_PollStsFileEnabled));
 static_assert(range(13, PARAM_PollStsTimeSchedule, PARAM_PollStsTimeSchedule));
+static_assert(range(14, PARAM_FM_RDS_LAN_ON, PARAM_FM_RDS_LAN_ON));

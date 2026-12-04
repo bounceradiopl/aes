@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Thimeo Stereo Tool (libStereoTool 11.07) for the per-station processing of Bounce Encoder 1.1
+// Thimeo Stereo Tool (libStereoTool 11.08) for the per-station processing of Bounce Encoder 1.1
 // (spec docs/superpowers/specs/2026-11-06-bounce-encoder-stereotool-design.md §4). The library is
 // commercial and not GPL: it is loaded at run time, only from the program folder (like the
 // codecs, never a bare name), and only the functions used here are declared (the Thimeo headers
@@ -22,13 +22,13 @@ struct StereoToolApi;  // stereotool.cpp
 // Stereo Tool always runs on the station mix: 48 kHz, interleaved stereo float.
 inline constexpr int32_t kStereoToolRate = 48000;
 inline constexpr int32_t kStereoToolChannels = 2;
-inline constexpr int kStereoToolVersion = 11070;     // the only version used (parameter indices of 11.07)
+inline constexpr int kStereoToolVersion = 11080;     // the only version used (parameter indices of 11.08)
 inline constexpr int kStereoToolMaxAbandoned = 1;    // abandoned instances before create() refuses (StereoToolInstance)
 
 struct StereoToolInfo {
   bool available = false;
   std::string path;    // the library that was loaded
-  int version = 0;     // stereoTool_GetSoftwareVersion(): 11070 for 11.07
+  int version = 0;     // stereoTool_GetSoftwareVersion(): 11080 for 11.08
   std::string error;   // Polish, for the panel, when not available
   int abandoned = 0;   // instances abandoned after a crash in the library (process-wide)
   bool checked = false;  // the library was looked for (stereotool_peek: not yet when false)

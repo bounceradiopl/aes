@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Stereo Tool binding (spec §4): libStereoTool loaded at run time, only from the program folder
 // (full paths, never a bare name; on Windows with the restricted DLL search of DynamicLibrary),
-// only version 11.07, web interface and UECP bound to 127.0.0.1, and every call into the
+// only version 11.08, web interface and UECP bound to 127.0.0.1, and every call into the
 // library guarded.
 #include "bam/encoder/stereotool.hpp"
 
@@ -153,7 +153,7 @@ std::string join(const std::vector<std::string>& v, const char* sep) {
   return s;
 }
 
-// 11070 -> "11.07 (11070)"
+// 11080 -> "11.08 (11080)"
 std::string version_text(int v) {
   char buf[48];
   std::snprintf(buf, sizeof buf, "%d.%02d (%d)", v / 1000, (v % 1000) / 10, v);
@@ -209,7 +209,7 @@ ApiPtr load(const std::vector<std::string>& dirs, std::vector<ApiPtr>& kept, Ste
                  version_text(kStereoToolVersion) + ")";
     return nullptr;
   }
-  // the parameter indices (stereotool_api.hpp) are those of 11.07: another version is not used
+  // the parameter indices (stereotool_api.hpp) are those of 11.08: another version is not used
   std::string reason;
   auto version = [&] { api->version = api->get_software_version(); };
   Outcome outcome = guarded("stereoTool_GetSoftwareVersion", version, &reason);

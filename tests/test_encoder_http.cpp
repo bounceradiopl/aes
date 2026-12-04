@@ -1521,8 +1521,8 @@ TEST_CASE("encoder HTTP: Stereo Tool presets are uploaded, listed, downloaded an
   json st = f.get("/api/stereotool");
   CHECK(st["library"]["available"] == true);  // the fake, looked for by this request
   CHECK(st["library"]["checked"] == true);
-  CHECK(st["library"]["version"] == 11070);
-  CHECK(st["library"]["version_text"] == "11.07");
+  CHECK(st["library"]["version"] == 11080);
+  CHECK(st["library"]["version_text"] == "11.08");
   CHECK(st["library"]["abandoned"] == 0);
   CHECK(st["presets"].empty());
   CHECK(st["limits"]["max_preset_bytes"] == be::kMaxPresetBytes);
@@ -1743,7 +1743,7 @@ TEST_CASE("encoder HTTP: processing through the API: settings, status, save as p
   CHECK(status["stations"][3]["processing"]["enabled"] == false);
   CHECK(status["stations"][3]["processing"]["web_port"] == 0);
   CHECK(status["stereotool"]["available"] == true);
-  CHECK(status["stereotool"]["version_text"] == "11.07");
+  CHECK(status["stereotool"]["version_text"] == "11.08");
   CHECK_FALSE(status["stereotool"].contains("path"));
   json st = f.get("/api/stereotool");
   bodies.push_back(st.dump());

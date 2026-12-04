@@ -24,7 +24,7 @@ option(BAM_WITH_CODECS "Fetch and build the Bounce Encoder codec libraries" ${BA
 # build-time check of the binding and, on Windows x64, libStereoTool_64.dll next to the encoder.
 # The binding itself is always built with the encoder (the library is loaded at run time).
 include(CMakeDependentOption)
-cmake_dependent_option(BAM_WITH_STEREOTOOL "Fetch the pinned Stereo Tool SDK (libStereoTool 11.07) for Bounce Encoder"
+cmake_dependent_option(BAM_WITH_STEREOTOOL "Fetch the pinned Stereo Tool SDK (libStereoTool 11.08) for Bounce Encoder"
   ON "BAM_WITH_CODECS;CMAKE_SIZEOF_VOID_P EQUAL 8" OFF)
 
 if(MSVC)

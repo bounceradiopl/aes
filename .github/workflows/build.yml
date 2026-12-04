@@ -223,7 +223,7 @@ jobs:
             Select-String -Path bam_tests.log -SimpleMatch 'MESSAGE: skipped:' | ForEach-Object { '::warning title=Test skipped on this runner::' + ($_.Line -replace '^.*MESSAGE: ', '') }
           }
       - name: Stereo Tool - the real DLL without a licence key (load, preset, process, timing, network)
-        # in a run of its own (the library stays loaded in the process): version 11.07, Create3
+        # in a run of its own (the library stays loaded in the process): version 11.08, Create3
         # without a key, a preset saved by the DLL under the preset store's temporary name and
         # loaded again, 20 s of audio with the licence check every 250 ms, Delete; prints the times
         # of Create3, Process(480 frames), CheckLicenseValid, SavePreset, LoadPreset and Delete.
@@ -238,7 +238,7 @@ jobs:
         run: |
           $dll = (Resolve-Path Release\libStereoTool_64.dll).Path
           $hash = (Get-FileHash -Algorithm SHA256 $dll).Hash
-          if ($hash -ne '48CBDC06F44A203F7FA2895B3EC79FC63557D61DCD687563C6A17388D6308C4E') { throw "libStereoTool_64.dll has SHA-256 $hash" }
+          if ($hash -ne 'A918244EC9B3D74174FC66BB1AAC171E04001805DBBAE60F31B2D3B739C3ED8F') { throw "libStereoTool_64.dll has SHA-256 $hash" }
           $env:BAM_TEST_REAL_STEREOTOOL = (Resolve-Path Release).Path
           & Release\bam_tests.exe '--test-case=stereotool: the real library*' | Tee-Object -FilePath real-stereotool.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -316,7 +316,7 @@ jobs:
             # Stereo Tool from the program folder (loaded here, no instance: no station has processing)
             $lib = (Invoke-RestMethod -WebSession $web http://127.0.0.1:8070/api/stereotool).library
             $lib | Format-List available, version_text, path, error | Out-String | Write-Host
-            if (-not $lib.available -or $lib.version -ne 11070) { throw "Stereo Tool not available: $($lib.error)" }
+            if (-not $lib.available -or $lib.version -ne 11080) { throw "Stereo Tool not available: $($lib.error)" }
             if (-not $lib.path.StartsWith($b64, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Stereo Tool loaded from $($lib.path)" }
           } finally {
             Stop-Process $enc -ErrorAction SilentlyContinue

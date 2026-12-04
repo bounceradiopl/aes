@@ -9,8 +9,8 @@
 ;         PAYLOAD = katalog 64-bitowego buildu z kodekami (MinGW: build-win, MSVC: build\Release):
 ;                   BounceEncoder.exe, BounceEncoderTray.exe, libmp3lame.dll, libfdk-aac-2.dll
 ;                   i encoder-licenses\ (teksty licencji kodeków z cmake/codecs.cmake).
-;         WITH_STEREOTOOL = pełny instalator: ta biblioteka (Thimeo Stereo Tool 11.07, SHA-256
-;                   48cbdc06…8c4e, cmake/stereotool.cmake) jako libStereoTool_64.dll i nota Thimeo
+;         WITH_STEREOTOOL = pełny instalator: ta biblioteka (Thimeo Stereo Tool 11.08, SHA-256
+;                   a918244e…ed8f, cmake/stereotool.cmake) jako libStereoTool_64.dll i nota Thimeo
 ;                   (cmake/stereotool/StereoTool-NOTICE.txt). Bez niego instalator nie zawiera
 ;                   niczego od Thimeo (tak buduje go CI: artefakty repozytorium są publiczne):
 ;                   processing pokazuje „brak biblioteki Stereo Tool”, a instalacja na miejscu
@@ -53,8 +53,8 @@ Unicode true
   !define STEREOTOOL_TEXT_PL "Processing: Stereo Tool (Thimeo, biblioteka komercyjna, osobna licencja na każdą stację z processingiem)."
   !define STEREOTOOL_TEXT_EN "Processing: Stereo Tool (Thimeo, a commercial library, a licence of its own for every station with processing)."
 !else
-  !define STEREOTOOL_TEXT_PL "Processing: ten instalator nie zawiera biblioteki Stereo Tool (Thimeo) — processing działa po umieszczeniu libStereoTool_64.dll 11.07 w folderze programu albo z pełnym instalatorem (INSTRUKCJA.md, rozdział 10)."
-  !define STEREOTOOL_TEXT_EN "Processing: this installer does not contain the Stereo Tool library (Thimeo) — processing works once libStereoTool_64.dll 11.07 is in the program folder, or with the full installer (INSTRUKCJA.md, chapter 10)."
+  !define STEREOTOOL_TEXT_PL "Processing: ten instalator nie zawiera biblioteki Stereo Tool (Thimeo) — processing działa po umieszczeniu libStereoTool_64.dll 11.08 w folderze programu albo z pełnym instalatorem (INSTRUKCJA.md, rozdział 10)."
+  !define STEREOTOOL_TEXT_EN "Processing: this installer does not contain the Stereo Tool library (Thimeo) — processing works once libStereoTool_64.dll 11.08 is in the program folder, or with the full installer (INSTRUKCJA.md, chapter 10)."
 !endif
 
 !define APP "Bounce Encoder"
