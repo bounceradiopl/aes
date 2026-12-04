@@ -220,7 +220,21 @@ async function showAuth({ card = true } = {}) {
   state.config = null;  // boot() loads it again after the login
   state.live = null;
   $("#app").classList.add("hidden");
-  const [{ data }, layout] = await Promise.all([api("/api/auth-state"), fetchMeterLayout()]);
+  let data, layout;
+  try {
+    [{ data }, layout] = await Promise.all([api("/api/auth-state"), fetchMeterLayout()]);
+  } catch {
+    // the state could not be read (server gone, an odd answer): the plain login as before 1.3
+    if (seq !== state.authSeq) return;
+    MeterWall.close();
+    $("#login-form").classList.remove("hidden");
+    $("#setup-form").classList.add("hidden");
+    $("#setup-remote").classList.add("hidden");
+    $("#auth").classList.remove("hidden", "over");
+    $("#login-cancel").hidden = true;
+    $("#login-password").focus();
+    return;
+  }
   if (seq !== state.authSeq) return;
   const screen = L.authScreen(data, layout);
   $("#login-form").classList.toggle("hidden", !data.password_set);
@@ -254,6 +268,7 @@ function closeLoginCard() {
   $("#meters").inert = false;
   $("#login-password").value = "";
   $("#login-error").textContent = "";
+  $("#mw-login").focus();  // the focus goes back to the button that opened the card
 }
 
 $("#mw-login").addEventListener("click", openLoginCard);

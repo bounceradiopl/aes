@@ -14,7 +14,7 @@
   const RETRY_MS = 10000;     // the next try after a failed feed or layout
   const MAX_DBFS = 20;        // a sample above this is clamped (the scale ends at full scale)
   const SEG_PITCH = 5;        // px per LED segment on a short bar (4 lit + 1 gap, like the horizontal .meter); tall bars get at most SEG_MAX segments
-const SEG_MAX = 72;
+  const SEG_MAX = 72;
   const BAR_MIN = 10, BAR_MAX = 72;
   const SCALE_W = 30;         // the shared scale between the two bars
   const GAP = 4;              // bar to scale
@@ -115,7 +115,7 @@ const SEG_MAX = 72;
   function draw(m, now) {
     const ref = wall.layout.reference_dbfs;
     const g = geometry(m);
-    const view = [];
+    const view = [m.signal ? 1 : 0];  // the signal flag: a silent meter has dimmed LEDs, readable labels
     for (let c = 0; c < 2; ++c) {
       const st = m.st[c];
       const lit = Math.round(L.meterPos(st.level, ref) * g.seg);
@@ -134,7 +134,8 @@ const SEG_MAX = 72;
     const span = L.meterTopRel(ref) - L.METER.floorRel;
     for (let c = 0; c < 2; ++c) {
       const x = g.xs[c];
-      const lit = view[c * 3], hold = view[c * 3 + 1], clip = view[c * 3 + 2];
+      const lit = view[1 + c * 3], hold = view[2 + c * 3], clip = view[3 + c * 3];
+      ctx.globalAlpha = view[0] ? 1 : 0.4;  // LEDs only; the labels below stay fully readable
       ctx.fillStyle = clip ? col.brand : col.off;  // the clip lamp: pink only here
       ctx.fillRect(x, TOP_PAD, g.barW, LAMP_H);
       for (let i = 0; i < g.seg; ++i) {
@@ -143,6 +144,7 @@ const SEG_MAX = 72;
         ctx.fillStyle = i === hold ? col.ink : i < lit ? (L.meterZone(rel) === "red" ? col.red : col.green) : col.off;
         ctx.fillRect(x, y, g.barW, Math.max(1, pitch - (pitch >= 8 ? 2 : 1)));
       }
+      ctx.globalAlpha = 1;
       ctx.fillStyle = col.muted;
       ctx.font = `${TICK_FONT}px ${col.mono}`;
       ctx.textAlign = "center";
@@ -292,7 +294,6 @@ const SEG_MAX = 72;
 
   // ---------------------------------------------------------------- public
   window.MeterWall = {
-    get isOpen() { return wall.shown; },
     set onEmpty(fn) { wall.onEmpty = fn; },
     open(layout) {
       if (wall.shown && wall.layout && wall.layout.version === layout.version) return;

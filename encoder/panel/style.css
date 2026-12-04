@@ -141,7 +141,6 @@ details.eq-table p { margin: 8px 0 0; }
 .mw-row { flex: 1; min-height: 0; display: flex; gap: 8px; overflow-x: auto; scrollbar-width: thin; }
 .mw-meter { flex: 1 1 0; min-width: 56px; max-width: 200px; min-height: 0; display: flex; flex-direction: column; }
 .mw-meter canvas { flex: 1 1 0; min-height: 0; width: 100%; display: block; }
-.mw-meter.off canvas { opacity: 0.4; }
 .mw-name { padding-top: 6px; color: var(--ink); font-size: 12.5px; line-height: 18px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mw-state { min-height: 18px; color: var(--muted); font-size: 12px; line-height: 18px; text-align: center; white-space: nowrap; }
 /* the login card over the meters */
