@@ -2476,6 +2476,8 @@ struct MeterFeed {
   std::atomic<bool> stop{false};
   std::atomic<bool> done{false};
   std::atomic<int> status{0};
+  std::atomic<bool> ok{false};  // the response ended cleanly (terminating chunk received)
+  std::atomic<int> error{-1};   // httplib::Error of the finished request
   std::mutex m;
   std::string text;
   std::thread thread;
@@ -2484,7 +2486,7 @@ struct MeterFeed {
     thread = std::thread([this, port] {
       httplib::Client c(kLoopback, port);
       c.set_read_timeout(5, 0);
-      c.Get(
+      auto res = c.Get(
           "/api/meters/live",
           [this](const httplib::Response& r) {
             status = r.status;
@@ -2495,6 +2497,8 @@ struct MeterFeed {
             text.append(d, n);
             return !stop.load();
           });
+      ok = static_cast<bool>(res);
+      error = static_cast<int>(res.error());
       done = true;
     });
   }
@@ -2625,6 +2629,9 @@ TEST_CASE("encoder HTTP: a meter feed ends with a layout event when the selectio
   CHECK(lay["v"].get<uint64_t>() > v0);
   CHECK(now["groups"][0]["meters"].size() == 1);  // the output is gone
   CHECK(text.find("event: levels", at) == std::string::npos);  // nothing after the layout event
+  // The response ends with its terminating chunk: no incomplete-chunked-encoding error in a browser.
+  CHECK(feed.ok.load());
+  CHECK(feed.error.load() == static_cast<int>(httplib::Error::Success));
   feed.close();
 }
 

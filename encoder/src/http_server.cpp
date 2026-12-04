@@ -1199,7 +1199,8 @@ struct EncoderHttpServer::Impl {
         if (snap->version != start_version) {
           const std::string msg = "event: layout\ndata: " + json{{"v", snap->version}}.dump() + "\n\n";
           sink.write(msg.data(), msg.size());
-          return false;
+          sink.done();  // the terminating chunk: the response ends cleanly (no browser error)
+          return true;  // httplib stops writing once the sink is done
         }
         if (!sink.write(snap->levels_event.data(), snap->levels_event.size())) return false;
         platform::sleep_ns(kMeterIntervalNs);
