@@ -459,7 +459,7 @@ Skala nie jest w dBFS, tylko **względem poziomu odniesienia**. Poziom odniesien
 - Różowa lampka nad paskiem to przesterowanie: zapala się, gdy próbka osiągnie −0,1 dBFS lub więcej, i świeci 2 s. To jedyne miejsce, w którym ekran używa różowego koloru.
 - Jasna kreska to zatrzymany szczyt.
 - Miernik reaguje jak miernik szczytowy: rośnie natychmiast, opada o 20 dB w 1,7 s, a zatrzymany szczyt trzyma 2 s.
-- Napis „brak sygnału” pod nazwą i przygaszone paski oznaczają wejście bez pakietów, wyłączone wejście albo wyłączoną stację. Podziałki zostają czytelne.
+- Napis „brak sygnału” pod nazwą i przygaszone paski oznaczają wejście bez pakietów, wyłączone wejście. Podziałki zostają czytelne.
 
 ### Monitor w studiu
 Przycisk **Pełny ekran** w prawym górnym rogu przełącza przeglądarkę na pełny ekran. Przy stałym monitorze otwórz adres panelu w przeglądarce w trybie kiosku (pełny ekran, bez pasków i kart; jak go włączyć, opisuje dokumentacja przeglądarki) i zostaw komputer przy monitorze włączony. Ekran sam łączy się ponownie po przerwie w usłudze. Karta przeglądarki, która jest w tle, zamyka podgląd i otwiera go z powrotem po powrocie na kartę.

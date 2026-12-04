@@ -70,7 +70,7 @@
         const name = el("div", "mw-name", m.label);
         name.title = m.label;
         const state = el("div", "mw-state", "brak sygnału");
-        const box = el("div", "mw-meter off");  // dimmed until the first sample says there is a signal
+        const box = el("div", "mw-meter");
         box.append(canvas, name, state);
         row.append(box);
         const now = performance.now();
@@ -216,7 +216,6 @@
       const signal = a && a[2] ? 1 : 0;
       if (signal !== m.signal) {
         m.signal = signal;
-        m.el.classList.toggle("off", !signal);
         m.state.style.visibility = signal ? "hidden" : "visible";
       }
       if (!a) continue;
