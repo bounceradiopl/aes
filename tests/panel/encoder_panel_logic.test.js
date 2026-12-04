@@ -455,3 +455,42 @@ test("aes67 helpers", () => {
   assert.equal(L.aes67Dot({ state: "error" }), "err");
   assert.equal(L.aes67Dot({ state: "off" }), "off");
 });
+
+test("meter wall: positions and ticks follow the reference level", () => {
+  assert.equal(L.meterTopRel(-9), 9);
+  assert.equal(L.meterPos(0, -9), 1);           // full scale at the top
+  assert.equal(L.meterPos(-59, -9), 0);         // -50 under the reference at the bottom
+  assert.ok(Math.abs(L.meterPos(-9, -9) - 50 / 59) < 1e-9);
+  assert.equal(L.meterPos(-200, -9), 0);
+  assert.equal(L.meterPos(6, -9), 1);           // clamped
+  const t = L.meterTicks(-9);
+  assert.deepEqual(t.map((x) => x.label), ["FS", "+5", "0", "−3", "−6", "−10", "−15", "−20", "−25", "−30", "−40", "−50"]);
+  const t0 = L.meterTicks(0);                    // reference at full scale: nothing above 0
+  assert.equal(t0[0].label, "FS");
+  assert.ok(!t0.some((x) => x.label === "+5"));
+  const t18 = L.meterTicks(-18);                 // top +18: +5 drawn, FS at 18
+  assert.equal(t18[0].rel, 18);
+  assert.equal(L.meterZone(0), "red");
+  assert.equal(L.meterZone(-0.1), "green");
+});
+
+test("meter wall: PPM ballistics (instant attack, 20 dB in 1.7 s, 2 s hold, clip lamp)", () => {
+  let s = { level: -120, hold: -120, holdAt: 0, clipAt: -1e9 };
+  s = L.meterStep(s, -10, 0, 50);
+  assert.equal(s.level, -10);
+  s = L.meterStep(s, -120, 1700, 1700);
+  assert.ok(Math.abs(s.level - -30) < 1e-6);
+  assert.equal(s.hold, -10);                    // held
+  s = L.meterStep(s, -120, 2100, 400);
+  assert.ok(s.hold < -10);                      // released after 2 s
+  s = L.meterStep(s, -0.05, 2200, 100);
+  assert.ok(L.meterClip(s, 4100));
+  assert.ok(!L.meterClip(s, 4300));
+});
+
+test("meter wall: which screen shows without a session", () => {
+  assert.equal(L.authScreen({ password_set: false }, { groups: [{}] }), "setup");
+  assert.equal(L.authScreen({ password_set: true }, { groups: [] }), "login");
+  assert.equal(L.authScreen({ password_set: true }, null), "login");
+  assert.equal(L.authScreen({ password_set: true }, { groups: [{ station: "A", meters: [{}] }] }), "meters");
+});
