@@ -494,3 +494,52 @@ test("meter wall: which screen shows without a session", () => {
   assert.equal(L.authScreen({ password_set: true }, null), "login");
   assert.equal(L.authScreen({ password_set: true }, { groups: [{ station: "A", meters: [{}] }] }), "meters");
 });
+
+test("meter wall: decay does not depend on the frame rate", () => {
+  for (const fps of [10, 60, 1000]) {
+    const dt = 1000 / fps;
+    const steps = Math.round(1700 / dt);
+    let s = { level: -10, hold: -10, holdAt: 0, clipAt: -1e9 };
+    for (let i = 1; i <= steps; i++) s = L.meterStep(s, -120, i * dt, dt);
+    assert.ok(Math.abs(s.level - -30) < 1e-6, `fps ${fps}: level ${s.level}`);
+  }
+});
+
+test("meter wall: odd time steps and silence", () => {
+  const st = { level: -10, hold: -10, holdAt: 0, clipAt: -1e9 };
+  assert.equal(L.meterStep(st, -120, 100, 0).level, -10);          // no time, no fall
+  assert.equal(L.meterStep(st, -120, 100, 1e9).level, -120);       // long gap: back to the peak
+  assert.equal(L.meterStep(st, -120, 100, Infinity).level, -120);
+  assert.deepEqual(L.meterStep(st, -Infinity, 100, 50), L.meterStep(st, -120, 100, 50));
+});
+
+test("meter wall: NaN or missing peak and time never poison the state", () => {
+  const bad = [NaN, undefined];
+  let s = { level: -120, hold: -120, holdAt: 0, clipAt: -1e9 };
+  for (const p of bad) for (const dt of bad) s = L.meterStep(s, p, 100, dt);
+  for (const v of [s.level, s.hold, s.holdAt, s.clipAt]) assert.ok(!Number.isNaN(v));
+  s = L.meterStep(s, -5, 200, 50);
+  assert.equal(s.level, -5);                    // a later real peak still registers
+  assert.equal(s.hold, -5);
+});
+
+test("meter wall: a negative time step does not raise the level", () => {
+  const st = { level: -30, hold: -30, holdAt: 0, clipAt: -1e9 };
+  assert.equal(L.meterStep(st, -120, 100, -1000).level, -30);
+  assert.equal(L.meterStep(st, -120, 100, -Infinity).level, -30);
+});
+
+test("meter wall: clip lamp is off at exactly 2 s after the clip", () => {
+  const s = { level: -0.05, hold: -0.05, holdAt: 2200, clipAt: 2200 };
+  assert.ok(L.meterClip(s, 4199));              // lit until 2000 ms
+  assert.ok(!L.meterClip(s, 4200));             // off at exactly 2000 ms
+});
+
+test("meter wall: non-finite positions and missing auth state", () => {
+  assert.equal(L.meterPos(NaN, -9), 0);
+  assert.equal(L.meterPos(undefined, -9), 0);
+  assert.equal(L.meterPos(Infinity, -9), 1);
+  assert.equal(L.meterPos(-Infinity, -9), 0);
+  assert.equal(L.authScreen(null, { groups: [{}] }), "setup");
+  assert.equal(L.authScreen(undefined, null), "setup");
+});

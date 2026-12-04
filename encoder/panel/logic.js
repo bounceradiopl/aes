@@ -489,10 +489,11 @@
   // Full scale on the reference scale: reference -9 gives +9.
   L.meterTopRel = (ref) => -ref;
 
-  // Bar position 0..1 from the bottom, clamped.
+  // Bar position 0..1 from the bottom, clamped. NaN and -Infinity give 0.
   L.meterPos = (dbfs, ref) => {
     const span = L.meterTopRel(ref) - L.METER.floorRel;
-    return Math.min(1, Math.max(0, (dbfs - ref - L.METER.floorRel) / span));
+    const p = (dbfs - ref - L.METER.floorRel) / span;
+    return p > 0 ? Math.min(1, p) : 0;
   };
 
   // Scale ticks. The top is labelled "FS"; a tick equal to the top is not repeated, and a tick
@@ -512,8 +513,12 @@
 
   // One ballistics step. Attack is instant; the level falls 20 dB per 1.7 s. The hold keeps the
   // highest level for holdMs, then it follows the falling level until a higher level is reached.
+  // A missing or NaN peak counts as silence; a missing, NaN or negative time step adds no fall.
   L.meterStep = (st, peakDbfs, nowMs, dtMs) => {
-    const level = Math.max(peakDbfs, st.level - (L.METER.decayDbPerS * dtMs) / 1000);
+    const peak = peakDbfs >= -Infinity ? peakDbfs : -Infinity;
+    const dt = dtMs > 0 ? dtMs : 0;
+    const fall = Math.min((L.METER.decayDbPerS * dt) / 1000, 1e6); // capped: Infinity - Infinity is NaN
+    const level = Math.max(peak, st.level - fall);
     let { hold, holdAt } = st;
     if (level >= hold) {
       hold = level;
@@ -521,15 +526,16 @@
     } else if (nowMs - holdAt >= L.METER.holdMs) {
       hold = level;
     }
-    const clipAt = peakDbfs >= L.METER.clipDbfs ? nowMs : st.clipAt;
+    const clipAt = peak >= L.METER.clipDbfs ? nowMs : st.clipAt;
     return { level, hold, holdAt, clipAt };
   };
 
-  // The clip lamp is lit for clipMs after the last clip.
+  // The clip lamp is lit for clipMs after the last clip: on from the clip up to, not including,
+  // clipAt + 2000 ms.
   L.meterClip = (st, nowMs) => nowMs - st.clipAt < L.METER.clipMs;
 
-  // Which screen to show without a session: setup (no password yet), meters (a password and at
-  // least one meter), or login.
+  // Which screen to show without a session: setup (no password yet, or no auth state), meters (a
+  // password and at least one meter), or login.
   L.authScreen = (authState, layout) =>
-    !authState.password_set ? "setup" : (layout && layout.groups && layout.groups.length ? "meters" : "login");
+    !(authState && authState.password_set) ? "setup" : (layout && layout.groups && layout.groups.length ? "meters" : "login");
 })(typeof module !== "undefined" && module.exports ? module.exports : (window.EncoderLogic = {}));
