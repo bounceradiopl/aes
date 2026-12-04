@@ -93,14 +93,33 @@ bool is_ipv4_literal(const std::string& s) {
   return parts == 4;
 }
 
-// May the meter routes answer this request? Only when the Host header (port stripped) is an IPv4
-// literal, a bracketed IPv6 literal, "localhost" or this computer's own name (its first label,
-// case-insensitive). Anything else is a name a web page could point at the encoder (DNS rebinding,
-// ruling R11). A missing, empty or repeated Host is refused.
-bool is_meter_host(const httplib::Request& req) {
+std::string lower_ascii(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+// The Host names of this computer that the meter routes accept (ruling R12), lower-case: its bare
+// names, "<DNS host name>.local" and "<DNS host name>.<its own DNS domain>" (when it has one).
+// Collected once at server start. No other suffix: "<name>.evil.example" must not pass.
+std::set<std::string> own_host_names() {
+  const platform::ComputerNames n = platform::computer_names();
+  std::set<std::string> out;
+  for (const std::string& b : n.bare)
+    if (!b.empty()) out.insert(lower_ascii(b));
+  if (!n.dns_host.empty()) {
+    out.insert(lower_ascii(n.dns_host) + ".local");
+    if (!n.dns_domain.empty()) out.insert(lower_ascii(n.dns_host) + "." + lower_ascii(n.dns_domain));
+  }
+  return out;
+}
+
+// May the meter routes answer this request? Only when the Host header (port stripped, lower-cased)
+// is an IPv4 literal, a bracketed IPv6 literal, "localhost" or exactly one of `own_names`. Any other
+// name is one a web page could point at the encoder (DNS rebinding, rulings R11 and R12). A
+// missing, empty or repeated Host is refused.
+bool is_meter_host(const httplib::Request& req, const std::set<std::string>& own_names) {
   if (req.get_header_value_count("Host") != 1) return false;
-  std::string host = req.get_header_value("Host");
-  for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  std::string host = lower_ascii(req.get_header_value("Host"));
 
   if (!host.empty() && host[0] == '[') {  // [IPv6] or [IPv6]:port
     const size_t close = host.find(']');
@@ -116,13 +135,8 @@ bool is_meter_host(const httplib::Request& req) {
     if (!all_digits(host.substr(colon + 1), 5)) return false;
     host.resize(colon);
   }
-  if (host.empty() || host.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz-._") != std::string::npos) return false;
-  if (host == "localhost" || is_ipv4_literal(host)) return true;
-
-  std::string own = platform::computer_name();
-  if (own.empty()) return false;
-  for (char& c : own) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return host.substr(0, host.find('.')) == own;
+  if (host.empty()) return false;
+  return host == "localhost" || is_ipv4_literal(host) || own_names.count(host) > 0;
 }
 
 // The meter wall layout as the public route shows it: names and opaque keys, nothing else (spec §6).
@@ -644,6 +658,7 @@ struct EncoderHttpServer::Impl {
   std::thread thread;
   std::atomic<bool> stopping{false};
   std::atomic<int> meter_feeds{0};  // open public meter feeds (kMaxMeterFeeds)
+  const std::set<std::string> own_names = own_host_names();  // Host names the meter routes accept besides IPs and localhost
   // The levels every meter feed sends: read from the engine at most every kMeterCacheNs, so 16
   // feeds do not take the engine lock 320 times a second.
   struct MeterSnapshot {
@@ -1226,7 +1241,7 @@ struct EncoderHttpServer::Impl {
 
     // ---- the meter wall (public, read only; spec §6) ----
     get("/api/meters", kPublic, [this](const httplib::Request& req, httplib::Response& res) {
-      if (!is_meter_host(req)) return send_error(res, 403, kMeterHostRefusal);
+      if (!is_meter_host(req, own_names)) return send_error(res, 403, kMeterHostRefusal);
       MeterLayout layout;
       if (engine.config().password_hash.empty()) {
         layout.reference_dbfs = engine.config().meter_reference_dbfs;  // version 0, no groups
@@ -1240,7 +1255,7 @@ struct EncoderHttpServer::Impl {
     // Server-sent events: levels every 50 ms. No session. When the layout changes the feed sends a
     // layout event and ends (the panel fetches the layout again). At most kMaxMeterFeeds at once.
     get("/api/meters/live", kPublic, [this](const httplib::Request& req, httplib::Response& res) {
-      if (!is_meter_host(req)) return send_error(res, 403, kMeterHostRefusal);  // before a slot is taken
+      if (!is_meter_host(req, own_names)) return send_error(res, 403, kMeterHostRefusal);  // before a slot is taken
       if (meter_feeds.fetch_add(1) >= kMaxMeterFeeds) {
         meter_feeds.fetch_sub(1);
         return send_error(res, 503, "Za dużo otwartych ekranów mierników (16)");

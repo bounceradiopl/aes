@@ -2701,50 +2701,79 @@ TEST_CASE("encoder HTTP: the meter routes answer only to an IP address, localhos
   f.setup_and_login();
   REQUIRE(f.post("/api/stations", meter_station_json())->status == 200);
   const uint16_t port = f.server->port();
-  const std::string name = bp::computer_name();
-  std::string upper = name;
-  for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  const bp::ComputerNames own = bp::computer_names();
+  REQUIRE_FALSE(own.bare.empty());
   const std::string refusal = "Ekran mierników jest dostępny tylko pod adresem IP albo nazwą tego komputera";
+  const auto upper_case = [](std::string t) {
+    for (char& c : t) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return t;
+  };
 
-  const auto get_with_host = [&](const char* path, const std::string& host) {
+  // Short timeouts everywhere: a regression (a refused feed that streams) must fail, not hang.
+  // /api/meters/live is read through try_meter_feed, which stops after the first chunk.
+  const auto get_meters = [&](const std::string& host) {
     httplib::Client c(kLoopback, port);
-    c.set_read_timeout(20, 0);
-    return c.Get(path, httplib::Headers{{"Host", host}});
+    c.set_read_timeout(5, 0);
+    return c.Get("/api/meters", httplib::Headers{{"Host", host}});
+  };
+  // A feed slot of a test client that went is freed when the server notices (its next write fails),
+  // so an allowed host may need a retry; a refusal never does.
+  const auto feed_opens = [&](const std::string& host) {
+    return wait_for([&] { return try_meter_feed(port, nullptr, {{"Host", host}}) == 200; }, kFeedWaitMs);
   };
 
   // the default Host of the client (127.0.0.1:<port>) passes on both routes
   CHECK(f.client->Get("/api/meters")->status == 200);
   CHECK(try_meter_feed(port) == 200);
 
-  // allowed Host values
+  // allowed Host values: IPs, localhost, the computer's own names (ruling R12)
   std::vector<std::string> allowed = {"localhost", "LOCALHOST:1234", "Localhost", "[::1]:8070", "[::1]", "[fe80::1]:8070",
                                       "192.168.1.20", "192.168.1.20:8070", "10.0.0.1:80"};
-  if (!name.empty()) {
-    allowed.push_back(name);
-    allowed.push_back(name + ":8070");
-    allowed.push_back(upper + ".example.local");
-    allowed.push_back(upper + ".example.local:8070");
+  for (const std::string& bare : own.bare) {
+    allowed.push_back(bare);
+    allowed.push_back(upper_case(bare));
+    allowed.push_back(bare + ":8070");
+  }
+  if (!own.dns_host.empty()) {
+    allowed.push_back(own.dns_host + ".local");
+    allowed.push_back(upper_case(own.dns_host) + ".LOCAL:8070");
+    if (!own.dns_domain.empty()) {
+      allowed.push_back(own.dns_host + "." + own.dns_domain);
+      allowed.push_back(upper_case(own.dns_host + "." + own.dns_domain) + ":8070");
+    } else {
+      MESSAGE("this computer has no DNS domain: <name>.<domain> is not tested");
+    }
   }
   for (const std::string& host : allowed) {
-    auto r = get_with_host("/api/meters", host);
+    auto r = get_meters(host);
     REQUIRE_MESSAGE(r, host);
     CHECK_MESSAGE(r->status == 200, host);
-    CHECK_MESSAGE(try_meter_feed(port, nullptr, {{"Host", host}}) == 200, host);
+    CHECK_MESSAGE(feed_opens(host), host);
   }
 
   // refused Host values
   std::vector<std::string> refused = {"evil.example", "evil.example:8070", "127.0.0.1.evil.example", "1.2.3.evil.example",
-                                      "999.1.1.1", "[evil]", "[::1", "", " "};
-  if (name != "localhost") refused.push_back("localhost.evil.example");
-  if (!name.empty()) refused.push_back("x" + name + ".example");
+                                      "999.1.1.1", "[evil]", "[::1", "", " ", "localhost.evil.example"};
+  for (const std::string& bare : own.bare) {
+    refused.push_back(bare + ".evil.example");
+    refused.push_back(bare + "x");
+    refused.push_back("x" + bare);
+    refused.push_back(bare + ".local.evil.example");
+    refused.push_back(bare + ".example.local");  // another name under .local is not this computer
+  }
+  if (!own.dns_host.empty() && !own.dns_domain.empty())
+    refused.push_back(own.dns_host + "." + own.dns_domain + ".evil.example");
   for (const std::string& host : refused) {
-    for (const char* path : {"/api/meters", "/api/meters/live"}) {
-      auto r = get_with_host(path, host);
-      const std::string what = std::string(path) + " Host: '" + host + "'";
-      REQUIRE_MESSAGE(r, what);
-      CHECK_MESSAGE(r->status == 403, what);
-      CHECK_MESSAGE(json::parse(r->body)["error"] == refusal, what);
-    }
+    const std::string what = "Host: '" + host + "'";
+    auto r = get_meters(host);
+    REQUIRE_MESSAGE(r, what);
+    CHECK_MESSAGE(r->status == 403, what);
+    CHECK_MESSAGE(json::parse(r->body)["error"] == refusal, what);
+    std::string body;
+    CHECK_MESSAGE(try_meter_feed(port, &body, {{"Host", host}}) == 403, what);
+    CHECK_MESSAGE(body.find("event:") == std::string::npos, what);
+    const json err = json::parse(body, nullptr, false);
+    CHECK_MESSAGE((err.is_object() && err.value("error", "") == refusal), what);
   }
 
   // refused feeds take no slot: after many refusals a normal feed opens, and so do 16 at once
@@ -2766,9 +2795,13 @@ TEST_CASE("encoder HTTP: the meter routes answer only to an IP address, localhos
   for (auto& feed : feeds) feed->close();
 
   // the other routes do not look at the Host
-  CHECK(get_with_host("/api/health", "evil.example")->status == 200);
-  CHECK(get_with_host("/api/auth-state", "evil.example")->status == 200);
-  CHECK(get_with_host("/", "evil.example")->status == 200);
+  for (const char* path : {"/api/health", "/api/auth-state", "/"}) {
+    httplib::Client c(kLoopback, port);
+    c.set_read_timeout(5, 0);
+    auto r = c.Get(path, httplib::Headers{{"Host", "evil.example"}});
+    REQUIRE_MESSAGE(r, path);
+    CHECK_MESSAGE(r->status == 200, path);
+  }
 }
 
 TEST_CASE("encoder HTTP: a meter feed ends when the server stops") {

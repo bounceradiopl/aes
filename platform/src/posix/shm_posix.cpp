@@ -199,6 +199,18 @@ std::string computer_name() {
   return s;
 }
 
+ComputerNames computer_names() {
+  ComputerNames out;
+  char buf[256] = {};
+  if (gethostname(buf, sizeof(buf) - 1) != 0) return out;
+  const std::string full(buf);
+  const auto dot = full.find('.');
+  out.dns_host = full.substr(0, dot);
+  if (dot != std::string::npos) out.dns_domain = full.substr(dot + 1);
+  if (!out.dns_host.empty()) out.bare.push_back(out.dns_host);
+  return out;
+}
+
 std::string executable_dir() {
   std::string path;
 #ifdef __APPLE__
