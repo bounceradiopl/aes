@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -70,6 +71,59 @@ int64_t now_ns() { return platform::monotonic_ns() + g_clock_offset_ns.load(); }
 double round1(double v) { return std::round(v * 10.0) / 10.0; }
 
 json peaks(const float (&p)[2]) { return json::array({round1(p[0]), round1(p[1])}); }
+
+constexpr const char* kMeterHostRefusal = "Ekran mierników jest dostępny tylko pod adresem IP albo nazwą tego komputera";
+
+bool all_digits(const std::string& s, size_t max_len) {
+  return !s.empty() && s.size() <= max_len && s.find_first_not_of("0123456789") == std::string::npos;
+}
+
+// A dotted-decimal IPv4 literal: four parts of 1-3 digits, each 0-255.
+bool is_ipv4_literal(const std::string& s) {
+  int parts = 0;
+  size_t start = 0;
+  while (true) {
+    const size_t dot = s.find('.', start);
+    const std::string part = s.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+    if (!all_digits(part, 3) || std::stoi(part) > 255) return false;
+    ++parts;
+    if (dot == std::string::npos) break;
+    start = dot + 1;
+  }
+  return parts == 4;
+}
+
+// May the meter routes answer this request? Only when the Host header (port stripped) is an IPv4
+// literal, a bracketed IPv6 literal, "localhost" or this computer's own name (its first label,
+// case-insensitive). Anything else is a name a web page could point at the encoder (DNS rebinding,
+// ruling R11). A missing, empty or repeated Host is refused.
+bool is_meter_host(const httplib::Request& req) {
+  if (req.get_header_value_count("Host") != 1) return false;
+  std::string host = req.get_header_value("Host");
+  for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+  if (!host.empty() && host[0] == '[') {  // [IPv6] or [IPv6]:port
+    const size_t close = host.find(']');
+    if (close == std::string::npos) return false;
+    const std::string rest = host.substr(close + 1);
+    if (!rest.empty() && !(rest[0] == ':' && all_digits(rest.substr(1), 5))) return false;
+    const std::string addr = host.substr(1, close - 1);
+    return addr.find(':') != std::string::npos && addr.find_first_not_of("0123456789abcdef:.") == std::string::npos;
+  }
+
+  const size_t colon = host.find(':');
+  if (colon != std::string::npos) {
+    if (!all_digits(host.substr(colon + 1), 5)) return false;
+    host.resize(colon);
+  }
+  if (host.empty() || host.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz-._") != std::string::npos) return false;
+  if (host == "localhost" || is_ipv4_literal(host)) return true;
+
+  std::string own = platform::computer_name();
+  if (own.empty()) return false;
+  for (char& c : own) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return host.substr(0, host.find('.')) == own;
+}
 
 // The meter wall layout as the public route shows it: names and opaque keys, nothing else (spec §6).
 json meter_layout_json(const MeterLayout& l) {
@@ -1171,7 +1225,8 @@ struct EncoderHttpServer::Impl {
     });
 
     // ---- the meter wall (public, read only; spec §6) ----
-    get("/api/meters", kPublic, [this](const httplib::Request&, httplib::Response& res) {
+    get("/api/meters", kPublic, [this](const httplib::Request& req, httplib::Response& res) {
+      if (!is_meter_host(req)) return send_error(res, 403, kMeterHostRefusal);
       MeterLayout layout;
       if (engine.config().password_hash.empty()) {
         layout.reference_dbfs = engine.config().meter_reference_dbfs;  // version 0, no groups
@@ -1184,7 +1239,8 @@ struct EncoderHttpServer::Impl {
 
     // Server-sent events: levels every 50 ms. No session. When the layout changes the feed sends a
     // layout event and ends (the panel fetches the layout again). At most kMaxMeterFeeds at once.
-    get("/api/meters/live", kPublic, [this](const httplib::Request&, httplib::Response& res) {
+    get("/api/meters/live", kPublic, [this](const httplib::Request& req, httplib::Response& res) {
+      if (!is_meter_host(req)) return send_error(res, 403, kMeterHostRefusal);  // before a slot is taken
       if (meter_feeds.fetch_add(1) >= kMaxMeterFeeds) {
         meter_feeds.fetch_sub(1);
         return send_error(res, 503, "Za dużo otwartych ekranów mierników (16)");

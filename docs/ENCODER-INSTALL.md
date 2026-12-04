@@ -467,8 +467,11 @@ Przycisk **Pełny ekran** w prawym górnym rogu przełącza przeglądarkę na pe
 ### Limit ekranów
 Usługa obsługuje **16 otwartych ekranów mierników naraz**. Serwer odmawia siedemnastemu ekranowi (503). Ten ekran pokazuje tylko „Ponowne łączenie…” (przeglądarka nie czyta treści odmowy) i próbuje co 10 s, aż zwolni się miejsce. Jedna przeglądarka otwiera najwyżej 6 połączeń z jednym adresem, więc nie otwieraj wielu kart z ekranem na jednym komputerze.
 
+### Jak otworzyć ekran
+Otwórz ekran pod **adresem IP** enkodera albo pod **nazwą tego komputera**, np. `http://192.168.1.20:8070` albo `http://ENKODER:8070` (także `http://localhost:8070` na samym enkoderze). Pod inną nazwą DNS (aliasem) panel pokazuje zwykłe logowanie zamiast mierników. To ochrona przed złośliwymi stronami WWW, które mogłyby podszyć się pod enkoder przez własną nazwę domeny.
+
 ### Bezpieczeństwo
-**Ekran mierników jest publiczny w sieci lokalnej. Każdy komputer, który otworzy adres panelu, widzi nazwy stacji, nazwy wybranych wejść i ich poziomy, bez hasła.** Ekran jest tylko do odczytu i nie pokazuje adresów, portów, SDP, haseł, kluczy, nazw strumieni ani serwerów. **Nie wybieraj wejść, których nazwy są poufne** (nazwa wejścia jest podpisem miernika, więc nadaj wejściu neutralną nazwę). Panel nadal należy ustawić tylko w zaufanej sieci (rozdział 16).
+**Ekran mierników jest publiczny w sieci lokalnej. Każdy komputer, który otworzy adres panelu, widzi nazwy stacji, nazwy wybranych wejść i ich poziomy, bez hasła.** Ekran jest tylko do odczytu i nie pokazuje adresów, portów, SDP, haseł, kluczy, nazw strumieni ani serwerów. **Nie wybieraj wejść, których nazwy są poufne** (nazwa wejścia jest podpisem miernika, więc nadaj wejściu neutralną nazwę). Panel nadal należy ustawić tylko w zaufanej sieci (rozdział 16). Dla ochrony przed złośliwymi stronami WWW ekran odpowiada tylko na adres z IP albo z nazwą tego komputera (część „Jak otworzyć ekran”); żądanie z inną nazwą dostaje odmowę 403.
 
 ## 13. Statystyki i logi
 
@@ -498,7 +501,7 @@ Usługa obsługuje **16 otwartych ekranów mierników naraz**. Serwer odmawia si
 |---|---|
 | Ikona czerwona, panel się nie otwiera | `services.msc` → Bounce Encoder → Uruchom; log `C:\ProgramData\Bounce Encoder\logs\bounce-encoder.log`; Dziennik zdarzeń (Aplikacja, źródło „Bounce Encoder”) |
 | Ikona żółta | panel → Stacje: który strumień nie nadaje albo które wejście nie ma sygnału |
-| Ekran mierników się nie pokazuje (jest logowanie) | hasło musi być ustawione i co najmniej jeden miernik wybrany: przełączniki „Na ekranie mierników” i „Wyjście stacji na ekranie mierników” w edycji stacji, stacja włączona (rozdział 12) |
+| Ekran mierników się nie pokazuje (jest logowanie) | hasło musi być ustawione i co najmniej jeden miernik wybrany: przełączniki „Na ekranie mierników” i „Wyjście stacji na ekranie mierników” w edycji stacji, stacja włączona; panel musi być otwarty pod adresem IP albo nazwą komputera enkodera, a nie pod aliasem DNS (rozdział 12) |
 | Ekran mierników pokazuje „Ponowne łączenie…” | usługa się zatrzymała albo zerwano połączenie z komputerem enkodera; może też być otwartych już 16 ekranów, a siedemnasty czeka (rozdział 12) |
 | Wejście „brak sygnału” | czy źródło nadaje; SDP (adres, port); wybrana karta sieciowa AoIP (Ustawienia…); IGMP na przełączniku; zapora. Jeśli w Statystykach rosną **Przepełnienia** (pakiety przychodzą, ale są odrzucane): PTP niezsynchronizowany, więc czas źródła i Bounce Encodera się nie zgadza (rozdział 14): domena PTP, karta AoIP, w32time zajmujący porty 319/320, zapora |
 | Wejście z błędem „nieprawidłowy SDP” | SDP musi opisywać L16/L24, 48 kHz, 1–2 kanały, adres multicast; wklej cały plik |
@@ -528,7 +531,7 @@ Przy zatrzymaniu usługi ze stacjami z processingiem log ma wpis „Processing: 
 ## 16. Znane ograniczenia
 
 - **Panel tylko w zaufanej sieci.** Biblioteka HTTP panelu czyta bardzo długie pierwsze wiersze żądań w całości, zanim sprawdzi logowanie. Komputer z dostępem do portu panelu może w ten sposób zająć dużo pamięci usługi. Ustaw adres panelu na kartę sieci administracyjnej albo `127.0.0.1` (rozdział 4) i nie wystawiaj portu 8070 do internetu (z zewnątrz tylko przez odwrotne proxy z HTTPS i własnym uwierzytelnieniem). Poprawka przyjdzie z aktualizacją biblioteki, wspólną dla BounceAES Master i Bounce Encoder.
-- **Ekran mierników jest publiczny w sieci lokalnej** (rozdział 12): pokazuje nazwy stacji i wybranych wejść oraz poziomy każdemu, kto otworzy adres panelu. Naraz działa najwyżej 16 ekranów.
+- **Ekran mierników jest publiczny w sieci lokalnej** (rozdział 12): pokazuje nazwy stacji i wybranych wejść oraz poziomy każdemu, kto otworzy adres panelu. Naraz działa najwyżej 16 ekranów. Ekran otwiera się tylko pod adresem IP albo nazwą tego komputera; pod aliasem DNS jest zwykłe logowanie.
 - Panel obsługuje jedno żądanie na połączenie (zabezpieczenie przed przemycaniem żądań); dla panelu nie ma to odczuwalnego kosztu.
 - Brak TLS do Icecasta, brak metadanych ICY (tytułów) i RDS: to robią inne systemy.
 - Stereo Tool: tylko processing audio stacji (bez wyjścia FM/MPX, RDS, UECP i okna Stereo Tool), tylko wersja 11.07 dołączona do pełnego instalatora (rozdział 10), tylko na stacji (nie na pojedynczym strumieniu). Interfejs WWW Stereo Tool działa tylko na komputerze enkodera (rozdział 10). Po awarii Stereo Tool trzeba uruchomić ponownie usługę.

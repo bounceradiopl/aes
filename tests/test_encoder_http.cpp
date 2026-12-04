@@ -2518,13 +2518,13 @@ struct MeterFeed {
 };
 
 // One attempt to open a feed: the status the server answered (0: no answer). Reads one chunk and goes.
-int try_meter_feed(uint16_t port, std::string* body = nullptr) {
+int try_meter_feed(uint16_t port, std::string* body = nullptr, const httplib::Headers& headers = {}) {
   httplib::Client c(kLoopback, port);
   c.set_read_timeout(5, 0);
   int status = 0;
   std::string got;
   c.Get(
-      "/api/meters/live",
+      "/api/meters/live", headers,
       [&](const httplib::Response& r) {
         status = r.status;
         return true;
@@ -2694,6 +2694,81 @@ TEST_CASE("encoder HTTP: at most 16 meter feeds") {
   open_all(feeds);
   seventeenth_is_refused();
   close_all(feeds);
+}
+
+TEST_CASE("encoder HTTP: the meter routes answer only to an IP address, localhost or this computer's name") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", meter_station_json())->status == 200);
+  const uint16_t port = f.server->port();
+  const std::string name = bp::computer_name();
+  std::string upper = name;
+  for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  const std::string refusal = "Ekran mierników jest dostępny tylko pod adresem IP albo nazwą tego komputera";
+
+  const auto get_with_host = [&](const char* path, const std::string& host) {
+    httplib::Client c(kLoopback, port);
+    c.set_read_timeout(20, 0);
+    return c.Get(path, httplib::Headers{{"Host", host}});
+  };
+
+  // the default Host of the client (127.0.0.1:<port>) passes on both routes
+  CHECK(f.client->Get("/api/meters")->status == 200);
+  CHECK(try_meter_feed(port) == 200);
+
+  // allowed Host values
+  std::vector<std::string> allowed = {"localhost", "LOCALHOST:1234", "Localhost", "[::1]:8070", "[::1]", "[fe80::1]:8070",
+                                      "192.168.1.20", "192.168.1.20:8070", "10.0.0.1:80"};
+  if (!name.empty()) {
+    allowed.push_back(name);
+    allowed.push_back(name + ":8070");
+    allowed.push_back(upper + ".example.local");
+    allowed.push_back(upper + ".example.local:8070");
+  }
+  for (const std::string& host : allowed) {
+    auto r = get_with_host("/api/meters", host);
+    REQUIRE_MESSAGE(r, host);
+    CHECK_MESSAGE(r->status == 200, host);
+    CHECK_MESSAGE(try_meter_feed(port, nullptr, {{"Host", host}}) == 200, host);
+  }
+
+  // refused Host values
+  std::vector<std::string> refused = {"evil.example", "evil.example:8070", "127.0.0.1.evil.example", "1.2.3.evil.example",
+                                      "999.1.1.1", "[evil]", "[::1", "", " "};
+  if (name != "localhost") refused.push_back("localhost.evil.example");
+  if (!name.empty()) refused.push_back("x" + name + ".example");
+  for (const std::string& host : refused) {
+    for (const char* path : {"/api/meters", "/api/meters/live"}) {
+      auto r = get_with_host(path, host);
+      const std::string what = std::string(path) + " Host: '" + host + "'";
+      REQUIRE_MESSAGE(r, what);
+      CHECK_MESSAGE(r->status == 403, what);
+      CHECK_MESSAGE(json::parse(r->body)["error"] == refusal, what);
+    }
+  }
+
+  // refused feeds take no slot: after many refusals a normal feed opens, and so do 16 at once
+  for (int i = 0; i < 20; ++i) CHECK(try_meter_feed(port, nullptr, {{"Host", "evil.example"}}) == 403);
+  std::vector<std::unique_ptr<MeterFeed>> feeds;
+  // (a slot of a feed that a test client closed is freed when the server notices: a retry may be needed)
+  for (int i = 0; i < 16; ++i) {
+    REQUIRE(wait_for(
+        [&] {
+          feeds.push_back(std::make_unique<MeterFeed>(port));
+          const bool ok = wait_for([&] { return feeds.back()->has("event: levels") || feeds.back()->done.load(); }, kFeedWaitMs);
+          if (ok && feeds.back()->status == 200) return true;
+          feeds.pop_back();
+          return false;
+        },
+        kFeedWaitMs));
+  }
+  CHECK(try_meter_feed(port) == 503);
+  for (auto& feed : feeds) feed->close();
+
+  // the other routes do not look at the Host
+  CHECK(get_with_host("/api/health", "evil.example")->status == 200);
+  CHECK(get_with_host("/api/auth-state", "evil.example")->status == 200);
+  CHECK(get_with_host("/", "evil.example")->status == 200);
 }
 
 TEST_CASE("encoder HTTP: a meter feed ends when the server stops") {
