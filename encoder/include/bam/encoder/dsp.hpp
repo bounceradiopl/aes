@@ -145,6 +145,8 @@ class PeakMeter {
   void add(const float* stereo, size_t frames, int64_t now_ns);  // interleaved L/R
   void publish(float l, float r, int64_t now_ns);  // for a writer that already has the window's peaks
   std::array<float, 2> last(int64_t now_ns) const;  // linear 0..
+  // True when a window was published within stale_ns of now_ns (a writer that is delivering).
+  bool fresh(int64_t now_ns) const;
 
  private:
   static constexpr int64_t kNever = INT64_MIN;

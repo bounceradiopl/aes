@@ -398,9 +398,14 @@ class ProcessingWorker {
   void fade_out() { fade_wanted_.store(true, std::memory_order_relaxed); }
   bool faded_out() const { return faded_out_.load(std::memory_order_acquire); }
   ProcessingStatus status() const;
-  // Any thread: the highest sample (linear, per side) of the last 50 ms the streams were given,
-  // 0 when nothing was delivered for 200 ms (spec: the meter wall's station output).
-  std::array<float, 2> output_meter() const;
+  // Any thread: whether the station output is on the meter wall. Only then does the output thread
+  // look at the samples it delivers (spec §5: no extra work for a station without the meter).
+  void set_meter_wanted(bool wanted) { meter_wanted_.store(wanted, std::memory_order_relaxed); }
+  bool meter_wanted() const { return meter_wanted_.load(std::memory_order_relaxed); }
+  // Any thread: the highest sample (linear, per side) of the last 50 ms the streams were given;
+  // nullopt unless the meter is wanted and a window was published within 200 ms (a worker that is
+  // not delivering: the caller reads the station's mix instead).
+  std::optional<std::array<float, 2>> output_meter() const;
   // Any thread: the state changes after event `since` (0: all kept), oldest first; returns the
   // seq to pass next time. Only the last kEventSlots - 1 are kept: the caller sees the gap in seq.
   uint64_t events_since(uint64_t since, std::vector<ProcessingEvent>* out) const;
@@ -449,7 +454,8 @@ class ProcessingWorker {
   AudioQueue in_;
   std::shared_ptr<Core> core_;
   std::function<void(const float*, size_t, uint64_t)> output_tap_;
-  PeakMeter out_meter_{kStationRate / 20};  // written by deliver() (the output thread)
+  PeakMeter out_meter_{kStationRate / 20};  // written by deliver() (the output thread) while wanted
+  std::atomic<bool> meter_wanted_{false};
 
   std::mutex streams_m_;
   std::shared_ptr<const std::vector<std::shared_ptr<StreamWorker>>> pending_streams_;

@@ -359,12 +359,16 @@ TEST_CASE("encoder dsp: peak meter windows are published, read without reset, an
   buf[2 * 300 + 1] = 0.25f;  // R
   m.add(buf.data(), 470, 0);
   CHECK(m.last(0)[0] == 0.0f);  // nothing published before a full window
+  CHECK_FALSE(m.fresh(0));
   m.add(buf.data() + 940, 10, 0);
+  CHECK(m.fresh(10));
   auto a = m.last(10);
   CHECK(a[0] == doctest::Approx(0.5f));
   CHECK(a[1] == doctest::Approx(0.25f));
   CHECK(m.last(10)[0] == doctest::Approx(0.5f));  // reading does not reset
   CHECK(m.last(2'000'000)[0] == 0.0f);            // stale
+  CHECK(m.fresh(1'000'000));                      // exactly stale_ns after the window: still fresh
+  CHECK_FALSE(m.fresh(2'000'000));
 
   // the next window starts empty: a quiet window replaces the loud one
   std::vector<float> quiet(960, 0.0f);

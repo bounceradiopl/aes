@@ -3114,7 +3114,7 @@ TEST_CASE("encoder engine: the output meter reads what the streams get with proc
   be::StationConfig st = aes67_station(group, kInPort);
   st.aes67_output.enabled = false;
   st.inputs[0].meter = true;
-  st.meter_output = true;
+  st.meter_output = false;  // only the input is on the wall to begin with
   st.processing = processing("Plus6.sts");
   cfg.stations = {st};
   cfg = ready(cfg);
@@ -3122,12 +3122,24 @@ TEST_CASE("encoder engine: the output meter reads what the streams get with proc
   REQUIRE(engine.put_preset("Plus6.sts", fake_preset(std::pow(10.0, 6.0 / 20.0), 64)).ok());  // +6 dB
   std::string err;
   REQUIRE_MESSAGE(engine.start(cfg, &err), err);
-  const be::MeterLayout layout = engine.meter_layout();
-  REQUIRE(layout.groups.size() == 1);
-  REQUIRE(layout.groups[0].meters.size() == 2);
-  const std::string in_key = layout.groups[0].meters[0].key, out_key = layout.groups[0].meters[1].key;
+  const be::MeterLayout first = engine.meter_layout();
+  REQUIRE(first.groups.size() == 1);
+  REQUIRE(first.groups[0].meters.size() == 1);  // the input only
+  const std::string in_key = first.groups[0].meters[0].key;
   AesSender send(engine, group, kInPort, sine_m12);
   REQUIRE(processing_running(engine, "s1"));
+  CHECK(wait_for([&] { return meter_reads(engine, in_key, -12.0); }, 10000));
+
+  // the station output joins the wall while processing runs: only that setting changes, and the
+  // worker starts measuring what it delivers
+  cfg.stations[0].meter_output = true;
+  engine.apply_config(ready(cfg));
+  const be::MeterLayout layout = engine.meter_layout();
+  CHECK(layout.version > first.version);
+  REQUIRE(layout.groups.size() == 1);
+  REQUIRE(layout.groups[0].meters.size() == 2);
+  const std::string out_key = layout.groups[0].meters[1].key;
+  CHECK(processing_of(engine, "s1").state == be::ProcessingState::Running);
   // through Stereo Tool: -12 dBFS in, +6 dB, so about -6 dBFS out
   CHECK(wait_for([&] { return meter_reads(engine, out_key, -6.0) && meter_reads(engine, in_key, -12.0); }, 10000));
 

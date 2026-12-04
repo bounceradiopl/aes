@@ -116,9 +116,13 @@ void PeakMeter::add(const float* stereo, size_t frames, int64_t now_ns) {
   }
 }
 
-std::array<float, 2> PeakMeter::last(int64_t now_ns) const {
+bool PeakMeter::fresh(int64_t now_ns) const {
   const int64_t at = published_ns_.load(std::memory_order_acquire);
-  if (at == kNever || now_ns - at > stale_ns_) return {0.0f, 0.0f};
+  return at != kNever && now_ns - at <= stale_ns_;
+}
+
+std::array<float, 2> PeakMeter::last(int64_t now_ns) const {
+  if (!fresh(now_ns)) return {0.0f, 0.0f};
   return {last_[0].load(std::memory_order_relaxed), last_[1].load(std::memory_order_relaxed)};
 }
 

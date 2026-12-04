@@ -603,6 +603,7 @@ void EncoderEngine::Impl::publish(StationRuntime& rt) {
   rt.latency_frames = plan->latency_frames;
   std::vector<std::shared_ptr<StreamWorker>> streams = active_streams(rt);
   if (rt.proc.worker) {
+    rt.proc.worker->set_meter_wanted(rt.cfg.meter_output);  // measured only while on the meter wall
     // the worker feeds the streams and the AES67 output (taken at its next block, before the
     // station's first push); a worker that went has faded out before this (update_processing)
     rt.proc.worker->set_streams(std::move(streams));
@@ -1295,12 +1296,10 @@ MeterLevels EncoderEngine::meter_levels() const {
       std::optional<std::array<float, 2>> peak;
       if (rt && info.output) {
         lv.signal = true;
-        peak = rt->station->mix_meter();
-        if (rt->proc.worker) {
-          const auto out_peak = rt->proc.worker->output_meter();
-          // stale (a worker fading out or not delivering): the mix is what the streams get
-          if (out_peak[0] > 0.0f || out_peak[1] > 0.0f || (*peak)[0] <= 0.0f) peak = out_peak;
-        }
+        // the worker's output while it delivers; otherwise (no worker, or one fading out or not
+        // delivering) the mix is what the streams get
+        if (rt->proc.worker) peak = rt->proc.worker->output_meter();
+        if (!peak) peak = rt->station->mix_meter();
       } else if (rt) {
         const size_t i = std::strtoul(std::strchr(info.key.c_str(), 'i') + 1, nullptr, 10);
         const InputEntry* e = i < rt->inputs.size() ? rt->inputs[i].get() : nullptr;
