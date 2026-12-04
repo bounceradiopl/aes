@@ -69,7 +69,7 @@ go pobrać.
 ## Stereo Tool (processing Bounce Encoder 1.1)
 
 Processing stacji w Bounce Encoder 1.1 używa biblioteki **Stereo Tool** (`libStereoTool`, wersja
-11.07) firmy **Thimeo Holding B.V.** (© Thimeo Holding B.V.).
+11.08) firmy **Thimeo Holding B.V.** (© Thimeo Holding B.V.).
 
 - To **biblioteka komercyjna, nie GPL** i bez dostępnego kodu źródłowego. Nie jest częścią kodu
   Bounce Encoder ani tego repozytorium.
@@ -79,8 +79,8 @@ Processing stacji w Bounce Encoder 1.1 używa biblioteki **Stereo Tool** (`libSt
   deklaracje się zgadzają, i nie trafiają do repozytorium ani do instalatora.
 - CMake pobiera SDK z https://download.thimeo.com/Stereo_Tool_Generic_plugin.zip i sprawdza sumy
   SHA-256 (`cmake/stereotool.cmake`): archiwum
-  `ed07c086cd95523abf5e7d655fa1f32e556fca2539ff0e85b4e12ff3a4c3ec22`, `libStereoTool_64.dll`
-  `48cbdc06f44a203f7fa2895b3ec79fc63557d61dcd687563c6a17388d6308c4e`.
+  `933979581a180ec7ba456c83a3b966b3c2b19c213b2a99814644b72f5f29ff0e`, `libStereoTool_64.dll`
+  `a918244ec9b3d74174fc66bb1aac171e04001805dbbae60f31b2d3b739c3ed8f`.
 - **Jedna licencja Stereo Tool na jedną instancję**: każda stacja z włączonym processingiem
   potrzebuje własnego klucza licencji od Thimeo.
 - Biblioteka jest dołączona do **pełnego** instalatora Bounce Encoder **dla Bounce** (BOUNCE SP.
