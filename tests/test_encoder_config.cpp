@@ -1466,4 +1466,42 @@ TEST_CASE("encoder config: AES67 output validation") {
   CHECK(issues_for(ok).find("aes67") == std::string::npos);
 }
 
+TEST_CASE("encoder config: meter wall fields default off and survive a round trip") {
+  be::EncoderConfig c = be::default_encoder_config();
+  CHECK(c.meter_reference_dbfs == -9);
+  // an old file without the fields
+  std::string err;
+  auto old = be::config_from_json(R"({"version":1,"stations":[{"name":"A","inputs":[{"sdp":""}]}]})", &err);
+  REQUIRE_MESSAGE(old, err);
+  CHECK(old->meter_reference_dbfs == -9);
+  CHECK_FALSE(old->stations[0].meter_output);
+  CHECK_FALSE(old->stations[0].inputs[0].meter);
+
+  old->meter_reference_dbfs = -18;
+  old->stations[0].meter_output = true;
+  old->stations[0].inputs[0].meter = true;
+  for (const std::string& text : {be::config_to_json(*old), be::config_to_api_json(*old)}) {
+    auto back = be::config_from_json(text, &err);
+    REQUIRE_MESSAGE(back, err);
+    CHECK(back->meter_reference_dbfs == -18);
+    CHECK(back->stations[0].meter_output);
+    CHECK(back->stations[0].inputs[0].meter);
+  }
+}
+
+TEST_CASE("encoder config: meter reference level range") {
+  be::EncoderConfig c = be::default_encoder_config();
+  for (int ok : {-24, -18, -9, 0}) {
+    c.meter_reference_dbfs = ok;
+    CHECK(be::validate_config(c).empty());
+  }
+  for (int bad : {-25, 1, 20}) {
+    c.meter_reference_dbfs = bad;
+    const auto issues = be::validate_config(c);
+    REQUIRE(issues.size() == 1);
+    CHECK(issues[0].field == "meter_reference_dbfs");
+    CHECK(issues[0].message == "Poziom odniesienia mierników: od −24 do 0 dBFS");
+  }
+}
+
 #endif  // BAM_WITH_CODECS

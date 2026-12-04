@@ -51,6 +51,10 @@ inline constexpr int kMinStereoToolWebPortBase = 1024;
 inline constexpr int kMaxStereoToolWebPortBase = 65000;
 inline constexpr size_t kMaxStereoToolKeyChars = 256;  // "<…>", printable ASCII
 inline constexpr size_t kMaxPresetNameChars = 64;      // with the ".sts" extension
+// Meter wall (spec §4): the reference level of the meter scale, in dBFS.
+inline constexpr int kDefaultMeterReferenceDbfs = -9;
+inline constexpr int kMinMeterReferenceDbfs = -24;
+inline constexpr int kMaxMeterReferenceDbfs = 0;
 
 // One AES67 input of a station.
 struct InputConfig {
@@ -60,6 +64,7 @@ struct InputConfig {
   double gain_db = 0;
   double delay_s = 0;
   uint32_t latency_us = 5000;  // receive latency, at least the source ptime + 1 ms
+  bool meter = false;          // shows a meter on the meter wall (spec §4)
 };
 
 // One Icecast stream of a station.
@@ -110,6 +115,7 @@ struct StationConfig {
   std::vector<StreamConfig> streams;
   ProcessingConfig processing;
   Aes67OutputConfig aes67_output;
+  bool meter_output = false;  // shows the station's output on the meter wall (spec §4)
 };
 
 struct EncoderConfig {
@@ -122,6 +128,8 @@ struct EncoderConfig {
   int stereotool_web_port_base = kDefaultStereoToolWebPortBase;
   // Update only ("stereotool_default_key_clear"): like ProcessingConfig::license_key_clear.
   bool stereotool_default_key_clear = false;
+  // Meter wall (spec §4): the level shown as 0 on the meter scale, -24 … 0 dBFS.
+  int meter_reference_dbfs = kDefaultMeterReferenceDbfs;
   // Ruling S4: the number of the next new station id ("s<n>"); ids are never given twice in the
   // lifetime of a configuration (a new station must never take over a deleted one's running
   // Stereo Tool instance or home folder). In the file only, not in the API form.
