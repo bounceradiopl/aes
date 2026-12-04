@@ -3140,7 +3140,16 @@ TEST_CASE("encoder engine: meter levels follow the input and the station output"
     bp::sleep_ns(2'000'000);
   }
   // the status keeps its own ~100 ms peaks, unchanged by the meter reads
-  const be::EncoderStatus status = engine.status();
+  // the status peaks are published once per 50 ms meter window, so poll until they settle
+  be::EncoderStatus status;
+  wait_for(
+      [&] {
+        status = engine.status();
+        return status.stations.size() == 1 && status.stations[0].inputs.size() == 1 &&
+               status.stations[0].inputs[0].peak_db[0] == doctest::Approx(-6.0f).epsilon(0.2) &&
+               status.stations[0].peak_db[0] == doctest::Approx(-16.0f).epsilon(0.1);
+      },
+      5000);
   REQUIRE(status.stations.size() == 1);
   REQUIRE(status.stations[0].inputs.size() == 1);
   CHECK(status.stations[0].inputs[0].peak_db[0] == doctest::Approx(-6.0f).epsilon(0.2));
