@@ -860,7 +860,10 @@ void ProcessingWorker::wait_job() {
   }
 }
 
+std::array<float, 2> ProcessingWorker::output_meter() const { return out_meter_.last(platform::monotonic_ns()); }
+
 void ProcessingWorker::deliver(const float* stereo, size_t frames, uint64_t pos) {
+  out_meter_.add(stereo, frames, platform::monotonic_ns());
   if (output_tap_) output_tap_(stereo, frames, pos);
   if (streams_)
     for (const auto& s : *streams_) s->push(stereo, frames);

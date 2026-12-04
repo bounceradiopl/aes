@@ -135,6 +135,27 @@ class StationMixer {
   std::array<std::atomic<float>, 2> mix_peaks_{};
 };
 
+// A peak window with one writer (an audio thread) and any number of readers: add() keeps the
+// highest absolute sample per channel; every `window` frames the window is published and a new
+// one starts. last() is the newest published window, never reset by reading; it reads -120 dBFS
+// (0.0 linear) once nothing was published for `stale_ns` (a writer that stopped).
+class PeakMeter {
+ public:
+  explicit PeakMeter(uint32_t window_frames, int64_t stale_ns = 200'000'000);
+  void add(const float* stereo, size_t frames, int64_t now_ns);  // interleaved L/R
+  void publish(float l, float r, int64_t now_ns);  // for a writer that already has the window's peaks
+  std::array<float, 2> last(int64_t now_ns) const;  // linear 0..
+
+ private:
+  static constexpr int64_t kNever = INT64_MIN;
+  const uint32_t window_;
+  const int64_t stale_ns_;
+  float acc_[2] = {0.0f, 0.0f};  // the writer's open window
+  uint32_t count_ = 0;           // its frames so far
+  std::atomic<float> last_[2];
+  std::atomic<int64_t> published_ns_{kNever};
+};
+
 class StreamConditioner;
 namespace testing {
 // Test hook: the conditioner's next resampler call fails inside libsamplerate (the block is lost).

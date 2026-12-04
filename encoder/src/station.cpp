@@ -15,7 +15,8 @@ namespace bam::encoder::detail {
 namespace {
 constexpr float kInt32Scale = 1.0f / 2147483648.0f;  // left-aligned int32 ring sample -> ±1.0
 constexpr size_t kGraveyardSlots = 64;
-constexpr uint64_t kPeakFrames = kStationRate / 10;  // ~100 ms meter window
+constexpr uint64_t kMeterFrames = kStationRate / 20;  // 50 ms meter window (the meter wall)
+constexpr int kMetersPerStatusPeak = 2;                // /api/status peaks keep their ~100 ms window
 constexpr uint64_t kResyncBackFrames = kStationRate * 2;  // "now" went back this far: start over
 }  // namespace
 
@@ -240,15 +241,34 @@ void Station::process(uint64_t from, size_t frames) {
   }
 
   frames_since_peaks_ += frames;
-  if (frames_since_peaks_ >= kPeakFrames) publish_peaks();
+  if (frames_since_peaks_ >= kMeterFrames) publish_meters();
 }
 
-void Station::publish_peaks() {
+// Every 50 ms: the window goes to the meter wall; the same peaks also fold into the status
+// accumulators, which are published (and cleared) every second window, as the ~100 ms peaks of
+// /api/status always were.
+void Station::publish_meters() {
   const StationMixer::Peaks p = mixer_.take_peaks();
   for (int i = 0; i < kStationInputs; ++i)
-    for (int s = 0; s < 2; ++s) input_peak_[i * 2 + s].store(p.input[i][s], std::memory_order_relaxed);
-  for (int s = 0; s < 2; ++s) mix_peak_[s].store(p.mix[s], std::memory_order_relaxed);
+    for (int s = 0; s < 2; ++s) {
+      input_meter_[i * 2 + s].store(p.input[i][s], std::memory_order_relaxed);
+      status_input_[i * 2 + s] = std::max(status_input_[i * 2 + s], p.input[i][s]);
+    }
+  for (int s = 0; s < 2; ++s) {
+    mix_meter_[s].store(p.mix[s], std::memory_order_relaxed);
+    status_mix_[s] = std::max(status_mix_[s], p.mix[s]);
+  }
   frames_since_peaks_ = 0;
+  if (++meter_windows_ < kMetersPerStatusPeak) return;
+  for (int i = 0; i < kStationInputs * 2; ++i) {
+    input_peak_[i].store(status_input_[i], std::memory_order_relaxed);
+    status_input_[i] = 0.0f;
+  }
+  for (int s = 0; s < 2; ++s) {
+    mix_peak_[s].store(status_mix_[s], std::memory_order_relaxed);
+    status_mix_[s] = 0.0f;
+  }
+  meter_windows_ = 0;
 }
 
 std::optional<std::array<float, 2>> Station::input_peak(const DelayLine* input) const {
@@ -257,6 +277,18 @@ std::optional<std::array<float, 2>> Station::input_peak(const DelayLine* input) 
       return std::array<float, 2>{input_peak_[i * 2].load(std::memory_order_relaxed),
                                   input_peak_[i * 2 + 1].load(std::memory_order_relaxed)};
   return std::nullopt;
+}
+
+std::optional<std::array<float, 2>> Station::input_meter(const DelayLine* input) const {
+  for (int i = 0; i < kStationInputs; ++i)
+    if (input && owner_[i].load(std::memory_order_relaxed) == input)
+      return std::array<float, 2>{input_meter_[i * 2].load(std::memory_order_relaxed),
+                                  input_meter_[i * 2 + 1].load(std::memory_order_relaxed)};
+  return std::nullopt;
+}
+
+std::array<float, 2> Station::mix_meter() const {
+  return {mix_meter_[0].load(std::memory_order_relaxed), mix_meter_[1].load(std::memory_order_relaxed)};
 }
 
 std::array<float, 2> Station::mix_peak() const {

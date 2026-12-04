@@ -352,6 +352,35 @@ TEST_CASE("station mixer reports peaks per input and for the mix") {
   CHECK(cleared.mix[1] == 0.0f);
 }
 
+TEST_CASE("encoder dsp: peak meter windows are published, read without reset, and go stale") {
+  be::PeakMeter m(480, 1'000'000);  // window 480 frames, stale after 1 ms
+  std::vector<float> buf(960, 0.0f);
+  buf[2 * 100] = -0.5f;      // L
+  buf[2 * 300 + 1] = 0.25f;  // R
+  m.add(buf.data(), 470, 0);
+  CHECK(m.last(0)[0] == 0.0f);  // nothing published before a full window
+  m.add(buf.data() + 940, 10, 0);
+  auto a = m.last(10);
+  CHECK(a[0] == doctest::Approx(0.5f));
+  CHECK(a[1] == doctest::Approx(0.25f));
+  CHECK(m.last(10)[0] == doctest::Approx(0.5f));  // reading does not reset
+  CHECK(m.last(2'000'000)[0] == 0.0f);            // stale
+
+  // the next window starts empty: a quiet window replaces the loud one
+  std::vector<float> quiet(960, 0.0f);
+  m.add(quiet.data(), 480, 100);
+  CHECK(m.last(110)[0] == 0.0f);
+  CHECK(m.last(110)[1] == 0.0f);
+  // a block that spans windows publishes each one
+  buf.assign(1920, 0.0f);
+  buf[2 * 500] = 0.75f;  // second window of the block
+  m.add(buf.data(), 960, 200);
+  CHECK(m.last(210)[0] == doctest::Approx(0.75f));
+  // publish() for a writer with its own peaks
+  m.publish(0.1f, 0.2f, 300);
+  CHECK(m.last(310)[1] == doctest::Approx(0.2f));
+}
+
 TEST_CASE("stream conditioner keeps a 1 kHz sine's level at every stream rate") {
   for (uint32_t rate : {48000u, 44100u, 32000u, 24000u, 22050u}) {
     CAPTURE(rate);

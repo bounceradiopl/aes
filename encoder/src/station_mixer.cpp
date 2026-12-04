@@ -82,4 +82,44 @@ StationMixer::Peaks StationMixer::take_peaks() {
   return p;
 }
 
+PeakMeter::PeakMeter(uint32_t window_frames, int64_t stale_ns)
+    : window_(window_frames == 0 ? 1 : window_frames), stale_ns_(stale_ns) {
+  last_[0].store(0.0f, std::memory_order_relaxed);
+  last_[1].store(0.0f, std::memory_order_relaxed);
+}
+
+void PeakMeter::publish(float l, float r, int64_t now_ns) {
+  last_[0].store(l, std::memory_order_relaxed);
+  last_[1].store(r, std::memory_order_relaxed);
+  published_ns_.store(now_ns, std::memory_order_release);
+}
+
+void PeakMeter::add(const float* stereo, size_t frames, int64_t now_ns) {
+  size_t done = 0;
+  while (done < frames) {
+    const size_t n = std::min<size_t>(frames - done, window_ - count_);
+    float l = acc_[0], r = acc_[1];
+    const float* p = stereo + done * 2;
+    for (size_t f = 0; f < n; ++f) {
+      l = std::max(l, std::fabs(p[f * 2]));
+      r = std::max(r, std::fabs(p[f * 2 + 1]));
+    }
+    acc_[0] = l;
+    acc_[1] = r;
+    count_ += static_cast<uint32_t>(n);
+    done += n;
+    if (count_ >= window_) {
+      publish(acc_[0], acc_[1], now_ns);
+      acc_[0] = acc_[1] = 0.0f;
+      count_ = 0;
+    }
+  }
+}
+
+std::array<float, 2> PeakMeter::last(int64_t now_ns) const {
+  const int64_t at = published_ns_.load(std::memory_order_acquire);
+  if (at == kNever || now_ns - at > stale_ns_) return {0.0f, 0.0f};
+  return {last_[0].load(std::memory_order_relaxed), last_[1].load(std::memory_order_relaxed)};
+}
+
 }  // namespace bam::encoder
