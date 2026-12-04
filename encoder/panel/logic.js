@@ -244,7 +244,7 @@
     (k.startsWith("_") || k === "password_set" || k === "license_key_set" ? undefined : v)));
 
   // ---------------------------------------------------------------- new items
-  L.newInput = () => ({ enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000 });
+  L.newInput = () => ({ enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000, meter: false });
 
   L.newStream = (codecs) => {
     const available = (codecs?.codecs || []).filter((c) => c.available);
@@ -260,7 +260,7 @@
 
   L.newAes67 = () => ({ enabled: false, name: "", address: "", ptime_us: 1000 });
 
-  L.newStation = () => ({ name: "", enabled: true, inputs: [L.newInput()], streams: [], processing: L.newProcessing(), aes67_output: L.newAes67() });
+  L.newStation = () => ({ name: "", enabled: true, meter_output: false, inputs: [L.newInput()], streams: [], processing: L.newProcessing(), aes67_output: L.newAes67() });
 
   // ---------------------------------------------------------------- AES67 output (Bounce Encoder 1.2)
   L.PTIMES = [[1000, "1 ms"], [1333, "1,333 ms"], [4000, "4 ms"]];

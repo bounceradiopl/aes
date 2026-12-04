@@ -27,6 +27,7 @@
           <input type="password" id="login-password" autocomplete="current-password" required>
         </label>
         <button type="submit" class="primary">Zaloguj</button>
+        <button type="button" class="ghost" id="login-cancel" hidden>Anuluj</button>
         <p class="form-error" id="login-error"></p>
       </form>
       <form id="setup-form" class="hidden">
@@ -45,6 +46,19 @@
         na którym działa usługa (adres <code id="setup-remote-url">http://127.0.0.1:8070</code>).
       </p>
     </div>
+  </section>
+
+  <!-- Meter wall: the public screen of level meters (no session) -->
+  <section id="meters" class="meters hidden" aria-label="Mierniki poziomu">
+    <header class="topbar">
+      <div class="brand-slot"></div>
+      <div class="account">
+        <span class="mw-note" id="mw-note" role="status" hidden>Ponowne łączenie…</span>
+        <button type="button" class="ghost" id="mw-fullscreen" hidden>Pełny ekran</button>
+        <button type="button" class="ghost" id="mw-login">Zaloguj</button>
+      </div>
+    </header>
+    <div class="mw-groups" id="mw-groups"></div>
   </section>
 
   <div id="app" class="hidden">
@@ -96,8 +110,12 @@
               <input type="text" id="edit-name" maxlength="64" placeholder="np. Radio Bounce" autocomplete="off">
               <p class="field-error" id="edit-name-error"></p>
             </label>
-            <label class="toggle"><input type="checkbox" id="edit-enabled"> stacja włączona</label>
+            <div class="toggles">
+              <label class="toggle"><input type="checkbox" id="edit-enabled"> stacja włączona</label>
+              <label class="toggle"><input type="checkbox" id="edit-meter-output"> Wyjście stacji na ekranie mierników</label>
+            </div>
           </div>
+          <p class="hint">Ekran mierników jest publiczny: pokazuje poziomy bez logowania (bez nazw serwerów i adresów). Wejścia dodaje się do niego osobno, w ich opcjach.</p>
         </div>
         <div class="card">
           <div class="card-head">
@@ -272,6 +290,13 @@
           <input type="number" id="set-st-port" step="1">
           <small>Stacja z processingiem dostaje port bazowy + swój numer (0–15), zawsze tylko na 127.0.0.1.</small>
         </label>
+        <label>Poziom odniesienia mierników (0 na skali)
+          <span class="field-row">
+            <input type="number" id="set-meter-ref" min="-24" max="0" step="1">
+            <span class="unit">dBFS</span>
+          </span>
+          <small>−9 dBFS: maksymalny dopuszczalny poziom EBU; −18 dBFS: poziom wyrównania EBU.</small>
+        </label>
       </div>
       <ul class="form-error" id="set-error" hidden></ul>
       <menu>
@@ -335,6 +360,7 @@
   </dialog>
 
   <script src="logic.js"></script>
+  <script src="meters.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

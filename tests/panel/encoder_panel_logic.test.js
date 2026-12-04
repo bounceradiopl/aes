@@ -183,7 +183,7 @@ test("the station body drops panel-only keys and password_set", () => {
 });
 
 test("new items have the defaults of the configuration", () => {
-  assert.deepEqual(L.newInput(), { enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000 });
+  assert.deepEqual(L.newInput(), { enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000, meter: false });
   const s = L.newStream(codecs);
   assert.equal(s.codec, "mp3");
   assert.equal(s.user, "source");
@@ -193,6 +193,7 @@ test("new items have the defaults of the configuration", () => {
   const onlyFlac = { ...codecs, codecs: codecs.codecs.map((c) => ({ ...c, available: c.id === "flac" })) };
   assert.equal(L.newStream(onlyFlac).codec, "flac");
   assert.deepEqual(L.newStation().streams, []);
+  assert.equal(L.newStation().meter_output, false);  // always sent: the server replaces the station whole
 });
 
 test("live states in Polish", () => {

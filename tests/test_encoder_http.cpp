@@ -272,7 +272,7 @@ TEST_CASE("encoder HTTP: the embedded panel files") {
     CHECK(r->body.size() == a.size);
     CHECK(std::memcmp(r->body.data(), a.data, a.size) == 0);
   }
-  for (const char* need : {"/index.html", "/app.js", "/logic.js", "/style.css", "/logo.svg", "/favicon.png", "/apple-touch-icon.png"})
+  for (const char* need : {"/index.html", "/app.js", "/logic.js", "/meters.js", "/style.css", "/logo.svg", "/favicon.png", "/apple-touch-icon.png"})
     CHECK_MESSAGE(embedded.count(need) == 1, need);
 
   // the logo the login screen and the top bar show
@@ -292,9 +292,10 @@ TEST_CASE("encoder HTTP: the embedded panel files") {
   const std::regex script(R"(<script\b([^>]*)>)");
   std::vector<std::string> scripts;
   for (auto it = std::sregex_iterator(html.begin(), html.end(), script); it != std::sregex_iterator(); ++it) scripts.push_back((*it)[1].str());
-  REQUIRE(scripts.size() == 2);
+  REQUIRE(scripts.size() == 3);
   CHECK(scripts[0] == R"( src="logic.js")");
-  CHECK(scripts[1] == R"( src="app.js")");
+  CHECK(scripts[1] == R"( src="meters.js")");  // the meter wall, before app.js uses it
+  CHECK(scripts[2] == R"( src="app.js")");
   CHECK_FALSE(std::regex_search(html, std::regex(R"(\son[a-z]+\s*=)")));  // no inline event handlers
   CHECK(html.find("javascript:") == std::string::npos);
 }

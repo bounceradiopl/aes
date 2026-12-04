@@ -38,6 +38,7 @@ const state = {
   retryUpload: null,  // a preset file whose upload met an expired session (offered again after the login)
   reopenPresets: false,     // the presets dialog was open when the session ended
   warned: new Set(),  // config warnings already shown (toasted again only when they change)
+  authSeq: 0,         // counts showAuth()/boot() calls: an answer that arrives after a newer call is dropped
 };
 
 // ---------------------------------------------------------------- helpers
@@ -201,21 +202,66 @@ function clearPasswordFields() {
   for (const id of ["#dlg-password", "#dlg-settings", "#dlg-presets", "#dlg-save-preset"]) if ($(id).open) $(id).close();
 }
 
-async function showAuth() {
+// The public meter layout (GET /api/meters); null when the request fails (the login shows then).
+async function fetchMeterLayout() {
+  try {
+    const res = await fetch("/api/meters", { credentials: "same-origin" });
+    return res.ok ? await res.json() : null;
+  } catch { return null; }
+}
+
+// Without a session: the meter wall when a password is set and meters are chosen (the login card then
+// opens over it on request, or at once with card = true: an expired session), else the login or the
+// first-run password screen.
+async function showAuth({ card = true } = {}) {
+  const seq = ++state.authSeq;
   stopLive();
   clearPasswordFields();
   state.config = null;  // boot() loads it again after the login
   state.live = null;
   $("#app").classList.add("hidden");
-  $("#auth").classList.remove("hidden");
-  const { data } = await api("/api/auth-state");
+  const [{ data }, layout] = await Promise.all([api("/api/auth-state"), fetchMeterLayout()]);
+  if (seq !== state.authSeq) return;
+  const screen = L.authScreen(data, layout);
   $("#login-form").classList.toggle("hidden", !data.password_set);
   $("#setup-form").classList.toggle("hidden", data.password_set || !data.local);
   $("#setup-remote").classList.toggle("hidden", data.password_set || data.local);
   $("#setup-remote-url").textContent = `http://127.0.0.1:${location.port || (location.protocol === "https:" ? 443 : 80)}`;
+  if (screen === "meters") {
+    MeterWall.open(layout);
+    if (card) openLoginCard(); else closeLoginCard();
+    return;
+  }
+  MeterWall.close();
+  $("#auth").classList.remove("hidden", "over");
+  $("#login-cancel").hidden = true;
   if (data.password_set) $("#login-password").focus();
   else if (data.local) $("#setup-password").focus();
 }
+
+// The login card over the meter wall: "Anuluj" and Escape give the meters back.
+function openLoginCard() {
+  $("#auth").classList.remove("hidden");
+  $("#auth").classList.add("over");
+  $("#meters").inert = true;  // the meters behind the card are out of the tab order
+  $("#login-cancel").hidden = false;
+  $("#login-password").focus();
+}
+
+function closeLoginCard() {
+  $("#auth").classList.add("hidden");
+  $("#auth").classList.remove("over");
+  $("#meters").inert = false;
+  $("#login-password").value = "";
+  $("#login-error").textContent = "";
+}
+
+$("#mw-login").addEventListener("click", openLoginCard);
+$("#login-cancel").addEventListener("click", closeLoginCard);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("#auth").classList.contains("over")) closeLoginCard();
+});
+MeterWall.onEmpty = () => showAuth({ card: false });  // the last meter was switched off: the plain login
 
 $("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -223,6 +269,7 @@ $("#login-form").addEventListener("submit", async (e) => {
   const r = await api("/api/login", { method: "POST", body: JSON.stringify({ password: $("#login-password").value }) });
   if (!r.ok) { $("#login-error").textContent = r.data?.error || "Błąd logowania"; return; }
   $("#login-password").value = "";
+  $("#auth").classList.remove("over");
   boot();
 });
 
@@ -244,7 +291,7 @@ $("#logout").addEventListener("click", async () => {
   state.editId = null;
   state.draft = null;
   await api("/api/logout", { method: "POST" }).catch(() => {});
-  showAuth();
+  showAuth({ card: false });
 });
 
 $("#change-password").addEventListener("click", () => {
@@ -471,7 +518,8 @@ async function openEditor(id, force = false) {
   state.editId = id;
   state.saved = saved ? clone(saved) : null;
   state.draft = saved ? clone(saved) : L.newStation();
-  state.draft.inputs.forEach((inp, j) => { inp._k = j; });  // the saved input it was (live meters)
+  state.draft.inputs.forEach((inp, j) => { inp._k = j; inp.meter = !!inp.meter; });  // the saved input it was (live meters); meter is always sent
+  state.draft.meter_output = !!state.draft.meter_output;
   state.draft.processing ||= L.newProcessing();
   state.draft.aes67_output ||= L.newAes67();
   state.original = L.draftJson(state.draft);
@@ -567,6 +615,7 @@ function renderEditor() {
   if (state.issues.fields.name) $("#edit-name").setAttribute("aria-invalid", "true"); else $("#edit-name").removeAttribute("aria-invalid");
   $("#edit-name-error").textContent = issue("name").join(" · ");
   $("#edit-enabled").checked = d.enabled;
+  $("#edit-meter-output").checked = !!d.meter_output;
   $("#input-count").textContent = `${d.inputs.length} z ${LIM.inputs}`;
   $("#stream-count").textContent = `${d.streams.length} z ${LIM.streams}`;
   $("#add-input").disabled = d.inputs.length >= LIM.inputs;
@@ -596,6 +645,7 @@ function renderGeneralIssues() {
 
 $("#edit-name").addEventListener("input", (e) => { state.draft.name = e.target.value; markDirty(); });
 $("#edit-enabled").addEventListener("change", (e) => { state.draft.enabled = e.target.checked; markDirty(); });
+$("#edit-meter-output").addEventListener("change", (e) => { state.draft.meter_output = e.target.checked; markDirty(); });
 
 $("#add-input").addEventListener("click", () => {
   if (state.draft.inputs.length >= LIM.inputs) return;
@@ -683,7 +733,9 @@ function inputBlock(j) {
           numberField(inp.latency_us / 1000, { rel: `${p}.latency_us`, label: `Opóźnienie odbioru wejścia ${j + 1} w ms`,
             onvalue: (v) => set("latency_us", Math.round(v * 1000)) }),
           el("span", { class: "unit" }, "ms")),
-        el("small", {}, "bufor sieciowy, co najmniej ptime źródła + 1 ms"), fieldError(`${p}.latency_us`))));
+        el("small", {}, "bufor sieciowy, co najmniej ptime źródła + 1 ms"), fieldError(`${p}.latency_us`)),
+      el("label", { class: "toggle" }, el("input", { type: "checkbox", checked: !!inp.meter, "aria-label": `Wejście ${j + 1} na ekranie mierników`,
+        dataset: { field: "meter" }, onchange: (e) => set("meter", e.target.checked) }), "Na ekranie mierników")));
   return block;
 }
 
@@ -1525,6 +1577,7 @@ async function openSettings() {
   $("#set-st-port").min = LIM.webPortBaseMin;
   $("#set-st-port").max = LIM.webPortBaseMax;
   $("#set-st-port").value = c.stereotool_web_port_base;
+  $("#set-meter-ref").value = c.meter_reference_dbfs ?? -9;
   $("#set-st-key").value = "";  // never pre-filled: the key is write-only
   state.settingsKeyClear = false;
   renderSettingsKey();
@@ -1560,6 +1613,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
     http_bind: $("#set-bind").value.trim(),
     http_port: Math.trunc(L.parseNumber($("#set-port").value)),
     stereotool_web_port_base: Math.trunc(L.parseNumber($("#set-st-port").value)),
+    meter_reference_dbfs: Math.trunc(L.parseNumber($("#set-meter-ref").value)),
   };
   // only what changed is sent: PUT /api/config keeps every key left out
   const body = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== c[k]));
@@ -1577,7 +1631,9 @@ $("#settings-form").addEventListener("submit", async (e) => {
     body.stereotool_default_key = keyText.trim();
   }
   if (!Object.keys(body).length) { $("#dlg-settings").close(); return; }
+  body.meter_reference_dbfs = next.meter_reference_dbfs;  // always sent with a save, like every other field of a record
   for (const k of ["ptp_domain", "http_port", "stereotool_web_port_base"]) if (k in body && Number.isNaN(body[k])) body[k] = -1;  // the server names the field
+  if (Number.isNaN(body.meter_reference_dbfs)) body.meter_reference_dbfs = 1;  // out of range (-24 to 0): the server names the field
   $("#set-st-key").value = "";  // not left in a submitted form (password managers); the shape was checked above
   const r = await api("/api/config", { method: "PUT", body: JSON.stringify(body) });
   if (!r.ok) {
@@ -1785,6 +1841,8 @@ $("#refresh-logs").addEventListener("click", loadLogs);
 
 // ---------------------------------------------------------------- boot
 async function boot() {
+  ++state.authSeq;  // a showAuth() still waiting for its answers must not bring the login back
+  MeterWall.close();
   $("#auth").classList.add("hidden");
   $("#app").classList.remove("hidden");
   const [cfg, codecs] = await Promise.all([api("/api/config"), api("/api/codecs")]);
@@ -1812,5 +1870,5 @@ async function boot() {
   state.logo = data.logo || null;  // encoder/panel/logo.svg (or logo.png), when the file is bundled
   renderBrand();
   if (data.logged_in) boot();
-  else showAuth();
+  else showAuth({ card: false });
 })();
