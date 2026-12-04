@@ -10,7 +10,7 @@
 ;                   BounceEncoder.exe, BounceEncoderTray.exe, libmp3lame.dll, libfdk-aac-2.dll
 ;                   i encoder-licenses\ (teksty licencji kodeków z cmake/codecs.cmake).
 ;         WITH_STEREOTOOL = pełny instalator: ta biblioteka (Thimeo Stereo Tool 11.08, SHA-256
-;                   a918244e…ed3f, cmake/stereotool.cmake) jako libStereoTool_64.dll i nota Thimeo
+;                   a918244e…ed8f, cmake/stereotool.cmake) jako libStereoTool_64.dll i nota Thimeo
 ;                   (cmake/stereotool/StereoTool-NOTICE.txt). Bez niego instalator nie zawiera
 ;                   niczego od Thimeo (tak buduje go CI: artefakty repozytorium są publiczne):
 ;                   processing pokazuje „brak biblioteki Stereo Tool”, a instalacja na miejscu

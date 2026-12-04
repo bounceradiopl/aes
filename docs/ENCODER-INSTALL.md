@@ -588,7 +588,7 @@ Pełne teksty licencji i nota Stereo Tool (`StereoTool-NOTICE.txt`, tylko z peł
 # 2. libStereoTool_1108\lib\Windows\64\libStereoTool_64.dll z Stereo_Tool_Generic_plugin.zip
 #    (to samo archiwum co przy budowaniu; z buildu: <build>\_deps\stereotool-sdk\libStereoTool_1108\lib\Windows\64\)
 #    skopiowana do C:\bounce\libStereoTool_64.dll; suma musi się zgadzać:
-(Get-FileHash -Algorithm SHA256 C:\bounce\libStereoTool_64.dll).Hash   # A918244EC9B3D74174FC66BB1AC171E04001805DBBAE60F31B2D3B739C3ED8F
+(Get-FileHash -Algorithm SHA256 C:\bounce\libStereoTool_64.dll).Hash   # A918244EC9B3D74174FC66BB1AAC171E04001805DBBAE60F31B2D3B739C3ED8F
 # 3. z folderu installer\nsis repozytorium (tej samej wersji co artefakt):
 & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /V2 /DPAYLOAD=C:\bounce\binaries /DWITH_STEREOTOOL=C:\bounce\libStereoTool_64.dll BounceEncoder-setup.nsi
 ```

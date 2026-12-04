@@ -238,7 +238,7 @@ jobs:
         run: |
           $dll = (Resolve-Path Release\libStereoTool_64.dll).Path
           $hash = (Get-FileHash -Algorithm SHA256 $dll).Hash
-          if ($hash -ne 'A918244EC9B3D74174FC66BB1AC171E04001805DBBAE60F31B2D3B739C3ED8F') { throw "libStereoTool_64.dll has SHA-256 $hash" }
+          if ($hash -ne 'A918244EC9B3D74174FC66BB1AAC171E04001805DBBAE60F31B2D3B739C3ED8F') { throw "libStereoTool_64.dll has SHA-256 $hash" }
           $env:BAM_TEST_REAL_STEREOTOOL = (Resolve-Path Release).Path
           & Release\bam_tests.exe '--test-case=stereotool: the real library*' | Tee-Object -FilePath real-stereotool.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
