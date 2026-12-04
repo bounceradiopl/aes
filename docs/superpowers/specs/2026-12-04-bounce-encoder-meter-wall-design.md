@@ -143,3 +143,4 @@ Decyzje z rozmowy (2026-12-04):
 - Dla odniesienia 0 dBFS podziałka „0” pokrywa się z „FS” i jest rysowana raz (jako FS).
 - Panel zawsze wysyła `inputs[].meter`, `meter_output` i `meter_reference_dbfs` przy zapisie; klient API, który ich pomija, przywraca wartości domyślne.
 - Poziom miernika to szczyt z ostatnich dwóch okien po 50 ms (stacja i `PeakMeter`), nie z jednego okna: czytnik, który czyta wolniej niż co 50 ms albo z drżeniem zegara, nie gubi żadnego okna, więc krótkie przesterowanie zawsze zapala lampkę. Koszt to najwyżej 50 ms dłuższego trzymania, które ukrywa opadanie 20 dB w 1,7 s. Czytanie nadal niczego nie zeruje, a okno `/api/status` (~100 ms) się nie zmienia.
+- Fokus nie przechodzi na „Zaloguj” przy pokazaniu ekranu (pierwsze wczytanie, wylogowanie), żeby na monitorze kiosku nie został widoczny obrys fokusu; wraca tam tylko po „Anuluj” i Escape. Tab nadal dociera do przycisku.

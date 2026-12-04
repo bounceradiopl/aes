@@ -262,19 +262,21 @@ function openLoginCard() {
   $("#login-password").focus();
 }
 
-function closeLoginCard() {
+// refocus: "Anuluj" and Escape return the focus to "Zaloguj". The wall showing itself (first load,
+// logout) does not move focus there, so a kiosk screen shows no focus ring; Tab still reaches it.
+function closeLoginCard(refocus) {
   $("#auth").classList.add("hidden");
   $("#auth").classList.remove("over");
   $("#meters").inert = false;
   $("#login-password").value = "";
   $("#login-error").textContent = "";
-  $("#mw-login").focus();  // the focus goes back to the button that opened the card
+  if (refocus === true) $("#mw-login").focus();  // the focus goes back to the button that opened the card
 }
 
 $("#mw-login").addEventListener("click", openLoginCard);
-$("#login-cancel").addEventListener("click", closeLoginCard);
+$("#login-cancel").addEventListener("click", () => closeLoginCard(true));
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && $("#auth").classList.contains("over")) closeLoginCard();
+  if (e.key === "Escape" && $("#auth").classList.contains("over")) closeLoginCard(true);
 });
 MeterWall.onEmpty = () => showAuth({ card: false });  // the last meter was switched off: the plain login
 

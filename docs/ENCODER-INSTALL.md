@@ -459,13 +459,13 @@ Skala nie jest w dBFS, tylko **względem poziomu odniesienia**. Poziom odniesien
 - Różowa lampka nad paskiem to przesterowanie: zapala się, gdy próbka osiągnie −0,1 dBFS lub więcej, i świeci 2 s. To jedyne miejsce, w którym ekran używa różowego koloru.
 - Jasna kreska to zatrzymany szczyt.
 - Miernik reaguje jak miernik szczytowy: rośnie natychmiast, opada o 20 dB w 1,7 s, a zatrzymany szczyt trzyma 2 s.
-- Napis „brak sygnału” pod nazwą i przygaszone paski oznaczają wejście bez pakietów, wyłączone wejście. Podziałki zostają czytelne.
+- Napis „brak sygnału” pod nazwą i przygaszone paski oznaczają wejście bez pakietów albo wyłączone wejście. Podziałki zostają czytelne.
 
 ### Monitor w studiu
 Przycisk **Pełny ekran** w prawym górnym rogu przełącza przeglądarkę na pełny ekran. Przy stałym monitorze otwórz adres panelu w przeglądarce w trybie kiosku (pełny ekran, bez pasków i kart; jak go włączyć, opisuje dokumentacja przeglądarki) i zostaw komputer przy monitorze włączony. Ekran sam łączy się ponownie po przerwie w usłudze. Karta przeglądarki, która jest w tle, zamyka podgląd i otwiera go z powrotem po powrocie na kartę.
 
 ### Limit ekranów
-Usługa obsługuje **16 otwartych ekranów mierników naraz**. Siedemnasty ekran dostaje komunikat „Za dużo otwartych ekranów mierników (16)”, pokazuje „Ponowne łączenie…” i próbuje co 10 s, aż zwolni się miejsce. Przeglądarka może też trzymać tylko kilka połączeń z jednym adresem: nie otwieraj wielu kart z ekranem na jednym komputerze.
+Usługa obsługuje **16 otwartych ekranów mierników naraz**. Serwer odmawia siedemnastemu ekranowi (503). Ten ekran pokazuje tylko „Ponowne łączenie…” (przeglądarka nie czyta treści odmowy) i próbuje co 10 s, aż zwolni się miejsce. Jedna przeglądarka otwiera najwyżej 6 połączeń z jednym adresem, więc nie otwieraj wielu kart z ekranem na jednym komputerze.
 
 ### Bezpieczeństwo
 **Ekran mierników jest publiczny w sieci lokalnej. Każdy komputer, który otworzy adres panelu, widzi nazwy stacji, nazwy wybranych wejść i ich poziomy, bez hasła.** Ekran jest tylko do odczytu i nie pokazuje adresów, portów, SDP, haseł, kluczy, nazw strumieni ani serwerów. **Nie wybieraj wejść, których nazwy są poufne** (nazwa wejścia jest podpisem miernika, więc nadaj wejściu neutralną nazwę). Panel nadal należy ustawić tylko w zaufanej sieci (rozdział 16).
