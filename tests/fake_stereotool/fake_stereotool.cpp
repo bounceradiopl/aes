@@ -11,7 +11,7 @@
 // arguments); they open this library by its path, so they share its state with the binding.
 // Options (fake_stereotool_set; defaults after fake_stereotool_reset):
 //   gain 0.5, latency 512 (frames; both copied into an instance when it is created),
-//   version 11070, license_valid 1, create_fails 0, create_throws 0 (a C++ exception whose text
+//   version 11080, license_valid 1, create_fails 0, create_throws 0 (a C++ exception whose text
 //   holds the key), process_throws 0 (a C++ exception), process_crashes 0 (Windows: an access
 //   violation, a structured exception), process_sleep_us 0, create_sleep_us 0 (inside Create3),
 //   version_crashes 0 / bind_crashes 0 (Windows: an access violation in GetSoftwareVersion /
@@ -84,7 +84,7 @@ struct State {
   std::vector<gStereoTool*> live;            // instances not deleted yet
 
   void defaults() {
-    options = {{"gain", 0.5},          {"latency", 512},      {"version", 11070},
+    options = {{"gain", 0.5},          {"latency", 512},      {"version", 11080},
                {"license_valid", 1},   {"create_fails", 0},   {"create_throws", 0},
                {"process_throws", 0},  {"process_crashes", 0}, {"process_sleep_us", 0},
                {"create_sleep_us", 0}, {"version_crashes", 0}, {"bind_crashes", 0},

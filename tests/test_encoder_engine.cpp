@@ -1607,7 +1607,7 @@ TEST_CASE("encoder engine: a station through Stereo Tool, bit for bit; a preset 
   CHECK(st.stations.at(1).processing.state == be::ProcessingState::Off);
   CHECK_FALSE(st.stations.at(1).processing.enabled);
   CHECK(st.stereotool.available);
-  CHECK(st.stereotool.version == 11070);
+  CHECK(st.stereotool.version == 11080);
   CHECK(fake().text("create_key") == std::optional<std::string>(kKey1));
   CHECK(fake().text("create_name") == std::optional<std::string>("station-s1"));
   CHECK(fake().text("create_home") == std::optional<std::string>((fs::path(dir.path) / "station-s1").string()));
@@ -1840,7 +1840,7 @@ TEST_CASE("encoder engine: the status does not load the Stereo Tool library when
   const be::EncoderStatus s2 = engine.status();
   CHECK(s2.stereotool.checked);
   CHECK(s2.stereotool.available);
-  CHECK(s2.stereotool.version == 11070);
+  CHECK(s2.stereotool.version == 11080);
   CHECK(s2.stereotool.path.find("fake_stereotool") != std::string::npos);
 }
 

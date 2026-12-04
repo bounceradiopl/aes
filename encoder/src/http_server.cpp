@@ -236,7 +236,7 @@ std::optional<std::string> base64_decode(std::string_view in) {
   return out;
 }
 
-// "11.07" for 11070
+// "11.08" for 11080
 std::string stereotool_version_text(int version) {
   if (version <= 0) return {};
   char buf[32];

@@ -2,7 +2,7 @@
 // Internal: the libStereoTool functions and constants the binding uses, declared here because
 // the Thimeo headers are not part of this repository. Builds with the SDK
 // (-DBAM_WITH_STEREOTOOL=ON) check every type and value below against libStereoTool.h and
-// ParameterEnum.h 11.07 at compile time (cmake/stereotool/sdk_check.cpp).
+// ParameterEnum.h 11.08 at compile time (cmake/stereotool/sdk_check.cpp).
 #pragma once
 #include <cstdint>
 
@@ -25,7 +25,7 @@ using GetStsValueFn = bool (*)(gStereoTool*, int index, int subindex, const char
 using CheckLicenseValidFn = bool (*)(gStereoTool*);
 using GetUnlicensedUsedFeaturesFn = bool (*)(gStereoTool*, char* text, int text_maxlen);
 
-// enum ID of ParameterEnum.h 11.07 (positions; the enum grows between releases, so a new
+// enum ID of ParameterEnum.h 11.08 (positions; the enum grows between releases, so a new
 // library version means checking these again: the SDK check does it at build time)
 inline constexpr int kParamWebserverEnable = 524;  // PARAM_WebserverEnable, "Enable web interface" (0/1)
 inline constexpr int kParamWebserverPort = 525;    // PARAM_WebserverPort, "Port"
@@ -66,6 +66,7 @@ inline constexpr NetworkSwitches kNetworkSwitches[] = {
     {8297, 3, "wykrywanie Livewire/Dante/Ravenna (AES67)"},  // PARAM_Input1_{Livewire,Dante,Ravenna}_Discovery_Enabled
     {9989, 1, "odczyt ustawień z pliku (Poll STS)"},         // NOSAVEPARAM_PollStsFileEnabled ("Poll STS Enabled")
     {6681, 1, "harmonogram presetów"},                       // PARAM_PollStsTimeSchedule ("Scheduler Enabled")
+    {6591, 1, "RDS przez sieć LAN"},                         // PARAM_FM_RDS_LAN_ON (RDS data over the LAN; the encoder uses no RDS)
 };
 
 }  // namespace bam::encoder::detail::st
