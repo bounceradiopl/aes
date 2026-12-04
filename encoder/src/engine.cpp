@@ -9,6 +9,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -252,6 +254,12 @@ struct EncoderEngine::Impl {
     free_run.set_mapping(platform::monotonic_ns(), platform::realtime_ns() + kTaiOffsetNs + opts.free_run_offset_ns, 1.0);
     clock.set(free_run, false);
   }
+
+  // The meter wall's layout (spec §5): computed from the configuration alone; the version grows
+  // only when something a viewer sees changes (m held).
+  uint64_t meter_version = 0;
+  MeterLayout meter_cache;
+  void update_meter_layout(const EncoderConfig& next);
 
   void apply(const EncoderConfig& next);
   void update_inputs(StationRuntime& rt, const StationConfig& sc);
@@ -1010,6 +1018,53 @@ EncoderEngine::EncoderEngine(EncoderEngineOptions opts) : impl_(std::make_unique
 
 EncoderEngine::~EncoderEngine() { stop(); }
 
+namespace {
+
+// The meters the configuration selects: enabled stations with at least one, the inputs in
+// configuration order and then the output (pure: no runtime state).
+MeterLayout compute_meter_layout(const EncoderConfig& config) {
+  MeterLayout layout;
+  layout.reference_dbfs = config.meter_reference_dbfs;
+  for (size_t si = 0; si < config.stations.size(); ++si) {
+    const StationConfig& sc = config.stations[si];
+    if (!sc.enabled) continue;
+    MeterGroup g;
+    g.station = sc.name;
+    for (size_t i = 0; i < sc.inputs.size(); ++i) {
+      const InputConfig& in = sc.inputs[i];
+      if (!in.meter) continue;
+      g.meters.push_back({"s" + std::to_string(si) + "i" + std::to_string(i),
+                          in.name.empty() ? "Wejście " + std::to_string(i + 1) : in.name, false});
+    }
+    if (sc.meter_output) g.meters.push_back({"s" + std::to_string(si) + "o", "wyjście", true});
+    if (!g.meters.empty()) layout.groups.push_back(std::move(g));
+  }
+  return layout;
+}
+
+bool same_layout(const MeterLayout& a, const MeterLayout& b) {  // everything but the version
+  if (a.reference_dbfs != b.reference_dbfs || a.groups.size() != b.groups.size()) return false;
+  for (size_t g = 0; g < a.groups.size(); ++g) {
+    const MeterGroup& x = a.groups[g];
+    const MeterGroup& y = b.groups[g];
+    if (x.station != y.station || x.meters.size() != y.meters.size()) return false;
+    for (size_t k = 0; k < x.meters.size(); ++k)
+      if (x.meters[k].key != y.meters[k].key || x.meters[k].label != y.meters[k].label ||
+          x.meters[k].output != y.meters[k].output)
+        return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+void EncoderEngine::Impl::update_meter_layout(const EncoderConfig& next) {
+  MeterLayout layout = compute_meter_layout(next);
+  if (meter_version != 0 && same_layout(layout, meter_cache)) return;
+  layout.version = ++meter_version;
+  meter_cache = std::move(layout);
+}
+
 bool EncoderEngine::start(const EncoderConfig& config, std::string* error) {
   auto& m = *impl_;
   std::lock_guard life(m.lifecycle);
@@ -1033,6 +1088,7 @@ bool EncoderEngine::start(const EncoderConfig& config, std::string* error) {
   m.running = true;
   m.hold_after_unclean_end(config);
   m.apply(config);
+  m.update_meter_layout(config);
   {
     std::lock_guard hk(m.hk_m);
     m.hk_stop = false;
@@ -1079,6 +1135,7 @@ void EncoderEngine::apply_config(const EncoderConfig& config) {
     m.release_changed_holds(config);
     m.apply(config);  // stops the processing workers that go before it returns
   }
+  m.update_meter_layout(config);
   // a deleted station's Stereo Tool home folder goes with it (ruling S4: no id is given again, so
   // nothing would ever use it)
   for (const std::string& id : deleted) {
@@ -1213,6 +1270,51 @@ Aes67Status EncoderEngine::Impl::aes67_status(const StationConfig& sc, const Sta
     a.state = Aes67State::Sending;
   }
   return a;
+}
+
+MeterLayout EncoderEngine::meter_layout() const {
+  std::lock_guard lock(impl_->m);
+  return impl_->meter_cache;
+}
+
+MeterLevels EncoderEngine::meter_levels() const {
+  const Impl& m = *impl_;
+  std::lock_guard lock(m.m);
+  MeterLevels out;
+  out.version = m.meter_cache.version;
+  const int64_t now = platform::monotonic_ns();
+  for (const MeterGroup& g : m.meter_cache.groups) {
+    for (const MeterInfo& info : g.meters) {
+      MeterLevel lv;
+      lv.key = info.key;
+      // key "s<station>i<input>" or "s<station>o": indexes in the configuration
+      const size_t si = std::strtoul(info.key.c_str() + 1, nullptr, 10);
+      const StationRuntime* rt = nullptr;
+      if (m.running && si < m.config.stations.size())
+        if (auto it = m.stations.find(m.config.stations[si].id); it != m.stations.end()) rt = it->second.get();
+      std::optional<std::array<float, 2>> peak;
+      if (rt && info.output) {
+        lv.signal = true;
+        peak = rt->station->mix_meter();
+        if (rt->proc.worker) {
+          const auto out_peak = rt->proc.worker->output_meter();
+          // stale (a worker fading out or not delivering): the mix is what the streams get
+          if (out_peak[0] > 0.0f || out_peak[1] > 0.0f || (*peak)[0] <= 0.0f) peak = out_peak;
+        }
+      } else if (rt) {
+        const size_t i = std::strtoul(std::strchr(info.key.c_str(), 'i') + 1, nullptr, 10);
+        const InputEntry* e = i < rt->inputs.size() ? rt->inputs[i].get() : nullptr;
+        if (e) {
+          lv.signal = e->rx->stream && e->rx->stream->has_signal(now);
+          peak = rt->station->input_meter(e->delay.get());
+        }
+      }
+      if (peak)
+        for (int s = 0; s < 2; ++s) lv.peak_db[s] = detail::level_db((*peak)[s]);
+      out.levels.push_back(std::move(lv));
+    }
+  }
+  return out;
 }
 
 EncoderStatus EncoderEngine::status() const {

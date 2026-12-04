@@ -2940,6 +2940,204 @@ TEST_CASE("encoder engine: disabling the AES67 output stops its packets; a stati
   CHECK(none.packets() == 0);
 }
 
+// ---- the meter wall: layout and levels (spec 2026-12-04 §5) ----
+
+namespace {
+
+// A 1 kHz sine at `db` dBFS peak, as a function of the absolute media-clock sample.
+int32_t sine_at(double db, uint64_t t) {
+  const double amp = std::pow(10.0, db / 20.0);
+  return int32_t(std::lround(2147483647.0 * amp * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * double(t) / 48000.0)));
+}
+int32_t sine_m6(uint64_t t, int) { return sine_at(-6.0, t); }
+int32_t sine_m12(uint64_t t, int) { return sine_at(-12.0, t); }
+
+const be::MeterLevel* level_of(const be::MeterLevels& l, const std::string& key) {
+  for (const auto& lv : l.levels)
+    if (lv.key == key) return &lv;
+  return nullptr;
+}
+
+// Both sides of the meter `key` read `db` within ±1 dB.
+bool meter_reads(const be::EncoderEngine& e, const std::string& key, double db) {
+  const auto l = e.meter_levels();
+  const auto* lv = level_of(l, key);
+  return lv && std::fabs(lv->peak_db[0] - db) < 1.0 && std::fabs(lv->peak_db[1] - db) < 1.0;
+}
+
+}  // namespace
+
+TEST_CASE("encoder engine: the meter layout lists only selected meters of enabled stations") {
+  FakeIcecast server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  cfg.meter_reference_dbfs = -12;
+  auto make_station = [&](const std::string& id, const std::string& name, uint16_t port) {
+    be::StationConfig st = station(id, name);
+    for (int i = 0; i < 2; ++i) {
+      be::InputConfig in;
+      in.name = "Wejście " + name + std::to_string(i);
+      in.sdp = make_sdp("In" + std::to_string(i), "239.69.180." + std::to_string(i + 1), uint16_t(port + i));
+      in.latency_us = 20000;
+      st.inputs.push_back(in);
+    }
+    st.streams = {stream("str1", be::Codec::Flac, 0, 48000, server.port(), "/" + id + ".ogg")};
+    return st;
+  };
+  be::StationConfig s0 = make_station("s0", "Pierwsza", 15280);
+  s0.inputs[0].meter = true;
+  s0.inputs[0].name = "Antena";
+  s0.meter_output = true;
+  be::StationConfig s1 = make_station("s1", "Druga", 15284);  // enabled, nothing selected
+  be::StationConfig s2 = make_station("s2", "Trzecia", 15288);
+  s2.enabled = false;
+  s2.inputs[0].meter = true;
+  cfg.stations = {s0, s1, s2};
+  cfg = ready(cfg);
+
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  const be::MeterLayout a = engine.meter_layout();
+  CHECK(a.version > 0);
+  CHECK(a.reference_dbfs == -12);
+  REQUIRE(a.groups.size() == 1);
+  CHECK(a.groups[0].station == "Pierwsza");
+  REQUIRE(a.groups[0].meters.size() == 2);
+  CHECK(a.groups[0].meters[0].key == "s0i0");
+  CHECK(a.groups[0].meters[0].label == "Antena");
+  CHECK_FALSE(a.groups[0].meters[0].output);
+  CHECK(a.groups[0].meters[1].key == "s0o");
+  CHECK(a.groups[0].meters[1].label == "wyjście");
+  CHECK(a.groups[0].meters[1].output);
+
+  // an input with no name takes "Wejście <n>"; another selection grows the version
+  cfg.stations[1].inputs[1].meter = true;
+  cfg.stations[1].inputs[1].name.clear();
+  engine.apply_config(cfg);
+  const be::MeterLayout b = engine.meter_layout();
+  CHECK(b.version > a.version);
+  REQUIRE(b.groups.size() == 2);
+  CHECK(b.groups[1].station == "Druga");
+  REQUIRE(b.groups[1].meters.size() == 1);
+  CHECK(b.groups[1].meters[0].key == "s1i1");
+  CHECK(b.groups[1].meters[0].label == "Wejście 2");
+
+  // a change that no viewer sees (a stream bitrate) leaves the version alone
+  cfg.stations[0].streams[0].bitrate_kbps = 256;
+  engine.apply_config(cfg);
+  CHECK(engine.meter_layout().version == b.version);
+  // the reference level is part of the layout
+  cfg.meter_reference_dbfs = -18;
+  engine.apply_config(cfg);
+  const be::MeterLayout c = engine.meter_layout();
+  CHECK(c.version > b.version);
+  CHECK(c.reference_dbfs == -18);
+  // one level per meter, in the layout's order
+  const be::MeterLevels l = engine.meter_levels();
+  CHECK(l.version == c.version);
+  REQUIRE(l.levels.size() == 3);
+  CHECK(l.levels[0].key == "s0i0");
+  CHECK(l.levels[1].key == "s0o");
+  CHECK(l.levels[2].key == "s1i1");
+  engine.stop();
+}
+
+TEST_CASE("encoder engine: meter levels follow the input and the station output") {
+  const std::string group = "239.69.181.1";
+  constexpr uint16_t kInPort = 15281;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = aes67_station(group, kInPort);
+  st.aes67_output.enabled = false;
+  st.inputs[0].meter = true;
+  st.inputs[0].gain_db = -10;  // the input meter reads before this gain, the output after it
+  st.meter_output = true;
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  const be::MeterLayout layout = engine.meter_layout();
+  REQUIRE(layout.groups.size() == 1);
+  REQUIRE(layout.groups[0].meters.size() == 2);
+  const std::string in_key = layout.groups[0].meters[0].key, out_key = layout.groups[0].meters[1].key;
+
+  {  // nothing is sent yet: no signal, floor level
+    const be::MeterLevels idle = engine.meter_levels();
+    REQUIRE(idle.levels.size() == 2);
+    CHECK_FALSE(idle.levels[0].signal);
+    CHECK(idle.levels[0].peak_db[0] == -120.0f);
+    CHECK(idle.levels[1].signal);  // the station runs
+  }
+
+  AesSender send(engine, group, kInPort, sine_m6);
+  REQUIRE(wait_for(
+      [&] {
+        const auto l = engine.meter_levels();
+        return l.levels.size() == 2 && l.levels[0].signal && meter_reads(engine, in_key, -6.0) &&
+               meter_reads(engine, out_key, -16.0);
+      },
+      10000));
+  const be::MeterLevels l = engine.meter_levels();
+  CHECK(l.version == layout.version);
+  CHECK(l.levels[0].signal);
+
+  // reading does not reset: a run of reads never falls to the floor between two windows
+  for (int i = 0; i < 20; ++i) {
+    const auto lv = engine.meter_levels();
+    CHECK(lv.levels[0].peak_db[0] > -7.0f);
+    CHECK(lv.levels[1].peak_db[1] > -17.0f);
+    bp::sleep_ns(2'000'000);
+  }
+  // the status keeps its own ~100 ms peaks, unchanged by the meter reads
+  const be::EncoderStatus status = engine.status();
+  REQUIRE(status.stations.size() == 1);
+  REQUIRE(status.stations[0].inputs.size() == 1);
+  CHECK(status.stations[0].inputs[0].peak_db[0] == doctest::Approx(-6.0f).epsilon(0.2));
+  CHECK(status.stations[0].peak_db[0] == doctest::Approx(-16.0f).epsilon(0.1));
+
+  send.stop = true;  // the sender goes quiet: the input has no signal after a second
+  send.thread.join();
+  CHECK(wait_for([&] { return !engine.meter_levels().levels[0].signal; }, 5000));
+  CHECK(engine.meter_levels().levels[1].signal);  // the station output is still "running"
+  engine.stop();
+}
+
+TEST_CASE("encoder engine: the output meter reads what the streams get with processing") {
+  UseFake use;
+  StDir dir("meter");
+  const std::string group = "239.69.182.1";
+  constexpr uint16_t kInPort = 15282;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = aes67_station(group, kInPort);
+  st.aes67_output.enabled = false;
+  st.inputs[0].meter = true;
+  st.meter_output = true;
+  st.processing = processing("Plus6.sts");
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(st_options(dir)));
+  REQUIRE(engine.put_preset("Plus6.sts", fake_preset(std::pow(10.0, 6.0 / 20.0), 64)).ok());  // +6 dB
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  const be::MeterLayout layout = engine.meter_layout();
+  REQUIRE(layout.groups.size() == 1);
+  REQUIRE(layout.groups[0].meters.size() == 2);
+  const std::string in_key = layout.groups[0].meters[0].key, out_key = layout.groups[0].meters[1].key;
+  AesSender send(engine, group, kInPort, sine_m12);
+  REQUIRE(processing_running(engine, "s1"));
+  // through Stereo Tool: -12 dBFS in, +6 dB, so about -6 dBFS out
+  CHECK(wait_for([&] { return meter_reads(engine, out_key, -6.0) && meter_reads(engine, in_key, -12.0); }, 10000));
+
+  // switched off, the streams get the mix again: the output meter follows it
+  cfg.stations[0].processing.enabled = false;
+  engine.apply_config(ready(cfg));
+  CHECK(wait_for([&] { return meter_reads(engine, out_key, -12.0) && meter_reads(engine, in_key, -12.0); }, 10000));
+  engine.stop();
+}
+
 #endif  // BAM_FAKE_STEREOTOOL_PATH
 
 // ---- SAP announcements of the AES67 output, on 127.0.0.1 ----

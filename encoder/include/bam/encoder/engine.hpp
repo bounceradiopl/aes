@@ -217,6 +217,31 @@ struct StationStatus {
   Aes67Status aes67;
 };
 
+// The meter wall (spec 2026-12-04 §5, §6): what is shown, and the levels.
+struct MeterInfo {
+  std::string key;    // "s<station index>i<input index>" or "s<station index>o" (indexes in the configuration)
+  std::string label;  // the input name ("Wejście <n>" when empty), "wyjście" for the station output
+  bool output = false;
+};
+struct MeterGroup {
+  std::string station;            // the station name
+  std::vector<MeterInfo> meters;  // inputs in configuration order, then the output
+};
+struct MeterLayout {
+  uint64_t version = 0;  // grows with every configuration change that changes the layout or the reference
+  int reference_dbfs = -9;
+  std::vector<MeterGroup> groups;  // enabled stations with at least one selected meter, configuration order
+};
+struct MeterLevel {
+  std::string key;
+  float peak_db[2] = {-120, -120};  // the highest sample of the last 50 ms window, dBFS (floor -120)
+  bool signal = false;              // input: packets within the last second; output: the station runs
+};
+struct MeterLevels {
+  uint64_t version = 0;            // the layout these levels belong to
+  std::vector<MeterLevel> levels;  // one per meter of the layout, same order
+};
+
 struct EncoderStatus {
   bool running = false;
   std::string interface_ip;
@@ -311,6 +336,8 @@ class EncoderEngine {
 
   EncoderConfig config() const;
   EncoderStatus status() const;
+  MeterLayout meter_layout() const;
+  MeterLevels meter_levels() const;  // cheap: no status document is built
   // The media clock the inputs are placed on (PTP, or the local clock while free-running).
   MediaClock media_clock() const;
 
