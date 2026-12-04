@@ -132,3 +132,12 @@ Decyzje z rozmowy (2026-12-04):
 - `ENCODER-INSTALL.md`: nowy rozdział „Ekran mierników” po „Wyjście AES67” (rozdz. 12; dalsze numery +1, z poprawą odwołań w tekście, w instalatorze i w CZYTAJ), „Co nowego w 1.3.0”.
 - `ENCODER-TESTING.md`: nowe testy ręczne.
 - Wersja 1.3.0 we wszystkich miejscach, w których jest dziś 1.2.0 (version.hpp, klient Icecast, zasoby .rc i manifest, instalator).
+
+## 10. Ustalenia z wdrożenia
+
+- Zdarzenie `layout` kończy strumień poprawnie (kończący fragment odpowiedzi), więc przeglądarka nie zgłasza błędu `ERR_INCOMPLETE_CHUNKED_ENCODING`.
+- „Brak sygnału”: przygaszone są tylko segmenty LED (nie skala), żeby podziałki zostały czytelne.
+- Gdy odczyt stanu logowania albo układu zawiedzie przy 401, panel pokazuje zwykłe logowanie (jak w 1.2), a nie pustą stronę. Po „Anuluj” i Escape fokus wraca na przycisk „Zaloguj”.
+- Wyjście stacji jest mierzone tylko wtedy, gdy stacja ma wybrane `meter_output` (zero dodatkowej pracy bez wyboru), a świeżość pomiaru jest jawna (`PeakMeter::fresh`).
+- Dla odniesienia 0 dBFS podziałka „0” pokrywa się z „FS” i jest rysowana raz (jako FS).
+- Panel zawsze wysyła `inputs[].meter`, `meter_output` i `meter_reference_dbfs` przy zapisie; klient API, który ich pomija, przywraca wartości domyślne.
