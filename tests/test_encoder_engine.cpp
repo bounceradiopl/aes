@@ -3043,6 +3043,55 @@ TEST_CASE("encoder engine: the meter layout lists only selected meters of enable
   engine.stop();
 }
 
+TEST_CASE("encoder engine: a selected input that is disabled stays on the wall and reads no signal") {
+  const std::string group = "239.69.184.1";
+  constexpr uint16_t kInPort = 15285;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = aes67_station(group, kInPort);
+  st.aes67_output.enabled = false;
+  be::InputConfig second;
+  second.name = "Zapas";
+  second.sdp = make_sdp("Zapas", "239.69.184.2", uint16_t(kInPort + 2));
+  second.latency_us = 20000;
+  second.meter = false;
+  st.inputs.push_back(second);
+  st.inputs[0].meter = true;
+  st.inputs[1].meter = true;
+  st.inputs[1].enabled = false;  // selected for the wall, but switched off
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  const be::MeterLayout layout = engine.meter_layout();
+  REQUIRE(layout.groups.size() == 1);
+  REQUIRE(layout.groups[0].meters.size() == 2);  // the disabled input keeps its place
+  CHECK(layout.groups[0].meters[0].key == "s0i0");
+  CHECK(layout.groups[0].meters[1].key == "s0i1");
+  AesSender send(engine, group, kInPort, sine_m6);
+  REQUIRE(wait_for([&] { return meter_reads(engine, "s0i0", -6.0); }, 10000));
+  {
+    const be::MeterLevels l = engine.meter_levels();
+    REQUIRE(l.version == layout.version);
+    REQUIRE(l.levels.size() == 2);
+    CHECK(l.levels[0].signal);
+    CHECK_FALSE(l.levels[1].signal);
+    CHECK(l.levels[1].peak_db[0] == -120.0f);
+    CHECK(l.levels[1].peak_db[1] == -120.0f);
+  }
+  // switching the live input off while it is selected: the layout stays, the level goes to no signal
+  cfg.stations[0].inputs[0].enabled = false;
+  engine.apply_config(ready(cfg));
+  CHECK(engine.meter_layout().version == layout.version);
+  CHECK(wait_for([&] { return !engine.meter_levels().levels[0].signal; }, 5000));
+  const be::MeterLevels off = engine.meter_levels();
+  REQUIRE(off.levels.size() == 2);
+  CHECK(off.levels[0].peak_db[0] == -120.0f);
+  CHECK(off.levels[0].peak_db[1] == -120.0f);
+  engine.stop();
+}
+
 TEST_CASE("encoder engine: meter levels follow the input and the station output") {
   const std::string group = "239.69.181.1";
   constexpr uint16_t kInPort = 15281;
@@ -3147,6 +3196,42 @@ TEST_CASE("encoder engine: the output meter reads what the streams get with proc
   cfg.stations[0].processing.enabled = false;
   engine.apply_config(ready(cfg));
   CHECK(wait_for([&] { return meter_reads(engine, out_key, -12.0) && meter_reads(engine, in_key, -12.0); }, 10000));
+  engine.stop();
+}
+
+TEST_CASE("encoder engine: the output meter reads the unprocessed signal while processing is bypassed") {
+  UseFake use;
+  StDir dir("meterbypass");
+  const std::string group = "239.69.183.1";
+  constexpr uint16_t kInPort = 15283;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = aes67_station(group, kInPort);
+  st.aes67_output.enabled = false;
+  st.meter_output = true;
+  st.processing = processing("Plus6.sts");
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(st_options(dir)));
+  REQUIRE(engine.put_preset("Plus6.sts", fake_preset(std::pow(10.0, 6.0 / 20.0), 64)).ok());  // +6 dB
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  const be::MeterLayout layout = engine.meter_layout();
+  REQUIRE(layout.groups.size() == 1);
+  REQUIRE(layout.groups[0].meters.size() == 1);
+  const std::string out_key = layout.groups[0].meters[0].key;
+  CHECK(layout.groups[0].meters[0].output);
+  AesSender send(engine, group, kInPort, sine_m12);
+  REQUIRE(processing_running(engine, "s1"));
+  CHECK(wait_for([&] { return meter_reads(engine, out_key, -6.0); }, 10000));  // -12 dBFS in, +6 dB
+
+  // Stereo Tool fails: the worker bypasses (and is not retried on its own); the streams get the
+  // unprocessed mix, and so does the meter
+  fake().set("process_throws", 1);
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").state == be::ProcessingState::Bypass; }, 5000));
+  CHECK(wait_for([&] { return meter_reads(engine, out_key, -12.0); }, 10000));
+  CHECK(engine.meter_layout().version == layout.version);  // the wall itself did not change
+  fake().set("process_throws", 0);
   engine.stop();
 }
 
