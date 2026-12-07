@@ -122,9 +122,11 @@ void RxStream::reset_stats() {
   jitter_samples_ = 0;
 }
 
-bool RxStream::has_signal(int64_t now_local_ns) const {
+bool RxStream::has_signal(int64_t now_local_ns) const { return has_signal(now_local_ns, kSignalTimeoutNs); }
+
+bool RxStream::has_signal(int64_t now_local_ns, int64_t within_ns) const {
   const int64_t last = last_packet_ns_.load(std::memory_order_relaxed);
-  return last != 0 && now_local_ns - last <= kSignalTimeoutNs;
+  return last != 0 && now_local_ns - last <= within_ns;
 }
 
 }  // namespace bam

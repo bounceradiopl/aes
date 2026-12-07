@@ -19,6 +19,11 @@
 //  - a station with an AES67 output (1.2) also writes what its streams get into the output's
 //    rings (the station thread, or its processing worker); one sender thread for every output
 //    wakes every 0.25 ms and sends their packets on the PTP media clock.
+//  - a station with an Icecast input (1.4) also runs an IcecastInput thread (it listens to the
+//    stream and fills a clock-matching buffer); the station thread pulls it every block and
+//    crossfades (5 ms) between the AES67 mix and the Icecast signal as the station's source
+//    changes. The housekeeping thread runs the failover logic (source_selector.hpp) every ~100 ms
+//    and tells the station which source plays.
 //  Configuration changes are built on the calling thread (sockets, rings, 23 MB delay lines,
 //  encoders) and handed to the station thread as an immutable plan; only what changed is
 //  rebuilt, so editing one stream leaves the station and its other streams running.
@@ -39,6 +44,9 @@
 #include "bam/encoder/stereotool.hpp"
 #include "bam/ptp_slave.hpp"
 #include "bam/rx_stream.hpp"
+// IcecastInputStatus: the one type of the encoder's internals that the status carries as it is
+// (relative to this file: encoder/src is not on the include path of the engine's users).
+#include "../../../src/icecast_input.hpp"
 
 namespace bam::encoder {
 
@@ -215,17 +223,29 @@ struct StationStatus {
   std::vector<StreamStatus> streams;
   ProcessingStatus processing;  // state Off when the station has no processing running
   Aes67Status aes67;
+  // The station's source (Bounce Encoder 1.4, spec §6). source_playing is the source on air now
+  // (the configured main source while the station does not run); on_backup: failover has put the
+  // other source on; source_reason: Polish, why the source last changed ("brak sygnału AES67", …,
+  // "powrót do głównego źródła", "zmiana ustawień"), empty before the first change.
+  StationSource source_playing = StationSource::Aes67;
+  bool on_backup = false;
+  std::string source_reason;
+  IcecastInputStatus icecast_input;     // state Off without an enabled Icecast input (or a running station)
+  float icecast_peak_db[2] = {-120, -120};  // the Icecast signal before its gain, over the last ~100 ms
 };
 
 // The meter wall (spec 2026-12-04 §5, §6): what is shown, and the levels.
 struct MeterInfo {
-  std::string key;    // "s<station index>i<input index>" or "s<station index>o" (indexes in the configuration)
-  std::string label;  // the input name ("Wejście <n>" when empty), "wyjście" for the station output
+  // "s<station index>i<input index>", "s<station index>c" (the Icecast input) or "s<station index>o"
+  // (indexes in the configuration)
+  std::string key;
+  // the input name ("Wejście <n>" when empty), "Icecast" for the Icecast input, "wyjście" for the station output
+  std::string label;
   bool output = false;
 };
 struct MeterGroup {
   std::string station;            // the station name
-  std::vector<MeterInfo> meters;  // inputs in configuration order, then the output
+  std::vector<MeterInfo> meters;  // inputs in configuration order, the Icecast input, then the output
 };
 struct MeterLayout {
   uint64_t version = 0;  // grows with every configuration change that changes the layout or the reference
@@ -235,7 +255,9 @@ struct MeterLayout {
 struct MeterLevel {
   std::string key;
   float peak_db[2] = {-120, -120};  // the highest sample of the last 50 ms window, dBFS (floor -120)
-  bool signal = false;              // input: packets within the last second; output: the station runs
+  // AES67 input: packets within the last second; Icecast input: it is playing (connected, buffer
+  // not empty); output: the station runs
+  bool signal = false;
 };
 struct MeterLevels {
   uint64_t version = 0;            // the layout these levels belong to
@@ -305,6 +327,14 @@ class EncoderEngine {
   // within 100 ms when the processing delay changes). A new address or name keeps the output
   // running; a new packet time builds it anew. Nothing is sent before the PTP clock has locked once
   // since start(); after that it keeps sending in holdover.
+  //
+  // Station source (spec §6): a station with icecast_input.enabled gets an IcecastInput (rebuilt,
+  // with its delay line, for another address, login or password; gain and delay apply live,
+  // ramped) and the source configuration. A new main source, or failover switched off, puts the
+  // main source on air at once (5 ms crossfade); other edits keep a failover in progress. The
+  // housekeeper switches to the other source when failover is on and the main source has had no
+  // signal for 2 s or no sound above silence_dbfs for silence_s, and back after return_s of a good
+  // main source; every change is logged with its reason.
   void apply_config(const EncoderConfig& config);
 
   // Stereo Tool presets (preset_store.hpp) in EncoderEngineOptions::stereotool_dir. Names compare

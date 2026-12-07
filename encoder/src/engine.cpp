@@ -26,12 +26,14 @@
 #include "bam/auth.hpp"  // random_hex: the RTP SSRC of an AES67 output
 #include "bam/config.hpp"  // ptime_us_to_frames
 #include "bam/constants.hpp"  // kRtpPort
+#include "bam/encoder/version.hpp"  // encoder_user_agent: the Icecast input's requests
 #include "bam/gain.hpp"
 #include "bam/log.hpp"
 #include "bam/platform/time.hpp"
 #include "bam/platform/udp.hpp"
 #include "bam/sdp.hpp"
 #include "engine_internal.hpp"
+#include "source_selector.hpp"
 
 namespace bam::encoder {
 
@@ -60,6 +62,9 @@ constexpr int64_t kInterfaceCheckNs = 2'000'000'000;  // the automatic interface
 // latency + these two + the processing delay.
 constexpr uint32_t kAes67TickFrames = 480;    // the station's 10 ms tick
 constexpr uint32_t kAes67MarginFrames = 480;  // 10 ms
+// The failover's AES67 "signal": a packet within this long (the spec's "no packets for 2 s" starts
+// from the last packet; RxStream::has_signal's own second would add to it).
+constexpr int64_t kFailoverPacketWindowNs = 250'000'000;
 
 uint32_t random_ssrc() { return static_cast<uint32_t>(std::stoul(random_hex(4), nullptr, 16)); }
 
@@ -210,6 +215,15 @@ struct StationRuntime {
   std::string aes67_address;    // as last given to the sender
   uint32_t aes67_ssrc = random_ssrc();  // one per station runtime: edits keep the RTP identity
   std::string aes67_conflict;  // another announcer of the address (housekeeping), else empty
+  // The Icecast input (null: not enabled), rebuilt for another address, login or password; its own
+  // delay line, kept with it. `ice_plan` is what the station plan carries (gain and delay in it).
+  std::shared_ptr<IcecastInput> ice;
+  std::shared_ptr<DelayLine> ice_delay;
+  std::string ice_url, ice_user, ice_password;  // as built (the password is a secret: compared, never logged)
+  std::shared_ptr<const StationPlan::Icecast> ice_plan;
+  // The failover (housekeeping, spec §6); the station thread crossfades to selector.playing().
+  SourceSelector selector;
+  std::string source_reason;  // of the last change of the playing source
 };
 
 struct EncoderEngine::Impl {
@@ -263,6 +277,8 @@ struct EncoderEngine::Impl {
 
   void apply(const EncoderConfig& next);
   void update_inputs(StationRuntime& rt, const StationConfig& sc);
+  void update_icecast(StationRuntime& rt, const StationConfig& sc);
+  void source_housekeeping(StationRuntime& rt, int64_t now);
   std::atomic<bool> saving{false};  // a preset save is under way (one at a time in the service)
 
   struct ProcessingWanted {  // what next.stations[index] asks for
@@ -454,6 +470,73 @@ void EncoderEngine::Impl::update_inputs(StationRuntime& rt, const StationConfig&
     if (e) lingering.emplace_back(e->rx, now);
 }
 
+static const char* source_label(StationSource s) { return s == StationSource::Icecast ? "Icecast" : "AES67"; }
+
+// The station's Icecast input from sc.icecast_input (rt.cfg): built when switched on, rebuilt (with
+// a new delay line) for another address, login or password, dropped when switched off. Gain and
+// delay only change the plan. The selector gets the source settings; a switch of the main source
+// (or failover switched off) puts the main source on air at once, the station crossfades.
+void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig& sc) {
+  const IcecastInputConfig& ic = sc.icecast_input;
+  if (!ic.enabled) {
+    rt.ice.reset();
+    rt.ice_delay.reset();
+    rt.ice_plan.reset();
+    rt.ice_url.clear();
+    rt.ice_user.clear();
+    rt.ice_password.clear();
+  } else {
+    if (!rt.ice || rt.ice_url != ic.url || rt.ice_user != ic.user || rt.ice_password != ic.password) {
+      rt.ice = std::make_shared<IcecastInput>(ic, encoder_user_agent());
+      rt.ice_delay = detail::make_delay_line();
+      rt.ice_url = ic.url;
+      rt.ice_user = ic.user;
+      rt.ice_password = ic.password;
+      rt.ice_plan.reset();
+    }
+    const double gain = db_to_gain(ic.gain_db);
+    if (!rt.ice_plan || rt.ice_plan->gain != gain || rt.ice_plan->delay_s != ic.delay_s)
+      rt.ice_plan = std::make_shared<const StationPlan::Icecast>(StationPlan::Icecast{rt.ice, rt.ice_delay, gain, ic.delay_s});
+  }
+  SourceConfig source = sc.source;
+  if (!ic.enabled) {  // validate_config refuses these without the input; never play a source that is not there
+    source.primary = StationSource::Aes67;
+    source.failover = false;
+  }
+  const StationSource before = rt.selector.playing();
+  rt.selector.set_config(source);
+  if (rt.station && rt.selector.playing() != before) {
+    rt.source_reason = "zmiana ustawień";
+    log_info("Stacja \"" + sc.name + "\": źródło stacji zmienione na " + source_label(rt.selector.playing()) +
+             " (przyczyna: " + rt.source_reason + ")");
+  }
+}
+
+// Every kHousekeepingNs for a station with an Icecast input: one observation per source for the
+// selector (spec §6) and the station's new source, logged with its reason.
+void EncoderEngine::Impl::source_housekeeping(StationRuntime& rt, int64_t now) {
+  if (!rt.ice) return;
+  const Station::SourcePeaks peaks = rt.station->take_source_peaks();
+  SourceSelector::Observation aes67, icecast;
+  for (const auto& e : rt.inputs)
+    if (e && e->rx->stream && e->rx->stream->has_signal(now, kFailoverPacketWindowNs)) aes67.signal = true;
+  aes67.peak_dbfs = detail::level_db(peaks.aes67);
+  icecast.signal = rt.station->icecast_signal();
+  icecast.peak_dbfs = detail::level_db(peaks.icecast);
+  const StationSource before = rt.selector.playing();
+  std::string reason;
+  const StationSource after = rt.selector.update(aes67, icecast, double(now) / 1e9, &reason);
+  if (after == before) return;
+  rt.station->set_source(after);
+  rt.source_reason = reason;
+  const std::string text = "Stacja \"" + rt.cfg.name + "\": źródło stacji zmienione na " + source_label(after) +
+                           " (przyczyna: " + reason + ")";
+  if (rt.selector.on_backup())
+    log_warning(text);
+  else
+    log_info(text);
+}
+
 // What processing the station gets from `next` (it is next.stations[index]): a worker is built
 // when processing is switched on, kept through preset changes (the preset is loaded into it), and
 // replaced when the key or the web port change. A worker that goes (switched off, replaced) fades
@@ -599,6 +682,7 @@ void EncoderEngine::Impl::publish(StationRuntime& rt) {
     plan->inputs[n++] = e->plan_input;
     latency = std::max(latency, e->rx->latency_frames);
   }
+  plan->icecast = rt.ice_plan;
   plan->latency_frames = latency ? latency : kDefaultLatencyFrames;
   rt.latency_frames = plan->latency_frames;
   std::vector<std::shared_ptr<StreamWorker>> streams = active_streams(rt);
@@ -617,8 +701,9 @@ void EncoderEngine::Impl::publish(StationRuntime& rt) {
   if (rt.aes67) rt.aes67->set_delay(aes67_delay(rt));
   if (rt.station) {
     rt.station->publish(std::move(plan));
+    rt.station->set_source(rt.selector.playing());
   } else {
-    rt.station = std::make_unique<Station>(clock, std::move(plan));
+    rt.station = std::make_unique<Station>(clock, std::move(plan), rt.selector.playing());
     log_info("Stacja \"" + rt.cfg.name + "\" uruchomiona");
   }
 }
@@ -838,6 +923,7 @@ void EncoderEngine::Impl::apply(const EncoderConfig& next) {
     }
     rt->cfg = sc;
     update_inputs(*rt, sc);
+    update_icecast(*rt, sc);
     for (const StreamConfig& s : sc.streams) {
       if (!s.enabled) continue;
       if (auto it = rt->streams.find(s.id); it != rt->streams.end()) {
@@ -915,6 +1001,7 @@ void EncoderEngine::Impl::housekeeping() {
       rx_changed = true;
     }
     rt->station->collect();
+    source_housekeeping(*rt, now);
     processing_housekeeping(*rt, now);
     // a station without a worker: D follows the input latency (the worker syncs its own D)
     if (rt->aes67 && !rt->proc.worker && rt->aes67->delay() != aes67_base(*rt)) rt->aes67->set_delay(aes67_base(*rt));
@@ -1022,7 +1109,7 @@ EncoderEngine::~EncoderEngine() { stop(); }
 namespace {
 
 // The meters the configuration selects: enabled stations with at least one, the inputs in
-// configuration order and then the output (pure: no runtime state).
+// configuration order, the Icecast input and then the output (pure: no runtime state).
 MeterLayout compute_meter_layout(const EncoderConfig& config) {
   MeterLayout layout;
   layout.reference_dbfs = config.meter_reference_dbfs;
@@ -1037,6 +1124,7 @@ MeterLayout compute_meter_layout(const EncoderConfig& config) {
       g.meters.push_back({"s" + std::to_string(si) + "i" + std::to_string(i),
                           in.name.empty() ? "Wejście " + std::to_string(i + 1) : in.name, false});
     }
+    if (sc.icecast_input.meter) g.meters.push_back({"s" + std::to_string(si) + "c", "Icecast", false});
     if (sc.meter_output) g.meters.push_back({"s" + std::to_string(si) + "o", "wyjście", true});
     if (!g.meters.empty()) layout.groups.push_back(std::move(g));
   }
@@ -1239,6 +1327,17 @@ StationStatus EncoderEngine::Impl::station_status(const StationConfig& sc) const
   st.processing.enabled = sc.processing.enabled;
   st.processing.preset = sc.processing.preset;
   st.aes67 = aes67_status(sc, rt);
+  st.source_playing = sc.source.primary;
+  if (rt) {
+    st.source_playing = rt->selector.playing();
+    st.on_backup = rt->selector.on_backup();
+    st.source_reason = rt->source_reason;
+    if (rt->ice) {
+      st.icecast_input = rt->ice->status();
+      const auto peak = rt->station->icecast_peak();
+      for (int s = 0; s < 2; ++s) st.icecast_peak_db[s] = detail::level_db(peak[s]);
+    }
+  }
   return st;
 }
 
@@ -1288,20 +1387,27 @@ MeterLevels EncoderEngine::meter_levels() const {
     for (const MeterInfo& info : g.meters) {
       MeterLevel lv;
       lv.key = info.key;
-      // key "s<station>i<input>" or "s<station>o": indexes in the configuration
-      const size_t si = std::strtoul(info.key.c_str() + 1, nullptr, 10);
+      // key "s<station>i<input>", "s<station>c" or "s<station>o": indexes in the configuration
+      char* kind_at = nullptr;
+      const size_t si = std::strtoul(info.key.c_str() + 1, &kind_at, 10);
+      const char kind = *kind_at;
       const StationRuntime* rt = nullptr;
       if (m.running && si < m.config.stations.size())
         if (auto it = m.stations.find(m.config.stations[si].id); it != m.stations.end()) rt = it->second.get();
       std::optional<std::array<float, 2>> peak;
-      if (rt && info.output) {
+      if (rt && kind == 'o') {
         lv.signal = true;
         // the worker's output while it delivers; otherwise (no worker, or one fading out or not
         // delivering) the mix is what the streams get
         if (rt->proc.worker) peak = rt->proc.worker->output_meter();
         if (!peak) peak = rt->station->mix_meter();
+      } else if (rt && kind == 'c') {
+        if (rt->ice) {  // a disabled Icecast input stays on the wall and reads no signal
+          lv.signal = rt->station->icecast_signal();
+          peak = rt->station->icecast_meter();
+        }
       } else if (rt) {
-        const size_t i = std::strtoul(std::strchr(info.key.c_str(), 'i') + 1, nullptr, 10);
+        const size_t i = std::strtoul(kind_at + 1, nullptr, 10);
         const InputEntry* e = i < rt->inputs.size() ? rt->inputs[i].get() : nullptr;
         if (e) {
           lv.signal = e->rx->stream && e->rx->stream->has_signal(now);

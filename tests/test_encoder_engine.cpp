@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "bam/constants.hpp"
+#include "bam/encoder/audio_encoder.hpp"
 #include "bam/encoder/engine.hpp"
 #include "bam/engine.hpp"
 #include "bam/platform/event.hpp"
@@ -55,6 +56,7 @@
 #include "../encoder/src/aes67_sap.hpp"
 #include "../encoder/src/aes67_sender.hpp"     // the failing-interface seam
 #include "../encoder/src/engine_internal.hpp"  // AudioQueue (the station -> stream handover)
+#include "../encoder/src/source_selector.hpp"
 #include "../encoder/src/stereotool_api.hpp"   // the web interface parameter index
 #include "bam/log.hpp"
 #include "fake_stereotool/fake_control.hpp"
@@ -153,6 +155,9 @@ struct AesSender {
   uint16_t port;
   int32_t (*value)(uint64_t, int);
   std::atomic<bool> stop{false};
+  // A link that goes away and comes back: nothing is sent while true; afterwards the stream goes on
+  // (sequence numbers continue, the timestamps jump to the clock), as a sender does after an outage.
+  std::atomic<bool> paused{false};
   std::atomic<uint64_t> first_ts{0};
   std::atomic<uint64_t> sent{0};
   std::thread thread;
@@ -175,8 +180,18 @@ struct AesSender {
     std::vector<int32_t> l(kFrames), r(kFrames);
     uint64_t next = 0;
     uint16_t seq = 1;
+    bool was_paused = false;
     while (!stop) {
       const uint64_t now = engine.media_clock().sample_at(bp::monotonic_ns());
+      if (paused) {
+        was_paused = true;
+        bp::sleep_ns(1'000'000);
+        continue;
+      }
+      if (was_paused) {
+        next = std::max(next, now / kFrames * kFrames);
+        was_paused = false;
+      }
       if (next == 0) {
         next = now / kFrames * kFrames;
         first_ts = next;
@@ -3490,6 +3505,782 @@ TEST_CASE("AES67 output: after an interface change its own old announcement is n
   own.set_announcements("127.0.0.2", {{"s1", sdp2}});
   bp::sleep_ns(1'000'000'000);
   CHECK(own.conflict("239.69.177.1", "127.0.0.2").empty());
+}
+
+// ---- the station's source selector (spec §6): pure logic in simulated time ----
+
+namespace {
+
+using Obs = be::SourceSelector::Observation;
+constexpr double kLoud = -20.0;    // above the default -50 dBFS threshold
+constexpr double kQuiet = -80.0;   // below it
+constexpr Obs kGood{true, kLoud};
+constexpr Obs kGone{false, -120.0};
+constexpr Obs kSilent{true, kQuiet};
+
+be::SourceConfig failover_config(be::StationSource primary = be::StationSource::Aes67) {
+  be::SourceConfig c;
+  c.primary = primary;
+  c.failover = true;
+  c.silence_dbfs = -50;
+  c.silence_s = 10;
+  c.return_s = 10;
+  return c;
+}
+
+// Steps a selector in 125 ms ticks with fixed observations; returns the first tick (seconds from
+// `*t` at the call) at which the playing source changed, or -1 when it did not within `seconds`.
+struct Sim {
+  be::SourceSelector sel;
+  double t = 100.0;  // ticks of 0.125 s: exact in binary, so the 2 s and 10 s limits are met exactly
+  std::string reason;  // of the last change
+  explicit Sim(be::SourceConfig c) : sel(c) {}
+  double run(Obs aes, Obs ice, double seconds) {
+    const double t0 = t;
+    const be::StationSource before = sel.playing();
+    for (int i = 0; i < int(std::lround(seconds * 8)); ++i) {
+      t += 0.125;
+      std::string r;
+      const be::StationSource now = sel.update(aes, ice, t, &r);
+      if (now != before) {
+        reason = r;
+        return t - t0;
+      }
+      CHECK(r.empty());
+    }
+    return -1;
+  }
+};
+
+}  // namespace
+
+TEST_CASE("encoder engine: source selector without failover always plays the main source") {
+  for (auto primary : {be::StationSource::Aes67, be::StationSource::Icecast}) {
+    be::SourceConfig c = failover_config(primary);
+    c.failover = false;
+    Sim sim(c);
+    CHECK(sim.run(kGone, kGood, 60) < 0);
+    CHECK(sim.run(kGood, kGone, 60) < 0);
+    CHECK(sim.run(kSilent, kSilent, 60) < 0);
+    CHECK(sim.sel.playing() == primary);
+    CHECK_FALSE(sim.sel.on_backup());
+  }
+}
+
+TEST_CASE("encoder engine: source selector fails over after 2 s without a signal, not before") {
+  Sim sim(failover_config());
+  CHECK(sim.run(kGood, kGood, 3) < 0);  // all fine
+  const double after = sim.run(kGone, kGood, 5);
+  CHECK(after == doctest::Approx(2.0).epsilon(0.07));  // 2 s: the tick that reaches it
+  CHECK(sim.sel.playing() == be::StationSource::Icecast);
+  CHECK(sim.sel.on_backup());
+  CHECK(sim.reason == "brak sygnału AES67");
+}
+
+TEST_CASE("encoder engine: source selector: a gap shorter than 2 s is no failover") {
+  Sim sim(failover_config());
+  sim.run(kGood, kGood, 3);
+  CHECK(sim.run(kGone, kGood, 1.9) < 0);
+  CHECK(sim.run(kGood, kGood, 30) < 0);  // the gap is over: the 2 s count is gone
+  CHECK(sim.run(kGone, kGood, 1.9) < 0);
+}
+
+TEST_CASE("encoder engine: source selector fails over after silence_s of quiet, with the silence reason") {
+  Sim sim(failover_config());
+  CHECK(sim.run(kGood, kGood, 3) < 0);
+  const double after = sim.run(kSilent, kGood, 15);
+  // the last loud tick was just before: the quiet counts from there
+  CHECK(after == doctest::Approx(10.0).epsilon(0.02));
+  CHECK(sim.sel.playing() == be::StationSource::Icecast);
+  CHECK(sim.reason == "cisza na wejściach AES67");
+}
+
+TEST_CASE("encoder engine: source selector counts every tick above the threshold, at the threshold it is silent") {
+  Sim sim(failover_config());
+  sim.run(kGood, kGood, 1);
+  // one loud tick every 5 s keeps the main source ok (the window is 10 s)
+  for (int i = 0; i < 6; ++i) {
+    CHECK(sim.run(kSilent, kGood, 4.9) < 0);
+    CHECK(sim.run(kGood, kGood, 0.1) < 0);
+  }
+  // exactly the threshold is not above it
+  Sim edge(failover_config());
+  edge.run(kGood, kGood, 1);
+  CHECK(edge.run(Obs{true, -50.0}, kGood, 15) > 0);
+  Sim above(failover_config());
+  above.run(kGood, kGood, 1);
+  CHECK(above.run(Obs{true, -49.9}, kGood, 30) < 0);
+}
+
+TEST_CASE("encoder engine: source selector uses the configured threshold and silence time") {
+  be::SourceConfig c = failover_config();
+  c.silence_dbfs = -30;
+  c.silence_s = 4;
+  Sim sim(c);
+  sim.run(kGood, kGood, 1);
+  CHECK(sim.run(Obs{true, -35.0}, kGood, 10) == doctest::Approx(4.0).epsilon(0.03));
+  CHECK(sim.reason == "cisza na wejściach AES67");
+}
+
+TEST_CASE("encoder engine: source selector does not switch to a backup that is not ok") {
+  Sim sim(failover_config());
+  sim.run(kGood, kGood, 1);
+  CHECK(sim.run(kGone, kGone, 30) < 0);        // both gone: the main source stays
+  CHECK(sim.run(kGone, kSilent, 30) < 0);      // the backup has a signal but was never loud
+  CHECK(sim.run(kGone, kGood, 5) > 0);         // now it is ok: over it goes
+  CHECK(sim.sel.on_backup());
+}
+
+TEST_CASE("encoder engine: source selector: a backup that was loud within silence_s counts as ok, an older one does not") {
+  Sim recent(failover_config());
+  recent.run(kGood, kGood, 1);
+  recent.run(kGood, kSilent, 5);  // the backup is silent now, but was loud 5 s ago
+  CHECK(recent.run(kGone, kSilent, 5) == doctest::Approx(2.0).epsilon(0.07));
+  CHECK(recent.sel.on_backup());
+  Sim old(failover_config());
+  old.run(kGood, kGood, 1);
+  old.run(kGood, kSilent, 12);  // loud 12 s ago: not ok
+  CHECK(old.run(kGone, kSilent, 10) < 0);
+  CHECK(old.run(kGone, kGood, 2) > 0);  // loud again: now it is
+}
+
+TEST_CASE("encoder engine: source selector returns after return_s of an ok main source") {
+  Sim sim(failover_config());
+  sim.run(kGood, kGood, 1);
+  REQUIRE(sim.run(kGone, kGood, 5) > 0);
+  CHECK(sim.run(kGone, kGood, 20) < 0);  // main still gone: stays on the backup
+  const double back = sim.run(kGood, kGood, 20);
+  CHECK(back == doctest::Approx(10.0).epsilon(0.03));
+  CHECK(sim.sel.playing() == be::StationSource::Aes67);
+  CHECK_FALSE(sim.sel.on_backup());
+  CHECK(sim.reason == "powrót do głównego źródła");
+}
+
+TEST_CASE("encoder engine: source selector: a short dropout of the main source restarts the return timer") {
+  be::SourceConfig c = failover_config();
+  c.return_s = 5;
+  Sim sim(c);
+  sim.run(kGood, kGood, 1);
+  REQUIRE(sim.run(kGone, kGood, 5) > 0);
+  CHECK(sim.run(kGood, kGood, 4.5) < 0);  // 4.5 s of 5
+  CHECK(sim.run(kGone, kGood, 0.1) < 0);  // one tick without a signal
+  CHECK(sim.run(kGood, kGood, 4.5) < 0);  // the count is back at 4.5 s, not 9
+  CHECK(sim.run(kGood, kGood, 1) > 0);
+}
+
+TEST_CASE("encoder engine: source selector: a main source that is back but silent does not take over") {
+  be::SourceConfig c = failover_config();
+  c.return_s = 3;
+  Sim sim(c);
+  sim.run(kGood, kGood, 1);
+  REQUIRE(sim.run(kGone, kGood, 5) > 0);
+  CHECK(sim.run(kSilent, kGood, 30) < 0);  // a signal without sound is not "ok"
+  CHECK(sim.run(kGood, kGood, 5) > 0);
+}
+
+TEST_CASE("encoder engine: source selector: both sources bad on the backup puts the main source back") {
+  Sim sim(failover_config());
+  sim.run(kGood, kGood, 1);
+  REQUIRE(sim.run(kGone, kGood, 5) > 0);
+  CHECK(sim.run(kGone, kGone, 5) > 0);  // the backup is gone for 2 s too
+  CHECK(sim.sel.playing() == be::StationSource::Aes67);
+  CHECK(sim.reason == "powrót do głównego źródła");
+  CHECK(sim.run(kGone, kGone, 30) < 0);  // and stays there (no flapping)
+}
+
+TEST_CASE("encoder engine: source selector with Icecast as the main source names the Icecast reasons") {
+  Sim a(failover_config(be::StationSource::Icecast));
+  a.run(kGood, kGood, 1);
+  REQUIRE(a.run(kGood, kGone, 5) > 0);
+  CHECK(a.sel.playing() == be::StationSource::Aes67);
+  CHECK(a.reason == "brak strumienia Icecast");
+  Sim b(failover_config(be::StationSource::Icecast));
+  b.run(kGood, kGood, 1);
+  REQUIRE(b.run(kGood, kSilent, 15) > 0);
+  CHECK(b.reason == "cisza w strumieniu Icecast");
+  CHECK(b.run(kGood, kGood, 15) > 0);  // Icecast ok again for return_s
+  CHECK(b.sel.playing() == be::StationSource::Icecast);
+}
+
+TEST_CASE("encoder engine: source selector: a new main source or failover off takes effect at once, other edits keep the state") {
+  Sim sim(failover_config());
+  sim.run(kGood, kGood, 1);
+  REQUIRE(sim.run(kGone, kGood, 5) > 0);
+  be::SourceConfig c = failover_config();
+  c.silence_s = 30;  // an edit of the times only
+  sim.sel.set_config(c);
+  CHECK(sim.sel.on_backup());
+  CHECK(sim.sel.playing() == be::StationSource::Icecast);
+  c.failover = false;
+  sim.sel.set_config(c);
+  CHECK_FALSE(sim.sel.on_backup());
+  CHECK(sim.sel.playing() == be::StationSource::Aes67);
+  c = failover_config(be::StationSource::Icecast);
+  sim.sel.set_config(c);
+  CHECK(sim.sel.playing() == be::StationSource::Icecast);
+}
+
+TEST_CASE("encoder engine: source selector: a main source with a signal that never was loud fails after silence_s") {
+  Sim sim(failover_config());
+  CHECK(sim.run(kSilent, kGood, 15) == doctest::Approx(10.0).epsilon(0.03));
+  CHECK(sim.reason == "cisza na wejściach AES67");
+}
+
+TEST_CASE("encoder engine: source selector: nothing is ok before the first observation") {
+  be::SourceSelector sel(failover_config());
+  std::string r;
+  CHECK(sel.update(kGone, kGone, 1.0, &r) == be::StationSource::Aes67);
+  CHECK(r.empty());
+  CHECK(sel.playing() == be::StationSource::Aes67);
+}
+
+// ---- the station's Icecast input as a source: switching, failover, the meter (spec §6) ----
+//
+// The station's two sources are told apart by their frequency: the AES67 input carries a 500 Hz
+// tone, the Icecast stream (a fake server on 127.0.0.1 serving FLAC in Ogg) a 1200 Hz tone, both
+// -12 dBFS. Both periods divide a 480-frame window, so the tone's level in a window is exact.
+
+namespace {
+
+constexpr double kPi2 = 6.283185307179586;
+constexpr uint64_t kSrcD = 960 + 480 + 480;  // the AES67 output's delay: receive latency 20 ms + tick + margin
+constexpr double kFull = 2147483648.0;
+
+// 500 Hz, period 96 frames, a function of the media sample. The sender's packets of 48 frames start
+// at zero crossings, so a link that stops cuts a tone that is already at zero (the outages of
+// these tests make no click of their own).
+int32_t tone_aes(uint64_t t, int) {
+  return l24(int32_t(std::lround(0.25 * 2147483647.0 * std::sin(kPi2 * double(t % 96) / 96.0))));
+}
+
+// Back to the default reconnect schedule when a test ends, also on a failed REQUIRE.
+struct IceRetry {
+  explicit IceRetry(int ms) { be::testing::set_icecast_input_retry_schedule_ms({ms}); }
+  ~IceRetry() { be::testing::set_icecast_input_retry_schedule_ms({}); }
+};
+
+// A fake Icecast server on 127.0.0.1 that streams a 1200 Hz tone, -12 dBFS, as FLAC in Ogg, at
+// real time with `lead_s` of audio sent ahead at the start. drop() ends the running connections
+// (they are served again at once), refuse() answers new ones with 404 until it is switched off.
+class ToneServer {
+ public:
+  explicit ToneServer(double lead_s = 1.3) : lead_s_(lead_s) {
+    std::string err;
+    auto l = bp::TcpListener::listen(kLoopback, 0, &err);
+    REQUIRE_MESSAGE(l, err);
+    listener_ = std::move(*l);
+    acceptor_ = std::thread([this] { accept_loop(); });
+  }
+  ~ToneServer() {
+    stop_ = true;
+    if (acceptor_.joinable()) acceptor_.join();
+    for (auto& t : serving_)
+      if (t.joinable()) t.join();
+  }
+  std::string url() const { return "http://127.0.0.1:" + std::to_string(listener_.port()) + "/live.ogg"; }
+  void drop() { ++generation_; }
+  void refuse(bool on) { refuse_ = on; }
+  int connections() const { return connections_; }
+
+ private:
+  void accept_loop() {
+    while (!stop_) {
+      auto s = listener_.accept(50);
+      if (!s) continue;
+      ++connections_;
+      serving_.emplace_back([this, st = std::make_shared<bp::TcpStream>(std::move(*s)), gen = generation_.load()] { serve(*st, gen); });
+    }
+  }
+  static bool send(bp::TcpStream& s, const std::vector<uint8_t>& b) {
+    return b.empty() || s.send_all({b.data(), b.size()}, 5000);
+  }
+  void serve(bp::TcpStream& s, uint64_t gen) {
+    std::string req;
+    std::vector<uint8_t> buf(2048);
+    const int64_t deadline = bp::monotonic_ns() + 3'000'000'000;
+    while (req.find("\r\n\r\n") == std::string::npos && bp::monotonic_ns() < deadline && !stop_) {
+      const int n = s.recv_some(buf, 50);
+      if (n < 0) return;
+      req.append(reinterpret_cast<const char*>(buf.data()), size_t(n));
+    }
+    if (refuse_) {
+      const std::string no = "HTTP/1.0 404 Not Found\r\n\r\n";
+      send(s, std::vector<uint8_t>(no.begin(), no.end()));
+      return;
+    }
+    const std::string head = "HTTP/1.0 200 OK\r\nContent-Type: audio/ogg\r\nicy-name: test\r\n\r\n";
+    if (!send(s, std::vector<uint8_t>(head.begin(), head.end()))) return;
+    auto enc = be::make_encoder(be::Codec::Flac);
+    REQUIRE(enc);
+    std::string err;
+    REQUIRE_MESSAGE(enc->open({be::Codec::Flac, 0, 48000, 2}, &err), err);
+    const int64_t start = bp::monotonic_ns();
+    uint64_t sent = 0;
+    std::vector<float> pcm;
+    std::vector<uint8_t> out;
+    while (!stop_ && generation_ == gen) {
+      const double elapsed = double(bp::monotonic_ns() - start) / 1e9;
+      const uint64_t target = uint64_t((elapsed + lead_s_) * 48000.0);
+      while (sent < target) {
+        const size_t n = size_t(std::min<uint64_t>(4800, target - sent));
+        pcm.resize(n * 2);
+        for (size_t i = 0; i < n; ++i)
+          // a phase of 7 frames: the station's blocks (480 frames, a multiple of the period) end at a
+          // high point of the tone, so that a cut there would be a step, not a zero crossing
+          pcm[i * 2] = pcm[i * 2 + 1] = float(0.25 * std::sin(kPi2 * double((sent + i + 7) % 40) / 40.0));
+        out.clear();
+        enc->encode(pcm.data(), n, out);
+        if (!send(s, out)) return;
+        sent += n;
+      }
+      bp::sleep_ns(10'000'000);
+    }
+  }
+
+  const double lead_s_;
+  bp::TcpListener listener_;
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> refuse_{false};
+  std::atomic<uint64_t> generation_{0};
+  std::atomic<int> connections_{0};
+  std::thread acceptor_;
+  std::vector<std::thread> serving_;  // the accepting thread only
+};
+
+// One station: the AES67 input (500 Hz tone from AesSender) and the AES67 output, plus the Icecast
+// input at `url`.
+be::StationConfig source_station(const std::string& group, uint16_t port, const std::string& url) {
+  be::StationConfig st = aes67_station(group, port);
+  st.icecast_input.enabled = true;
+  st.icecast_input.url = url;
+  return st;
+}
+
+be::StationStatus status_of(const be::EncoderEngine& e, const std::string& id) {
+  for (auto& st : e.status().stations)
+    if (st.id == id) return st;
+  FAIL("no station " << id);
+  return {};
+}
+
+bool ice_playing(const be::EncoderEngine& e, const std::string& id) {
+  const auto st = status_of(e, id).icecast_input;
+  return st.state == be::IcecastInputStatus::State::Playing && st.buffer.playing;
+}
+
+bool playing_source(const be::EncoderEngine& e, const std::string& id, be::StationSource src) {
+  return status_of(e, id).source_playing == src;
+}
+
+using Frames = std::vector<std::array<int32_t, 2>>;
+constexpr size_t kWin = 480;
+
+// The level (0..1 of full scale) of a 500 Hz and a 1200 Hz tone in the left side of window w.
+struct Tones {
+  double a500 = 0, a1200 = 0;
+};
+Tones tones_in(const Frames& rec, size_t w) {
+  double s5 = 0, c5 = 0, s12 = 0, c12 = 0;
+  for (size_t i = 0; i < kWin; ++i) {
+    const double x = double(rec[w * kWin + i][0]) / kFull;
+    s5 += x * std::sin(kPi2 * 500.0 * double(i) / 48000.0);
+    c5 += x * std::cos(kPi2 * 500.0 * double(i) / 48000.0);
+    s12 += x * std::sin(kPi2 * 1200.0 * double(i) / 48000.0);
+    c12 += x * std::cos(kPi2 * 1200.0 * double(i) / 48000.0);
+  }
+  return {2.0 * std::hypot(s5, c5) / kWin, 2.0 * std::hypot(s12, c12) / kWin};
+}
+
+enum class Heard { Aes, Ice, Quiet, Mixed };
+Heard heard_in(const Frames& rec, size_t w) {
+  const Tones t = tones_in(rec, w);
+  if (t.a500 > 0.05 && t.a1200 < 0.02) return Heard::Aes;
+  if (t.a1200 > 0.05 && t.a500 < 0.02) return Heard::Ice;
+  if (t.a500 < 0.02 && t.a1200 < 0.02) return Heard::Quiet;
+  return Heard::Mixed;
+}
+
+// The largest step between neighbouring frames, either side, as a fraction of full scale.
+double max_step(const Frames& rec, size_t from = 0, size_t to = SIZE_MAX) {
+  double m = 0;
+  to = std::min(to, rec.size());
+  for (size_t i = from + 1; i < to; ++i)
+    for (int ch = 0; ch < 2; ++ch) m = std::max(m, std::fabs(double(rec[i][ch]) - double(rec[i - 1][ch])) / kFull);
+  return m;
+}
+// 1200 Hz at 0.25 steps 0.0393 per frame, plus the crossfade's own slope (0.25 over 240 frames, twice)
+constexpr double kStepBound = 0.07;
+
+// What the recording heard, window by window, as a string: "A" AES67, "I" Icecast, "." quiet, "x" mixed.
+std::string heard_map(const Frames& rec) {
+  std::string m;
+  for (size_t w = 0; w < rec.size() / kWin; ++w) {
+    switch (heard_in(rec, w)) {
+      case Heard::Aes: m += 'A'; break;
+      case Heard::Ice: m += 'I'; break;
+      case Heard::Quiet: m += '.'; break;
+      case Heard::Mixed: m += 'x'; break;
+    }
+  }
+  return m;
+}
+// the map with runs collapsed: "AIAIA"
+std::string runs_of(const std::string& map) {
+  std::string r;
+  for (char c : map)
+    if (c != 'x' && (r.empty() || r.back() != c)) r += c;
+  return r;
+}
+
+// Every window of `rec` that the map calls AES67 and whose neighbours do too carries the AES67
+// tone bit for bit at the output delay: nothing repeated, nothing skipped. `from` is the media
+// position of rec[0].
+size_t aes_windows_exact(const Frames& rec, uint64_t from, const std::string& map) {
+  size_t checked = 0;
+  for (size_t w = 1; w + 1 < map.size(); ++w) {
+    if (map[w - 1] != 'A' || map[w] != 'A' || map[w + 1] != 'A') continue;
+    for (size_t i = 0; i < kWin; ++i)
+      for (int ch = 0; ch < 2; ++ch) {
+        const uint64_t t = from + w * kWin + i;
+        REQUIRE(rec[w * kWin + i][ch] == tone_aes(t - kSrcD, ch));
+      }
+    ++checked;
+  }
+  return checked;
+}
+
+}  // namespace
+
+TEST_CASE("encoder engine: Icecast as the main source: the AES67 output carries the Icecast tone") {
+  const std::string group = "239.69.190.1";
+  constexpr uint16_t kInPort = 15290;
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = source_station(group, kInPort, server.url());
+  st.source.primary = be::StationSource::Icecast;
+  st.icecast_input.meter = true;
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
+  CHECK(playing_source(engine, "s1", be::StationSource::Icecast));
+  CHECK_FALSE(status_of(engine, "s1").on_backup);
+  AesReceiver out(engine, aes67_of(engine, "s1").address, 24000, 26400);
+  REQUIRE(wait_for([&] { return out.packets() > 500; }, 10000));
+  out.start_recording(media_now(engine));
+  wait_media(engine, 2 * 48000);
+  uint64_t from = 0;
+  const Frames rec = out.stop_recording(&from);
+  REQUIRE(rec.size() >= kWin * 50);
+  const std::string map = heard_map(rec);
+  MESSAGE("heard: " << map.substr(0, 60));
+  CHECK(runs_of(map) == "I");  // only the Icecast tone, on every window, from the first to the last
+  CHECK(map.find('x') == std::string::npos);
+  const Tones t = tones_in(rec, 20);
+  CHECK(t.a1200 == doctest::Approx(0.25).epsilon(0.05));
+  // the status: the Icecast signal's level before its gain, and the meter wall's
+  const auto ss = status_of(engine, "s1");
+  CHECK(ss.icecast_peak_db[0] == doctest::Approx(-12.0).epsilon(0.1));
+  CHECK(ss.icecast_input.state == be::IcecastInputStatus::State::Playing);
+  CHECK(ss.icecast_input.info.codec == "FLAC");
+  const auto layout = engine.meter_layout();
+  REQUIRE(layout.groups.size() == 1);
+  REQUIRE(layout.groups[0].meters.size() == 1);
+  CHECK(layout.groups[0].meters[0].key == "s0c");
+  CHECK(layout.groups[0].meters[0].label == "Icecast");
+  CHECK_FALSE(layout.groups[0].meters[0].output);
+  REQUIRE(wait_for([&] { return meter_reads(engine, "s0c", -12.0); }, 3000));
+  const auto levels = engine.meter_levels();
+  REQUIRE(level_of(levels, "s0c"));
+  CHECK(level_of(levels, "s0c")->signal);
+}
+
+TEST_CASE("encoder engine: switching the main source crossfades: no click, nothing repeated") {
+  const std::string group = "239.69.190.2";
+  constexpr uint16_t kInPort = 15291;
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  cfg.stations = {source_station(group, kInPort, server.url())};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
+  AesReceiver out(engine, aes67_of(engine, "s1").address, 24000, 26400);
+  REQUIRE(wait_for([&] { return out.packets() > 500; }, 10000));
+  CHECK(playing_source(engine, "s1", be::StationSource::Aes67));
+
+  auto set_main = [&](be::StationSource src) {
+    cfg.stations[0].source.primary = src;
+    engine.apply_config(ready(cfg));
+    CHECK(playing_source(engine, "s1", src));
+  };
+  out.start_recording(media_now(engine));
+  wait_media(engine, 48000);
+  set_main(be::StationSource::Icecast);
+  wait_media(engine, 3 * 48000 / 2);
+  set_main(be::StationSource::Aes67);
+  wait_media(engine, 3 * 48000 / 2);
+  set_main(be::StationSource::Icecast);
+  wait_media(engine, 48000);
+  set_main(be::StationSource::Aes67);
+  wait_media(engine, 2 * 48000);
+  uint64_t from = 0;
+  const Frames rec = out.stop_recording(&from);
+  REQUIRE(rec.size() > 6 * 48000);
+  const std::string map = heard_map(rec);
+  MESSAGE("heard: " << map);
+  CHECK(runs_of(map) == "AIAIA");
+  CHECK(out.rx->stats().overruns == 0);  // the receiver dropped nothing: a failure below is the station's
+  CHECK(aes67_of(engine, "s1").gaps == 0);
+  // each switch is a ramp of 5 ms: at most two windows hold both tones
+  size_t mixed_run = 0, longest_mixed = 0;
+  for (char c : map) {
+    mixed_run = c == 'x' ? mixed_run + 1 : 0;
+    longest_mixed = std::max(longest_mixed, mixed_run);
+  }
+  CHECK(longest_mixed <= 2);
+  CHECK(max_step(rec) < kStepBound);
+  // the AES67 stretches are the input bit for bit at the output delay, also after the way back
+  CHECK(aes_windows_exact(rec, from, map) > 40);
+  CHECK(logged("źródło stacji zmienione na Icecast (przyczyna: zmiana ustawień)"));
+}
+
+TEST_CASE("encoder engine: failover to Icecast when the AES67 signal is gone, and back after return_s") {
+  const std::string group = "239.69.190.3";
+  constexpr uint16_t kInPort = 15292;
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = source_station(group, kInPort, server.url());
+  st.source.failover = true;
+  st.source.silence_s = 2;
+  st.source.return_s = 2;
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender sender(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
+  AesReceiver out(engine, aes67_of(engine, "s1").address, 24000, 26400);
+  REQUIRE(wait_for([&] { return out.packets() > 500; }, 10000));
+  // both sources fine for a while: the main one plays, nothing flaps
+  bp::sleep_ns(3'000'000'000);
+  CHECK(playing_source(engine, "s1", be::StationSource::Aes67));
+  CHECK_FALSE(status_of(engine, "s1").on_backup);
+  CHECK(status_of(engine, "s1").source_reason.empty());
+
+  out.start_recording(media_now(engine));
+  wait_media(engine, 48000);
+  // the studio fails: the sender stops
+  const int64_t stopped = bp::monotonic_ns();
+  sender.paused = true;
+  REQUIRE(wait_for([&] { return status_of(engine, "s1").on_backup; }, 15000));
+  const double switched_s = double(bp::monotonic_ns() - stopped) / 1e9;
+  MESSAGE("failover " << switched_s << " s after the last packet");
+  CHECK(switched_s > 1.5);  // 2 s without packets (the sender sent up to 0.2 s ahead of the clock)
+  CHECK(switched_s < 6.0);
+  CHECK(playing_source(engine, "s1", be::StationSource::Icecast));
+  CHECK(status_of(engine, "s1").source_reason == "brak sygnału AES67");
+  CHECK(logged("źródło stacji zmienione na Icecast (przyczyna: brak sygnału AES67)"));
+  wait_media(engine, 2 * 48000);
+  // the studio comes back; the main source returns after return_s of good signal, not before
+  const int64_t restarted = bp::monotonic_ns();
+  sender.paused = false;
+  REQUIRE(wait_for([&] { return !status_of(engine, "s1").on_backup; }, 15000));
+  const double back_s = double(bp::monotonic_ns() - restarted) / 1e9;
+  MESSAGE("return " << back_s << " s after the sender restarted");
+  CHECK(back_s > 1.5);
+  CHECK(back_s < 8.0);
+  CHECK(playing_source(engine, "s1", be::StationSource::Aes67));
+  CHECK(status_of(engine, "s1").source_reason == "powrót do głównego źródła");
+  wait_media(engine, 2 * 48000);
+  uint64_t from = 0;
+  const Frames rec = out.stop_recording(&from);
+  const std::string map = heard_map(rec);
+  MESSAGE("heard: " << map);
+  // AES67 tone, then (after the sender's silence) the Icecast tone, then AES67 again
+  // (the quiet between them: the output is silent until the failover is decided, 2 s after the last packet)
+  CHECK(runs_of(map) == "A.IA");
+  CHECK(max_step(rec) < kStepBound);
+}
+
+TEST_CASE("encoder engine: a lost Icecast stream is faded out, never cut, and comes back") {
+  const std::string group = "239.69.190.4";
+  constexpr uint16_t kInPort = 15293;
+  IceRetry retry(300);
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = source_station(group, kInPort, server.url());
+  st.source.primary = be::StationSource::Icecast;
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
+  AesReceiver out(engine, aes67_of(engine, "s1").address, 24000, 26400);
+  REQUIRE(wait_for([&] { return out.packets() > 500; }, 10000));
+  // several cuts, so that one at a lucky phase of the tone cannot hide a click
+  out.start_recording(media_now(engine));
+  for (int i = 0; i < 4; ++i) {
+    wait_media(engine, 24000);
+    server.refuse(true);
+    server.drop();
+    REQUIRE(wait_for([&] { return !ice_playing(engine, "s1"); }, 5000));
+    wait_media(engine, 24000);
+    server.refuse(false);
+    REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  }
+  wait_media(engine, 2 * 48000);
+  uint64_t from = 0;
+  const Frames rec = out.stop_recording(&from);
+  const std::string map = heard_map(rec);
+  MESSAGE("heard: " << map);
+  CHECK(runs_of(map) == "I.I.I.I.I");
+  CHECK(max_step(rec) < kStepBound);
+  CHECK(server.connections() >= 5);
+  CHECK(aes67_of(engine, "s1").gaps == 0);
+}
+
+TEST_CASE("encoder engine: removing the Icecast input while it plays fades it out and leaves the AES67 signal") {
+  const std::string group = "239.69.190.5";
+  constexpr uint16_t kInPort = 15294;
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = source_station(group, kInPort, server.url());
+  st.source.primary = be::StationSource::Icecast;
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
+  AesReceiver out(engine, aes67_of(engine, "s1").address, 24000, 26400);
+  REQUIRE(wait_for([&] { return out.packets() > 500; }, 10000));
+  out.start_recording(media_now(engine));
+  wait_media(engine, 48000);
+  cfg.stations[0].icecast_input.enabled = false;
+  cfg.stations[0].source.primary = be::StationSource::Aes67;
+  engine.apply_config(ready(cfg));
+  wait_media(engine, 2 * 48000);
+  uint64_t from = 0;
+  const Frames rec = out.stop_recording(&from);
+  const std::string map = heard_map(rec);
+  MESSAGE("heard: " << map);
+  CHECK(runs_of(map) == "IA");
+  CHECK(max_step(rec) < kStepBound);
+  const auto ss = status_of(engine, "s1");
+  CHECK(ss.icecast_input.state == be::IcecastInputStatus::State::Off);
+  CHECK(ss.source_playing == be::StationSource::Aes67);
+  CHECK(aes_windows_exact(rec, from, map) > 40);
+  // the input is gone: the meter has nothing, the layout has no Icecast meter
+  cfg.stations[0].icecast_input.meter = true;
+  engine.apply_config(ready(cfg));
+  const auto levels = engine.meter_levels();
+  REQUIRE(level_of(levels, "s0c"));
+  CHECK_FALSE(level_of(levels, "s0c")->signal);
+}
+
+TEST_CASE("encoder engine: a station without an Icecast input has the AES67 source, no Icecast meter and an idle status") {
+  const std::string group = "239.69.190.6";
+  constexpr uint16_t kInPort = 15295;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = aes67_station(group, kInPort);
+  st.inputs[0].meter = true;
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
+  const auto ss = status_of(engine, "s1");
+  CHECK(ss.source_playing == be::StationSource::Aes67);
+  CHECK_FALSE(ss.on_backup);
+  CHECK(ss.source_reason.empty());
+  CHECK(ss.icecast_input.state == be::IcecastInputStatus::State::Off);
+  CHECK(ss.icecast_peak_db[0] == -120.0f);
+  const auto layout = engine.meter_layout();
+  REQUIRE(layout.groups.size() == 1);
+  REQUIRE(layout.groups[0].meters.size() == 1);
+  CHECK(layout.groups[0].meters[0].key == "s0i0");
+  AesReceiver out(engine, aes67_of(engine, "s1").address, 24000, 26400);
+  REQUIRE(wait_for([&] { return out.packets() > 500; }, 10000));
+  // as before: the input's tone at the output delay, bit for bit
+  const uint64_t end = media_now(engine) - 4800;
+  for (uint64_t t = end - 1000; t < end; ++t) {
+    REQUIRE(out.at(t, 0) == tone_aes(t - kSrcD, 0));
+    REQUIRE(out.at(t, 1) == tone_aes(t - kSrcD, 1));
+  }
+}
+
+TEST_CASE("encoder engine: the Icecast input's gain and delay change live, a new login restarts only the input") {
+  const std::string group = "239.69.190.7";
+  constexpr uint16_t kInPort = 15296;
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = source_station(group, kInPort, server.url());
+  st.source.primary = be::StationSource::Icecast;
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
+  AesReceiver out(engine, aes67_of(engine, "s1").address, 24000, 26400);
+  REQUIRE(wait_for([&] { return out.packets() > 500; }, 10000));
+  out.start_recording(media_now(engine));
+  wait_media(engine, 48000);
+  // -6 dB: the same connection, a ramp (the tone goes from 0.25 to 0.125)
+  const uint64_t gain_pos = media_now(engine);
+  cfg.stations[0].icecast_input.gain_db = -6;
+  engine.apply_config(ready(cfg));
+  wait_media(engine, 48000);
+  // 0.5 s delay: the delay line fades out, jumps and fades in; still the same connection
+  cfg.stations[0].icecast_input.delay_s = 0.5;
+  engine.apply_config(ready(cfg));
+  wait_media(engine, 48000);
+  CHECK(server.connections() == 1);
+  CHECK(status_of(engine, "s1").icecast_input.reconnects == 0);
+  // a new login is another input: a new connection, the old one faded out, the new one plays after its first second
+  cfg.stations[0].icecast_input.user = "inny";
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return server.connections() == 2; }, 10000));
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  wait_media(engine, 2 * 48000);
+  uint64_t from = 0;
+  const Frames rec = out.stop_recording(&from);
+  const std::string map = heard_map(rec);
+  MESSAGE("heard: " << map);
+  // the longer delay inserts 0.5 s of silence, the new input is silent until it holds a second
+  CHECK(runs_of(map) == "I.I.I");
+  CHECK(max_step(rec) < kStepBound);
+  // the level after the gain change
+  const size_t w = size_t(gain_pos - from) / kWin + 30;  // 0.3 s after the edit (the delay edit is a second later)
+  REQUIRE(w + 1 < rec.size() / kWin);
+  CHECK(tones_in(rec, w).a1200 == doctest::Approx(0.125).epsilon(0.05));
+  CHECK(status_of(engine, "s1").icecast_input.reconnects == 0);  // a new object: its own count
 }
 
 #endif  // BAM_WITH_CODECS
