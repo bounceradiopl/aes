@@ -207,6 +207,8 @@ struct ConnectJob {
 
 std::vector<int> icecast_retry_schedule_ms() { return {1000, 2000, 5000, 10000}; }
 
+std::string icecast_base64(std::string_view data) { return base64_encode(data); }
+
 namespace testing {
 void set_icecast_retry_schedule_ms(std::vector<int> schedule) {
   std::lock_guard lk(g_schedule_m);

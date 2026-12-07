@@ -10,15 +10,24 @@
 #include <ogg/ogg.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "bam/encoder/audio_encoder.hpp"
+#include "bam/encoder/icecast.hpp"
+#include "bam/encoder/version.hpp"
 #include "bam/platform/dynlib.hpp"
+#include "bam/platform/tcp.hpp"
 #include "../encoder/src/codec_impl.hpp"
+#include "../encoder/src/icecast_input.hpp"
 #include "../encoder/src/icecast_input_buffer.hpp"
 #include "../encoder/src/stream_decoder.hpp"
 
@@ -975,6 +984,468 @@ TEST_CASE("encoder input: buffer reset empties it, then plays again after refill
   sim.push_seconds(1.1);
   CHECK(sim.buf.pull(out.data(), 480, 0.01));
   CHECK(sim.buf.stats().underruns == 0);  // a reset is not a run-dry
+}
+
+// ---- Icecast input thread against a fake server on 127.0.0.1 ----
+
+namespace {
+
+using InClock = std::chrono::steady_clock;
+
+int64_t in_ms_since(InClock::time_point t) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(InClock::now() - t).count();
+}
+
+bool in_wait(const std::function<bool()>& pred, int timeout_ms = 15000) {
+  const auto deadline = InClock::now() + std::chrono::milliseconds(timeout_ms);
+  while (InClock::now() < deadline) {
+    if (pred()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return pred();
+}
+
+// Back to the default reconnect schedule and read timeout when a test ends, also on a failed REQUIRE.
+struct InputHooks {
+  InputHooks(std::vector<int> schedule, int read_timeout_ms = 0) {
+    be::testing::set_icecast_input_retry_schedule_ms(std::move(schedule));
+    be::testing::set_icecast_input_read_timeout_ms(read_timeout_ms);
+  }
+  ~InputHooks() {
+    be::testing::set_icecast_input_retry_schedule_ms({});
+    be::testing::set_icecast_input_read_timeout_ms(0);
+  }
+};
+
+// A fake Icecast server: accepts connections one after another and runs `handler(stream, index,
+// request_text)` for each (index counts from 0). The handler returns when it is done with the
+// connection; it must give up when stop is set. The destructor stops and joins the thread.
+class FakeServer {
+ public:
+  using Handler = std::function<void(bp::TcpStream&, int, const std::string&, const std::atomic<bool>&)>;
+  explicit FakeServer(Handler h) : handler_(std::move(h)) {
+    std::string err;
+    auto l = bp::TcpListener::listen("127.0.0.1", 0, &err);
+    REQUIRE_MESSAGE(l, err);
+    listener_ = std::move(*l);
+    thread_ = std::thread([this] { run(); });
+  }
+  ~FakeServer() {
+    stop_ = true;
+    if (thread_.joinable()) thread_.join();
+  }
+  uint16_t port() const { return listener_.port(); }
+  std::string url(const std::string& path = "/live.mp3") const { return "http://127.0.0.1:" + std::to_string(port()) + path; }
+  int connections() const { return connections_.load(); }
+  std::vector<std::string> requests() const {
+    std::lock_guard lk(m_);
+    return requests_;
+  }
+  std::atomic<bool>& stop_flag() { return stop_; }
+
+ private:
+  void run() {
+    while (!stop_) {
+      auto s = listener_.accept(50);
+      if (!s) continue;
+      std::string req;
+      std::vector<uint8_t> buf(2048);
+      const auto deadline = InClock::now() + std::chrono::seconds(3);
+      while (req.find("\r\n\r\n") == std::string::npos && InClock::now() < deadline && !stop_) {
+        const int n = s->recv_some(buf, 50);
+        if (n < 0) break;
+        req.append(reinterpret_cast<const char*>(buf.data()), size_t(n));
+      }
+      const int index = connections_.fetch_add(1);
+      {
+        std::lock_guard lk(m_);
+        requests_.push_back(req);
+      }
+      handler_(*s, index, req, stop_);
+    }
+  }
+
+  Handler handler_;
+  bp::TcpListener listener_;
+  std::atomic<bool> stop_{false};
+  std::atomic<int> connections_{0};
+  mutable std::mutex m_;
+  std::vector<std::string> requests_;
+  std::thread thread_;
+};
+
+bool send_text(bp::TcpStream& s, const std::string& text) {
+  return s.send_all({reinterpret_cast<const uint8_t*>(text.data()), text.size()}, 5000);
+}
+
+bool send_bytes(bp::TcpStream& s, const std::vector<uint8_t>& b, size_t piece = 1400) {
+  for (size_t pos = 0; pos < b.size(); pos += piece) {
+    if (!s.send_all({b.data() + pos, std::min(piece, b.size() - pos)}, 5000)) return false;
+  }
+  return true;
+}
+
+// Keeps the connection open (sending nothing) until the client hangs up or the test ends.
+void hold_open(bp::TcpStream& s, const std::atomic<bool>& stop, int max_ms = 20000) {
+  const auto deadline = InClock::now() + std::chrono::milliseconds(max_ms);
+  std::vector<uint8_t> buf(256);
+  while (!stop && InClock::now() < deadline) {
+    if (s.recv_some(buf, 20) < 0) return;
+  }
+}
+
+// `audio` with a metadata block (text, padded to 16 bytes, length byte first) after every
+// `metaint` bytes; every third block is empty (a single 0 byte).
+std::vector<uint8_t> with_icy_metadata(const std::vector<uint8_t>& audio, size_t metaint, const std::string& title) {
+  std::vector<uint8_t> out;
+  int block = 0;
+  for (size_t pos = 0; pos < audio.size(); pos += metaint, ++block) {
+    const size_t n = std::min(metaint, audio.size() - pos);
+    out.insert(out.end(), audio.begin() + long(pos), audio.begin() + long(pos + n));
+    if (n < metaint) break;
+    if (block % 3 == 2) {
+      out.push_back(0);
+      continue;
+    }
+    std::string text = "StreamTitle='" + title + std::to_string(block) + "';StreamUrl='';";
+    const size_t units = (text.size() + 15) / 16;
+    text.resize(units * 16, '\0');
+    out.push_back(uint8_t(units));
+    out.insert(out.end(), text.begin(), text.end());
+  }
+  return out;
+}
+
+std::string ok_head(const std::string& content_type, size_t metaint = 0) {
+  std::string h = "HTTP/1.0 200 OK\r\nContent-Type: " + content_type + "\r\nicy-name: test\r\n";
+  if (metaint) h += "icy-metaint: " + std::to_string(metaint) + "\r\n";
+  return h + "\r\n";
+}
+
+be::IcecastInputConfig input_config(const std::string& url, const std::string& user = "", const std::string& password = "") {
+  be::IcecastInputConfig c;
+  c.enabled = true;
+  c.url = url;
+  c.user = user;
+  c.password = password;
+  return c;
+}
+
+// Pulls like a station thread (480 frames per 10 ms, real time) until `want_frames` of signal
+// were collected or `timeout_ms` passed.
+std::vector<float> pull_signal(be::IcecastInput& in, size_t want_frames, int timeout_ms = 15000) {
+  std::vector<float> got;
+  std::vector<float> block(480 * 2);
+  const auto deadline = InClock::now() + std::chrono::milliseconds(timeout_ms);
+  auto next = InClock::now();
+  while (got.size() / 2 < want_frames && InClock::now() < deadline) {
+    if (in.pull(block.data(), 480, 0.01)) got.insert(got.end(), block.begin(), block.end());
+    next += std::chrono::milliseconds(10);
+    std::this_thread::sleep_until(next);
+  }
+  return got;
+}
+
+}  // namespace
+
+TEST_CASE("encoder input: ICY metadata blocks are removed from the stream, byte for byte") {
+  std::vector<uint8_t> audio(50000);
+  for (size_t i = 0; i < audio.size(); ++i) audio[i] = uint8_t(i * 31 + (i >> 8));
+  for (size_t metaint : {size_t(1), size_t(16), size_t(4097), size_t(8192)}) {
+    const auto wire = with_icy_metadata(audio, metaint, "Artysta - Tytuł ");
+    REQUIRE(wire.size() > audio.size());
+    for (size_t piece : {size_t(1), size_t(5), size_t(1000), wire.size()}) {
+      if (metaint == 1 && piece == 1) continue;  // 100 000 one-byte calls: not needed
+      be::detail::IcyStripper strip(metaint);
+      std::vector<uint8_t> got;
+      for (size_t pos = 0; pos < wire.size(); pos += piece)
+        strip.process({wire.data() + pos, std::min(piece, wire.size() - pos)}, got);
+      CHECK(got == audio);
+    }
+  }
+  be::detail::IcyStripper off(0);  // no icy-metaint: everything is audio
+  std::vector<uint8_t> got;
+  off.process(audio, got);
+  CHECK(got == audio);
+}
+
+TEST_CASE("encoder input: MP3 stream with ICY metadata plays at the right level") {
+  SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
+  const auto mp3 = encode_stream(be::Codec::Mp3, 128, 44100, 2.0);
+  constexpr size_t kMetaint = 700;  // a block in every MP3 frame or so: an unstripped one would wreck the decoding
+  const auto wire = with_icy_metadata(mp3, kMetaint, "Wykonawca - Utwór ");
+  InputHooks hooks({50});
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) {
+    send_text(s, ok_head("audio/mpeg", kMetaint));
+    send_bytes(s, wire, 1000);
+    hold_open(s, stop);
+  });
+  std::vector<float> pcm;
+  {
+    be::IcecastInput in(input_config(server.url(), "dj", "tajne"), be::encoder_user_agent());
+    pcm = pull_signal(in, 48000);  // one second of signal
+    const auto st = in.status();
+    CHECK(st.state == be::IcecastInputStatus::State::Playing);
+    CHECK(st.error.empty());
+    CHECK(st.info.codec == "MP3");
+    CHECK(st.info.sample_rate == 44100);
+    CHECK(st.info.channels == 2);
+    CHECK(st.buffer.playing);
+    CHECK(st.buffer.underruns == 0);
+  }
+  REQUIRE(pcm.size() / 2 >= 48000);
+  // metadata text (and its 16-byte padding) in the MP3 data would show as glitches and noise
+  const Measure m = measure(pcm, 48000, 4800, 38400);
+  CHECK(std::fabs(m.rms_db - kSourceRmsDb) <= 1.0);
+  CHECK(std::fabs(m.hz - 1000.0) <= 15.0);
+  float peak = 0;
+  for (size_t i = 4800 * 2; i < pcm.size(); ++i) peak = std::max(peak, std::fabs(pcm[i]));
+  CHECK(peak < 0.56f);
+
+  // the request
+  REQUIRE(server.requests().size() >= 1);
+  const std::string req = server.requests()[0];
+  CHECK(req.rfind("GET /live.mp3 HTTP/1.0\r\n", 0) == 0);
+  CHECK(req.find("\r\nHost: 127.0.0.1:" + std::to_string(server.port()) + "\r\n") != std::string::npos);
+  CHECK(req.find(std::string("\r\nUser-Agent: Bounce Encoder/") + be::kEncoderVersion + "\r\n") != std::string::npos);
+  CHECK(req.find("\r\nIcy-MetaData: 1\r\n") != std::string::npos);
+  CHECK(req.find("\r\nAuthorization: Basic " + be::testing::base64("dj:tajne") + "\r\n") != std::string::npos);
+}
+
+TEST_CASE("encoder input: a request without a login has no Authorization, a #fragment is not sent") {
+  InputHooks hooks({10000});
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>&) {
+    send_text(s, "HTTP/1.0 404 Not Found\r\n\r\n");
+  });
+  be::IcecastInput in(input_config(server.url("/radio/live.mp3?kanal=2#sekcja")), be::encoder_user_agent());
+  REQUIRE(in_wait([&] { return server.connections() >= 1; }));
+  const std::string req = server.requests()[0];
+  CHECK(req.rfind("GET /radio/live.mp3?kanal=2 HTTP/1.0\r\n", 0) == 0);
+  CHECK(req.find("Authorization") == std::string::npos);
+  CHECK(req.find("#") == std::string::npos);
+}
+
+TEST_CASE("encoder input: ICY status line and a header block with bare LF line ends are accepted") {
+  SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
+  const auto mp3 = encode_stream(be::Codec::Mp3, 128, 44100, 2.0);
+  InputHooks hooks({50});
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) {
+    send_text(s, "ICY 200 OK\nicy-name: test\ncontent-type: audio/mpeg\n\n");
+    send_bytes(s, mp3, 1000);
+    hold_open(s, stop);
+  });
+  be::IcecastInput in(input_config(server.url()), be::encoder_user_agent());
+  const auto pcm = pull_signal(in, 24000);
+  REQUIRE(pcm.size() / 2 >= 24000);
+  CHECK(std::fabs(measure(pcm, 48000, 4800, 19200).rms_db - kSourceRmsDb) <= 1.0);
+}
+
+TEST_CASE("encoder input: a server burst of 3.5 s is held back by TCP, nothing is dropped") {
+  SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
+  const auto mp3 = encode_stream(be::Codec::Mp3, 128, 44100, 3.5);
+  InputHooks hooks({50});
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) {
+    send_text(s, ok_head("audio/mpeg"));
+    send_bytes(s, mp3, 4000);
+    hold_open(s, stop);
+  });
+  be::IcecastInput in(input_config(server.url()), be::encoder_user_agent());
+  const auto pcm = pull_signal(in, size_t(48000 * 3.2), 12000);
+  CHECK(pcm.size() / 2 >= size_t(48000 * 3.2));
+  const auto st = in.status();
+  CHECK(st.buffer.overflows == 0);
+  CHECK(st.buffer.underruns == 0);
+}
+
+TEST_CASE("encoder input: the server closes the stream: it reconnects, counts it and plays again") {
+  SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
+  const auto mp3 = encode_stream(be::Codec::Mp3, 128, 44100, 1.6);
+  InputHooks hooks({50});
+  FakeServer server([&](bp::TcpStream& s, int index, const std::string&, const std::atomic<bool>& stop) {
+    send_text(s, ok_head("audio/mpeg"));
+    send_bytes(s, mp3, 1000);
+    if (index == 0) return;  // closes at once
+    hold_open(s, stop);
+  });
+  be::IcecastInput in(input_config(server.url()), be::encoder_user_agent());
+  // first connection: audio, then it ends
+  CHECK(pull_signal(in, 24000).size() / 2 >= 24000);
+  REQUIRE(in_wait([&] { return in.status().reconnects >= 1; }));
+  // second connection: signal again
+  const auto pcm = pull_signal(in, 48000);
+  REQUIRE(pcm.size() / 2 >= 48000);
+  CHECK(std::fabs(measure(pcm, 48000, 4800, 38400).rms_db - kSourceRmsDb) <= 1.0);
+  const auto st = in.status();
+  CHECK(st.reconnects >= 1);
+  CHECK(st.state == be::IcecastInputStatus::State::Playing);
+  CHECK(server.connections() >= 2);
+}
+
+TEST_CASE("encoder input: after the server hangs up there is no signal, and the error is named") {
+  InputHooks hooks({10000});
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>&) {
+    send_text(s, ok_head("audio/mpeg"));  // a head and nothing else
+  });
+  be::IcecastInput in(input_config(server.url()), be::encoder_user_agent());
+  REQUIRE(in_wait([&] { return in.status().state == be::IcecastInputStatus::State::Error; }));
+  const auto st = in.status();
+  CHECK(st.error == "serwer zamknął połączenie");
+  CHECK(st.retry_in_s >= 9);  // waiting for the next try (the 10 s of the hook)
+  CHECK(st.retry_in_s <= 10);
+  std::vector<float> block(480 * 2, 1.0f);
+  CHECK_FALSE(in.pull(block.data(), 480, 0.01));
+  for (float v : block) CHECK(v == 0.0f);
+}
+
+TEST_CASE("encoder input: HTTP refusals give the Polish error texts and are retried") {
+  struct Refusal {
+    const char* status;
+    const char* error;
+  };
+  const Refusal cases[] = {
+      {"401 Unauthorized", "błędny login (401)"},
+      {"403 Forbidden", "błędny login (403)"},
+      {"404 Not Found", "serwer odpowiedział 404"},
+      {"503 Service Unavailable", "serwer odpowiedział 503"},
+  };
+  for (const auto& c : cases) {
+    CAPTURE(c.status);
+    InputHooks hooks({30});
+    FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>&) {
+      send_text(s, std::string("HTTP/1.0 ") + c.status + "\r\nContent-Type: text/html\r\n\r\n<html>no</html>");
+    });
+    be::IcecastInput in(input_config(server.url(), "dj", "zle"), be::encoder_user_agent());
+    REQUIRE(in_wait([&] { return server.connections() >= 3; }));  // and it keeps trying
+    REQUIRE(in_wait([&] { return in.status().state == be::IcecastInputStatus::State::Error; }));
+    CHECK(in.status().error == c.error);
+    CHECK(in.status().reconnects >= 2);
+  }
+}
+
+TEST_CASE("encoder input: garbage instead of an HTTP reply is an error") {
+  InputHooks hooks({10000});
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>&) {
+    send_text(s, "To nie jest HTTP\r\n\r\n");
+  });
+  be::IcecastInput in(input_config(server.url()), be::encoder_user_agent());
+  REQUIRE(in_wait([&] { return in.status().state == be::IcecastInputStatus::State::Error; }));
+  CHECK(in.status().error == "nieprawidłowa odpowiedź serwera");
+}
+
+TEST_CASE("encoder input: an https:// address is refused without a connection attempt") {
+  be::IcecastInput in(input_config("https://127.0.0.1:1/live.mp3"), be::encoder_user_agent());
+  const auto st = in.status();
+  CHECK(st.state == be::IcecastInputStatus::State::Error);
+  CHECK(st.error == "HTTPS nie jest obsługiwane");
+  std::vector<float> block(480 * 2, 1.0f);
+  CHECK_FALSE(in.pull(block.data(), 480, 0.01));
+  for (float v : block) CHECK(v == 0.0f);
+  // a disabled input does nothing at all
+  be::IcecastInputConfig off = input_config("http://127.0.0.1:1/live.mp3");
+  off.enabled = false;
+  be::IcecastInput idle(off, be::encoder_user_agent());
+  CHECK(idle.status().state == be::IcecastInputStatus::State::Off);
+}
+
+TEST_CASE("encoder input: an Ogg stream that is not FLAC is reported as an unsupported format") {
+  InputHooks hooks({10000});
+  // an Ogg page whose first packet is "\x01vorbis ...", then enough more pages to decide on
+  std::vector<uint8_t> ogg = {'O', 'g', 'g', 'S', 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 30};
+  const char vorbis[] = "\x01vorbis\0\0\0\0\x02\x44\xac\0\0\0\0\0\0\x80\xbb\0\0\0\0\0\0\xb8\x01";
+  ogg.insert(ogg.end(), vorbis, vorbis + 30);
+  ogg.resize(2500, 0x5a);
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) {
+    send_text(s, ok_head("application/ogg"));
+    send_bytes(s, ogg);
+    hold_open(s, stop, 3000);
+  });
+  be::IcecastInput in(input_config(server.url("/live.ogg")), be::encoder_user_agent());
+  REQUIRE(in_wait([&] { return in.status().state == be::IcecastInputStatus::State::Error; }));
+  CHECK(in.status().error == "nieobsługiwany format: Ogg (nieobsługiwany kodek)");
+  std::vector<float> block(480 * 2);
+  CHECK_FALSE(in.pull(block.data(), 480, 0.01));
+}
+
+TEST_CASE("encoder input: a stream of unknown content is reported as an unsupported format") {
+  InputHooks hooks({10000});
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) {
+    send_text(s, "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n");
+    send_text(s, std::string(3000, 'x'));
+    hold_open(s, stop, 3000);
+  });
+  be::IcecastInput in(input_config(server.url()), be::encoder_user_agent());
+  REQUIRE(in_wait([&] { return in.status().state == be::IcecastInputStatus::State::Error; }));
+  CHECK(in.status().error == "nieobsługiwany format: nieznany format");
+}
+
+TEST_CASE("encoder input: a server that goes silent is dropped after the read timeout") {
+  SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
+  const auto mp3 = encode_stream(be::Codec::Mp3, 128, 44100, 0.5);
+  InputHooks hooks({10000}, 700);
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) {
+    send_text(s, ok_head("audio/mpeg"));
+    send_bytes(s, mp3);
+    hold_open(s, stop);  // then nothing
+  });
+  const auto t0 = InClock::now();
+  be::IcecastInput in(input_config(server.url()), be::encoder_user_agent());
+  REQUIRE(in_wait([&] { return in.status().state == be::IcecastInputStatus::State::Error; }, 8000));
+  CHECK(in.status().error.rfind("brak danych od serwera", 0) == 0);
+  CHECK(in_ms_since(t0) >= 600);
+}
+
+TEST_CASE("encoder input: the destructor returns within 2 s: connected, silent server, waiting to reconnect") {
+  SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
+  const auto mp3 = encode_stream(be::Codec::Mp3, 128, 44100, 1.5);
+  {  // connected and playing
+    InputHooks hooks({50});
+    FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) {
+      send_text(s, ok_head("audio/mpeg"));
+      send_bytes(s, mp3);
+      hold_open(s, stop);
+    });
+    auto in = std::make_unique<be::IcecastInput>(input_config(server.url()), be::encoder_user_agent());
+    REQUIRE(in_wait([&] { return in->status().state == be::IcecastInputStatus::State::Playing; }));
+    const auto t0 = InClock::now();
+    in.reset();
+    CHECK(in_ms_since(t0) < 2000);
+  }
+  {  // the server accepts and never answers
+    FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) { hold_open(s, stop); });
+    auto in = std::make_unique<be::IcecastInput>(input_config(server.url()), be::encoder_user_agent());
+    REQUIRE(in_wait([&] { return server.connections() >= 1; }));
+    const auto t0 = InClock::now();
+    in.reset();
+    CHECK(in_ms_since(t0) < 2000);
+  }
+  {  // waiting for the next try (10 s away)
+    InputHooks hooks({10000});
+    FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>&) {
+      send_text(s, "HTTP/1.0 401 Unauthorized\r\n\r\n");
+    });
+    auto in = std::make_unique<be::IcecastInput>(input_config(server.url()), be::encoder_user_agent());
+    REQUIRE(in_wait([&] { return in->status().state == be::IcecastInputStatus::State::Error; }));
+    const auto t0 = InClock::now();
+    in.reset();
+    CHECK(in_ms_since(t0) < 2000);
+  }
+  {  // nobody listens on the port: connection refused, then waiting
+    uint16_t dead_port = 0;
+    {
+      std::string err;
+      auto l = bp::TcpListener::listen("127.0.0.1", 0, &err);
+      REQUIRE_MESSAGE(l, err);
+      dead_port = l->port();
+    }
+    InputHooks hooks({10000});
+    auto in = std::make_unique<be::IcecastInput>(input_config("http://127.0.0.1:" + std::to_string(dead_port) + "/x"),
+                                                 be::encoder_user_agent());
+    REQUIRE(in_wait([&] { return in->status().state == be::IcecastInputStatus::State::Error; }));
+    CHECK(in->status().error == "serwer nieosiągalny");
+    const auto t0 = InClock::now();
+    in.reset();
+    CHECK(in_ms_since(t0) < 2000);
+  }
 }
 
 #endif  // BAM_WITH_CODECS
