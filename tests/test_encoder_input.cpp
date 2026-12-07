@@ -19,6 +19,7 @@
 #include "bam/encoder/audio_encoder.hpp"
 #include "bam/platform/dynlib.hpp"
 #include "../encoder/src/codec_impl.hpp"
+#include "../encoder/src/icecast_input_buffer.hpp"
 #include "../encoder/src/stream_decoder.hpp"
 
 namespace be = bam::encoder;
@@ -757,6 +758,223 @@ TEST_CASE("encoder input: a library without decoder functions still encodes, its
   } else {
     MESSAGE("libfdk-aac missing, AAC part skipped");
   }
+}
+
+// ---- clock-matching buffer (simulated time, no threads, no sleeping) ----
+
+namespace {
+
+// A source clock that runs `drift_ppm` fast against the station clock, delivering a continuous
+// 1 kHz sine at `rate` Hz every 10 ms; the station side pulls 480 frames every 10 ms.
+struct BufferSim {
+  be::IcecastInputBuffer buf;
+  uint32_t rate;
+  double drift_ppm;
+  double amplitude = 0.5;
+  double phase = 0, acc = 0, t = 0;
+  float last_l = 0;
+  bool have_last = false;
+  double max_step = 0;
+  uint64_t pulls_true = 0;
+  double min_fill_ms = 1e9, max_fill_ms = 0;  // from `watch_from` s on
+  double watch_from = 0;
+  double ppm_sum = 0;
+  uint64_t ppm_n = 0;
+  double ppm_from = 1e18;
+
+  BufferSim(uint32_t r, double ppm) : rate(r), drift_ppm(ppm) {}
+
+  void push_seconds(double seconds) { push_frames(size_t(double(rate) * seconds)); }
+  void push_frames(size_t n) {
+    std::vector<float> v(n * 2);
+    const double w = 2 * kPi * 1000.0 / double(rate);
+    for (size_t i = 0; i < n; ++i) {
+      v[2 * i] = v[2 * i + 1] = float(amplitude * std::sin(phase));
+      phase += w;
+      if (phase > 2 * kPi) phase -= 2 * kPi;
+    }
+    buf.push(v.data(), n, rate);
+  }
+  void change_rate(uint32_t r) { rate = r; }  // the next push comes at the new rate
+  // one 10 ms step: the source delivers, the station pulls
+  bool step(bool push = true, bool pull = true) {
+    if (push) {
+      acc += double(rate) * (1.0 + drift_ppm * 1e-6) * 0.01;
+      const size_t n = size_t(acc);
+      acc -= double(n);
+      push_frames(n);
+    }
+    bool got = false;
+    if (pull) {
+      std::vector<float> out(480 * 2);
+      got = buf.pull(out.data(), 480, 0.01);
+      t += 0.01;
+      if (got) {
+        ++pulls_true;
+        for (size_t i = 0; i < 480; ++i) {
+          if (have_last) max_step = std::max(max_step, std::fabs(double(out[2 * i]) - double(last_l)));
+          last_l = out[2 * i];
+          have_last = true;
+        }
+      } else {
+        have_last = false;
+      }
+      const auto st = buf.stats();
+      if (t >= watch_from) {
+        min_fill_ms = std::min(min_fill_ms, st.fill_ms);
+        max_fill_ms = std::max(max_fill_ms, st.fill_ms);
+      }
+      if (t >= ppm_from) {
+        ppm_sum += st.ratio_ppm;
+        ++ppm_n;
+      }
+    }
+    return got;
+  }
+  double ppm_mean() const { return ppm_n ? ppm_sum / double(ppm_n) : 0; }
+};
+
+void run_drift_case(uint32_t rate, double drift_ppm) {
+  BufferSim sim(rate, drift_ppm);
+  sim.watch_from = 150;
+  sim.ppm_from = 540;
+  sim.push_seconds(1.0);  // the cushion the playout starts from
+  for (int i = 0; i < 60000; ++i) sim.step();  // 600 s
+  const auto st = sim.buf.stats();
+  CHECK(st.playing);
+  CHECK(st.underruns == 0);
+  CHECK(st.overflows == 0);
+  CHECK(sim.min_fill_ms > 900.0);
+  CHECK(sim.max_fill_ms < 1100.0);
+  CHECK(std::fabs(sim.ppm_mean() - drift_ppm) < 30.0);  // the measured clock offset, sign included
+  CHECK(std::fabs(st.ratio_ppm) <= 500.0);
+  // a 1 kHz sine of 0.5 moves at most 0.0654 per output frame; the correction adds nothing audible
+  CHECK(sim.max_step < 0.075);
+  CHECK(sim.pulls_true > 59900);
+}
+
+}  // namespace
+
+TEST_CASE("encoder input: buffer follows a source clock 200 ppm fast (48 kHz, 600 s simulated)") { run_drift_case(48000, 200); }
+
+TEST_CASE("encoder input: buffer follows a source clock 200 ppm slow (48 kHz, 600 s simulated)") { run_drift_case(48000, -200); }
+
+TEST_CASE("encoder input: buffer follows a 44.1 kHz source with 100 ppm drift (600 s simulated)") { run_drift_case(44100, 100); }
+
+TEST_CASE("encoder input: buffer limits the rate correction to 500 ppm") {
+  BufferSim sim(48000, 20000);  // 2 %: the source is far further off than the controller may follow
+  sim.push_seconds(1.1);
+  double max_ppm = 0;
+  for (int i = 0; i < 30000 && sim.buf.stats().overflows == 0; ++i) {
+    sim.step();
+    max_ppm = std::max(max_ppm, std::fabs(sim.buf.stats().ratio_ppm));
+  }
+  CHECK(max_ppm <= 500.0 + 1e-6);
+  CHECK(max_ppm > 400.0);
+  CHECK(sim.buf.stats().overflows >= 1);  // and the surplus is dropped instead of piling up
+}
+
+TEST_CASE("encoder input: buffer stays silent until it holds 1 s, then plays with a fade in") {
+  BufferSim sim(48000, 0);
+  std::vector<float> out(480 * 2, 1.0f);
+  CHECK_FALSE(sim.buf.pull(out.data(), 480, 0.01));  // empty
+  for (float v : out) CHECK(v == 0.0f);
+  sim.push_seconds(0.9);
+  CHECK_FALSE(sim.buf.pull(out.data(), 480, 0.01));  // not enough yet
+  CHECK_FALSE(sim.buf.stats().playing);
+  sim.push_seconds(0.2);
+  CHECK(sim.buf.pull(out.data(), 480, 0.01));
+  CHECK(sim.buf.stats().playing);
+  CHECK(std::fabs(out[0]) < 0.01f);  // starts from silence
+  float peak_first_5ms = 0;
+  for (size_t i = 0; i < 240; ++i) peak_first_5ms = std::max(peak_first_5ms, std::fabs(out[2 * i]));
+  CHECK(peak_first_5ms < 0.5f);  // not at full level during the ramp
+}
+
+TEST_CASE("encoder input: buffer starved: pull returns false, resumes only after refilling 1 s") {
+  BufferSim sim(48000, 0);
+  sim.push_seconds(1.2);
+  std::vector<float> out(480 * 2);
+  REQUIRE(sim.buf.pull(out.data(), 480, 0.01));
+  sim.have_last = false;
+  // drain what is left (about 1.19 s), no more input
+  int guard = 0;
+  bool got = true;
+  while (got && guard++ < 200) got = sim.buf.pull(out.data(), 480, 0.01);
+  CHECK_FALSE(got);
+  CHECK(sim.buf.stats().underruns == 1);
+  CHECK_FALSE(sim.buf.stats().playing);
+  for (size_t i = 480 * 2 - 20; i < 480 * 2; ++i) CHECK(out[i] == 0.0f);  // the last pull ends in silence
+  // 0.9 s: still silent; only past 1 s does it play again
+  sim.push_seconds(0.9);
+  CHECK_FALSE(sim.buf.pull(out.data(), 480, 0.01));
+  sim.push_seconds(0.2);
+  CHECK(sim.buf.pull(out.data(), 480, 0.01));
+  CHECK(sim.buf.stats().playing);
+  CHECK(sim.buf.stats().underruns == 1);
+}
+
+TEST_CASE("encoder input: buffer dropping out mid-pull fades the rest out (no click)") {
+  BufferSim sim(48000, 0);
+  sim.push_seconds(1.1);
+  std::vector<float> out(480 * 2);
+  REQUIRE(sim.buf.pull(out.data(), 480, 0.01));
+  // leave 100 frames: the next 480-frame pull runs dry
+  const size_t left = size_t(sim.buf.stats().fill_ms * 48.0 + 0.5);
+  std::vector<float> big((left - 100) * 2);
+  REQUIRE(sim.buf.pull(big.data(), big.size() / 2, 0.01));
+  CHECK_FALSE(sim.buf.pull(out.data(), 480, 0.01));
+  CHECK(std::fabs(out[2 * 99]) < 0.01f);  // the last audio frame is faded to ~0
+  for (size_t i = 100; i < 480; ++i) CHECK(out[2 * i] == 0.0f);
+}
+
+TEST_CASE("encoder input: buffer overflow above 3 s is counted and trimmed to 1 s without a step") {
+  BufferSim sim(48000, 0);
+  sim.push_seconds(1.1);
+  REQUIRE(sim.step(false, true));  // playing
+  sim.push_seconds(2.4);           // 3.5 s queued
+  const auto st = sim.buf.stats();
+  CHECK(st.overflows == 1);
+  CHECK(st.fill_ms == doctest::Approx(1000.0).epsilon(0.01));
+  CHECK(st.underruns == 0);
+  // playing on across the splice: nothing steps
+  for (int i = 0; i < 90; ++i) sim.step(false, true);
+  CHECK(sim.max_step < 0.075);
+  CHECK(sim.buf.stats().overflows == 1);
+  // not playing yet: a long burst is trimmed to the target as well
+  BufferSim burst(48000, 0);
+  burst.push_seconds(4.0);
+  CHECK(burst.buf.stats().overflows == 1);
+  CHECK(burst.buf.stats().fill_ms == doctest::Approx(1000.0).epsilon(0.01));
+}
+
+TEST_CASE("encoder input: buffer output stays continuous across sample rate changes") {
+  BufferSim sim(44100, 0);
+  sim.push_seconds(1.0);
+  for (int i = 0; i < 500; ++i) sim.step();
+  for (uint32_t r : {48000u, 32000u, 96000u, 8000u, 44100u}) {
+    sim.change_rate(r);
+    for (int i = 0; i < 700; ++i) sim.step();
+  }
+  CHECK(sim.buf.stats().underruns == 0);
+  CHECK(sim.buf.stats().overflows == 0);
+  CHECK(sim.pulls_true >= 3990);
+  // at 8 kHz the sine is resampled from 8 samples per period: still a smooth 1 kHz tone
+  CHECK(sim.max_step < 0.12);
+}
+
+TEST_CASE("encoder input: buffer reset empties it, then plays again after refilling") {
+  BufferSim sim(48000, 0);
+  sim.push_seconds(1.5);
+  REQUIRE(sim.step(false, true));
+  sim.buf.reset();
+  CHECK(sim.buf.stats().fill_ms == 0.0);
+  CHECK_FALSE(sim.buf.stats().playing);
+  std::vector<float> out(480 * 2);
+  CHECK_FALSE(sim.buf.pull(out.data(), 480, 0.01));
+  sim.push_seconds(1.1);
+  CHECK(sim.buf.pull(out.data(), 480, 0.01));
+  CHECK(sim.buf.stats().underruns == 0);  // a reset is not a run-dry
 }
 
 #endif  // BAM_WITH_CODECS
