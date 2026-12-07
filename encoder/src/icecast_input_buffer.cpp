@@ -95,6 +95,11 @@ bool IcecastInputBuffer::pull(float* out, size_t frames, double dt_seconds) {
       std::memset(out, 0, frames * 2 * sizeof(float));
       return false;
     }
+    // Playing starts at the target: whatever a burst queued above it (the oldest audio) is
+    // dropped before the first audible sample. The controller moves 500 ppm at most, so an
+    // excess left in would stay as extra delay for half an hour.
+    head_ += (queued - kTargetFrames) * 2;
+    queued = kTargetFrames;
     playing_ = true;
     fade_pos_ = 0;
     controller_.reset();

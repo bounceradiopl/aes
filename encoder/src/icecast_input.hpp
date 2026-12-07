@@ -69,6 +69,7 @@ class IcecastInput {
   const IcecastInputConfig cfg_;
   const std::string user_agent_;
   std::string host_, path_;
+  std::string log_name_;  // prefix of the log lines
   uint16_t port_ = 80;
 
   IcecastInputBuffer buffer_;

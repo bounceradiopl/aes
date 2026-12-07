@@ -43,7 +43,8 @@ class IcecastInputBuffer {
 
   // Consumer: fills `frames` 48 kHz stereo frames. Returns false and writes silence while
   // starved: before the buffer has filled to the target for the first time (or again after a
-  // run-dry) it stays silent; then it plays with a 5 ms fade in. When the buffer runs dry in
+  // run-dry) it stays silent; then it plays with a 5 ms fade in, from the newest 1 s (audio
+  // above the target is discarded at that moment, not counted as an overflow). When the buffer runs dry in
   // the middle of a pull, the audio that is left fades out over 5 ms, the rest of `out` is
   // silence, and the call returns false. dt_seconds: time since the previous pull; it drives the
   // rate controller.

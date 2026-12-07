@@ -26,7 +26,8 @@ constexpr int kConnectDeadlineMs = 10000;  // name lookup + connect
 constexpr size_t kMaxHead = 16 * 1024;     // the response head
 constexpr size_t kDetectBytes = 1024;      // audio bytes the format detection looks at
 constexpr int kDetectWaitMs = 3000;        // ... or what arrived by then
-constexpr double kHoldAboveMs = 2000;      // the reader waits while the buffer holds more (a server's burst)
+constexpr double kHoldAboveMs = 1050;      // the reader waits while the buffer holds more than the 1 s target + 50 ms (a burst)
+constexpr size_t kPieceBytes = 256;        // compressed bytes per decoder call: 64 ms at 32 kb/s
 constexpr double kRetryResetS = 10;        // a connection that streamed this long restarts the schedule
 constexpr size_t kMaxMetaint = 1u << 20;
 constexpr uint32_t kMinRate = 8000, kMaxRate = 192000;
@@ -86,6 +87,7 @@ struct ResponseHead {
   int code = 0;  // 0 = not an HTTP / ICY status line
   std::string content_type;
   size_t metaint = 0;
+  bool bad_metaint = false;  // icy-metaint is not a number up to kMaxMetaint
 };
 
 // "HTTP/1.x NNN ..." or "ICY NNN ..." followed by header lines.
@@ -124,7 +126,8 @@ ResponseHead parse_head(const std::string& text) {
         if (c < '0' || c > '9') ok = false;
         else n = n * 10 + size_t(c - '0');
       }
-      h.metaint = ok && n <= kMaxMetaint ? n : 0;
+      if (ok && n <= kMaxMetaint) h.metaint = n;
+      else h.bad_metaint = true;
     }
   }
   return h;
@@ -195,6 +198,8 @@ IcecastInput::IcecastInput(IcecastInputConfig cfg, std::string user_agent) : cfg
   port_ = url->port;
   path_ = url->path.substr(0, url->path.find('#'));  // a #fragment is for the browser, not the server
   if (path_.empty() || path_[0] != '/') path_.insert(path_.begin(), '/');
+  // the log gets the host and the path, never the query (it may hold a token)
+  log_name_ = "Wejście Icecast (" + host_ + ":" + std::to_string(port_) + path_.substr(0, path_.find('?')) + "): ";
   status_.state = IcecastInputStatus::State::Connecting;
   thread_ = std::thread([this] { run(); });
 }
@@ -243,7 +248,7 @@ bool IcecastInput::wait_for(int ms) {
 }
 
 void IcecastInput::run() {
-  const std::string who = "Wejście Icecast (" + host_ + ":" + std::to_string(port_) + path_ + "): ";
+  const std::string& who = log_name_;
   size_t retry = 0;
   bool first = true;
   std::string last_logged;
@@ -384,6 +389,10 @@ void IcecastInput::session(std::string& error, double& streamed_s) {
     error = refusal_text(head.code);
     return;
   }
+  if (head.bad_metaint) {
+    error = "nieprawidłowa odpowiedź serwera";
+    return;
+  }
 
   // ---- stream ----
   buffer_.reset();
@@ -394,16 +403,23 @@ void IcecastInput::session(std::string& error, double& streamed_s) {
   std::vector<float> pcm;
   std::optional<Clock::time_point> first_audio, playing_since;
   DecodedInfo shown;
+  bool got_audio_bytes = false;  // bytes of the stream (after the metadata) have arrived
+  auto last_pcm = Clock::now();  // when audio was last decoded (or the stream started)
+  deadline = Clock::now() + milliseconds(read_timeout);
 
-  // Feeds audio bytes to the decoder and the PCM to the buffer; false (with `error`) ends the connection.
-  auto decode = [&](std::span<const uint8_t> bytes) {
-    std::string err;
-    bool ok = decoder->feed(bytes, pcm, &err);
-    while (ok && decoder->pending()) ok = decoder->feed({}, pcm, &err);
-    if (!ok) {
-      error = err.empty() ? "błąd dekodowania strumienia" : err;
-      return false;
+  // Holds the reading back while the buffer is well filled (a server's burst at the start, or a
+  // station that does not pull): TCP keeps the rest. This is not a lack of data, so the timers
+  // restart. False when stopped.
+  auto hold = [&]() {
+    while (!stop_ && buffer_.stats().fill_ms > kHoldAboveMs) {
+      wait_for(20);
+      deadline = last_pcm = Clock::now();
+      deadline += milliseconds(read_timeout);
     }
+    return !stop_;
+  };
+  // Validates the decoded audio in `pcm` and queues it; false (with `error`) ends the connection.
+  auto emit = [&]() {
     if (pcm.empty()) return true;
     const DecodedInfo info = decoder->info();
     if (info.sample_rate < kMinRate || info.sample_rate > kMaxRate) {
@@ -412,21 +428,37 @@ void IcecastInput::session(std::string& error, double& streamed_s) {
     }
     buffer_.push(pcm.data(), pcm.size() / 2, info.sample_rate);
     pcm.clear();
+    last_pcm = Clock::now();
     if (!playing_since) {
-      playing_since = Clock::now();
-      log_info("Wejście Icecast (" + host_ + ":" + std::to_string(port_) + path_ + "): odbiór strumienia " + info.codec + ", " +
-               std::to_string(info.sample_rate) + " Hz");
+      playing_since = last_pcm;
+      log_info(log_name_ + "odbiór strumienia " + info.codec + ", " + std::to_string(info.sample_rate) + " Hz");
     }
-    if (info.sample_rate != shown.sample_rate || info.channels != shown.channels || info.bitrate_kbps != shown.bitrate_kbps ||
-        info.codec != shown.codec) {
-      shown = info;
-      std::lock_guard lk(m_);
-      status_.info = info;
-      status_.state = IcecastInputStatus::State::Playing;
-      status_.error.clear();
-    } else {
-      std::lock_guard lk(m_);
-      status_.state = IcecastInputStatus::State::Playing;
+    const bool changed = info.sample_rate != shown.sample_rate || info.channels != shown.channels ||
+                         info.bitrate_kbps != shown.bitrate_kbps || info.codec != shown.codec;
+    if (changed) shown = info;
+    std::lock_guard lk(m_);
+    if (changed) status_.info = info;
+    status_.state = IcecastInputStatus::State::Playing;
+    status_.error.clear();
+    return true;
+  };
+  // Feeds audio bytes to the decoder in small pieces, queueing the PCM of every call and
+  // looking at the fill in between, so a piece can never carry the buffer past its limit.
+  // False ends the connection (`error` empty: stopped).
+  auto decode = [&](std::span<const uint8_t> bytes) {
+    for (size_t pos = 0; pos < bytes.size(); pos += kPieceBytes) {
+      if (!hold()) return false;
+      std::string err;
+      bool ok = decoder->feed(bytes.subspan(pos, std::min(kPieceBytes, bytes.size() - pos)), pcm, &err);
+      ok = ok && emit();
+      while (ok && decoder->pending()) {
+        if (!hold()) return false;
+        ok = decoder->feed({}, pcm, &err) && emit();
+      }
+      if (!ok) {
+        if (error.empty()) error = err.empty() ? "błąd dekodowania strumienia" : err;
+        return false;
+      }
     }
     return true;
   };
@@ -451,6 +483,7 @@ void IcecastInput::session(std::string& error, double& streamed_s) {
     audio.clear();
     stripper.process(bytes, audio);
     if (audio.empty()) return true;
+    got_audio_bytes = true;
     if (decoder) return decode(audio);
     if (!first_audio) first_audio = Clock::now();
     detect_buf.insert(detect_buf.end(), audio.begin(), audio.end());
@@ -462,27 +495,22 @@ void IcecastInput::session(std::string& error, double& streamed_s) {
   };
   if (body_at < raw.size() && !consume(std::span<const uint8_t>(raw).subspan(body_at))) return end_session();
 
-  deadline = Clock::now() + milliseconds(read_timeout);
   while (!stop_) {
-    // A server's burst at the start (or a station that does not pull): let TCP hold the data back.
-    while (!stop_ && buffer_.stats().fill_ms > kHoldAboveMs) {
-      wait_for(20);
-      deadline = Clock::now() + milliseconds(read_timeout);
+    if (Clock::now() >= deadline) {
+      error = "brak danych od serwera przez " + std::to_string(std::max(1, read_timeout / 1000)) + " s";
+      break;
     }
-    if (stop_) break;
+    if (!decoder && first_audio && Clock::now() - *first_audio >= milliseconds(kDetectWaitMs) && !start_decoder()) break;
+    if (got_audio_bytes && Clock::now() - last_pcm >= milliseconds(read_timeout)) {  // data keeps coming, none of it is sound
+      error = "brak dźwięku w strumieniu (nierozpoznane dane)";
+      break;
+    }
     const int n = s.recv_some(buf, kSliceMs);
     if (n < 0) {
       error = "serwer zamknął połączenie";
       break;
     }
-    if (n == 0) {
-      if (!decoder && first_audio && Clock::now() - *first_audio >= milliseconds(kDetectWaitMs) && !start_decoder()) break;
-      if (Clock::now() >= deadline) {
-        error = "brak danych od serwera przez " + std::to_string(std::max(1, read_timeout / 1000)) + " s";
-        break;
-      }
-      continue;
-    }
+    if (n == 0) continue;
     deadline = Clock::now() + milliseconds(read_timeout);
     if (!consume(std::span<const uint8_t>(buf.data(), static_cast<size_t>(n)))) break;
   }
