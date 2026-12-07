@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "bam/encoder/config.hpp"
+#include "bam/encoder/icecast_input_status.hpp"
 #include "icecast_input_buffer.hpp"
 #include "stream_decoder.hpp"
 
@@ -29,17 +30,6 @@ class TcpStream;
 }
 
 namespace bam::encoder {
-
-struct IcecastInputStatus {
-  enum class State { Off, Connecting, Playing, Error } state = State::Off;
-  // Polish; empty unless Error. It names what went wrong and stays while the input waits to
-  // reconnect (retry_in_s counts down); a new attempt (Connecting) clears it.
-  std::string error;
-  int retry_in_s = 0;  // > 0 while waiting to reconnect ("ponowne łączenie za N s")
-  DecodedInfo info;    // codec, sample rate, channels, bitrate of the stream
-  IcecastInputBuffer::Stats buffer;
-  uint64_t reconnects = 0;  // connection attempts after the first one
-};
 
 class IcecastInput {
  public:

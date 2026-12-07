@@ -44,9 +44,7 @@
 #include "bam/encoder/stereotool.hpp"
 #include "bam/ptp_slave.hpp"
 #include "bam/rx_stream.hpp"
-// IcecastInputStatus: the one type of the encoder's internals that the status carries as it is
-// (relative to this file: encoder/src is not on the include path of the engine's users).
-#include "../../../src/icecast_input.hpp"
+#include "bam/encoder/icecast_input_status.hpp"
 
 namespace bam::encoder {
 

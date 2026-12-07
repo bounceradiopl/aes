@@ -82,12 +82,13 @@ StationSource SourceSelector::update(Observation aes67, Observation icecast, dou
   } else {
     primary_ok_running_ = false;  // a dropout, however short, starts the wait again
   }
-  const bool back = (main_ok && now_s - ok_since_ >= cfg_.return_s) || (backup.bad(now_s, silence_s) && !main_ok);
-  if (back) {
+  const bool both_bad = backup.bad(now_s, silence_s) && !main_ok;
+  const bool main_back = main_ok && now_s - ok_since_ >= cfg_.return_s;
+  if (main_back || both_bad) {
     on_backup_ = false;
     playing_ = cfg_.primary;
     primary_ok_running_ = false;
-    if (reason) *reason = "powrót do głównego źródła";
+    if (reason) *reason = main_back ? "powrót do głównego źródła" : "brak sygnału na obu źródłach";
   }
   return playing_;
 }

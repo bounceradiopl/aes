@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+#include "bam/encoder/icecast_input_status.hpp"  // DecodedInfo
+
 namespace bam::encoder {
 
 enum class StreamFormat { Unknown, Mp3, AacAdts, OggFlac, OggOther };
@@ -23,13 +25,6 @@ StreamFormat detect_stream_format(std::string_view content_type, std::span<const
 
 // "MP3", "AAC", "FLAC", "Ogg (nieobsługiwany kodek)", "nieznany format".
 std::string stream_format_name(StreamFormat);
-
-struct DecodedInfo {
-  uint32_t sample_rate = 0;
-  int channels = 0;      // channels in the stream (feed() always outputs stereo)
-  int bitrate_kbps = 0;  // 0 = not known (yet)
-  std::string codec;     // "MP3", "AAC-LC", "HE-AAC", "HE-AACv2", "FLAC"
-};
 
 class StreamDecoder {
  public:

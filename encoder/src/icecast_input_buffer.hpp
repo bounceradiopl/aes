@@ -18,6 +18,7 @@
 #include <mutex>
 #include <vector>
 
+#include "bam/encoder/icecast_input_status.hpp"  // IcecastBufferStats
 #include "bam/rate_control.hpp"
 
 namespace bam::encoder {
@@ -51,15 +52,7 @@ class IcecastInputBuffer {
   // rate controller.
   bool pull(float* out, size_t frames, double dt_seconds);
 
-  struct Stats {
-    double fill_ms = 0;     // audio waiting in the FIFO
-    // How far the source's clock runs ahead (+) or behind (-) the station clock, as measured by
-    // the rate controller: the resampling ratio is trimmed by -ratio_ppm. 0 while not playing.
-    double ratio_ppm = 0;
-    uint64_t overflows = 0;  // times the excess above 3 s was dropped
-    uint64_t underruns = 0;  // times the buffer ran dry while playing
-    bool playing = false;
-  };
+  using Stats = IcecastBufferStats;
   Stats stats() const;
 
   // Producer, on a reconnect: empties the FIFO, starts a new resampler and waits for the target

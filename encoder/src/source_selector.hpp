@@ -32,7 +32,8 @@ class SourceSelector {
   void set_config(SourceConfig cfg);
   // Returns the source that should play. When it changed, `reason` (may be null) gets the Polish
   // reason: "brak sygnału AES67", "cisza na wejściach AES67", "brak strumienia Icecast",
-  // "cisza w strumieniu Icecast" or "powrót do głównego źródła"; else it is cleared.
+  // "cisza w strumieniu Icecast", "powrót do głównego źródła" or (both sources bad, back to the
+  // main one) "brak sygnału na obu źródłach"; else it is cleared.
   StationSource update(Observation aes67, Observation icecast, double now_s, std::string* reason);
   StationSource playing() const { return playing_; }
   bool on_backup() const { return on_backup_; }

@@ -3684,7 +3684,7 @@ TEST_CASE("encoder engine: source selector: both sources bad on the backup puts 
   REQUIRE(sim.run(kGone, kGood, 5) > 0);
   CHECK(sim.run(kGone, kGone, 5) > 0);  // the backup is gone for 2 s too
   CHECK(sim.sel.playing() == be::StationSource::Aes67);
-  CHECK(sim.reason == "powrót do głównego źródła");
+  CHECK(sim.reason == "brak sygnału na obu źródłach");
   CHECK(sim.run(kGone, kGone, 30) < 0);  // and stays there (no flapping)
 }
 
@@ -4281,6 +4281,101 @@ TEST_CASE("encoder engine: the Icecast input's gain and delay change live, a new
   REQUIRE(w + 1 < rec.size() / kWin);
   CHECK(tones_in(rec, w).a1200 == doctest::Approx(0.125).epsilon(0.05));
   CHECK(status_of(engine, "s1").icecast_input.reconnects == 0);  // a new object: its own count
+}
+
+TEST_CASE("encoder engine: failover with Icecast as the main source: the stream stops, AES67 plays, the stream returns") {
+  const std::string group = "239.69.190.8";
+  constexpr uint16_t kInPort = 15297;
+  IceRetry retry(300);
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = source_station(group, kInPort, server.url());
+  st.source.primary = be::StationSource::Icecast;
+  st.source.failover = true;
+  st.source.silence_s = 2;
+  st.source.return_s = 2;
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
+  AesReceiver out(engine, aes67_of(engine, "s1").address, 24000, 26400);
+  REQUIRE(wait_for([&] { return out.packets() > 500; }, 10000));
+  bp::sleep_ns(3'000'000'000);  // both sources fine: the main one (Icecast) plays, nothing flaps
+  CHECK(playing_source(engine, "s1", be::StationSource::Icecast));
+  CHECK_FALSE(status_of(engine, "s1").on_backup);
+
+  out.start_recording(media_now(engine));
+  wait_media(engine, 48000);
+  server.refuse(true);  // the Icecast server goes away
+  server.drop();
+  const int64_t lost = bp::monotonic_ns();
+  REQUIRE(wait_for([&] { return status_of(engine, "s1").on_backup; }, 15000));
+  const double switched_s = double(bp::monotonic_ns() - lost) / 1e9;
+  MESSAGE("failover " << switched_s << " s after the stream was cut");
+  CHECK(switched_s < 8.0);
+  CHECK(playing_source(engine, "s1", be::StationSource::Aes67));
+  CHECK(status_of(engine, "s1").source_reason == "brak strumienia Icecast");
+  CHECK(logged("źródło stacji zmienione na AES67 (przyczyna: brak strumienia Icecast)"));
+  wait_media(engine, 2 * 48000);
+  // the server is back: Icecast fills its second, is ok for return_s, and takes over again
+  server.refuse(false);
+  REQUIRE(wait_for([&] { return !status_of(engine, "s1").on_backup; }, 30000));
+  CHECK(playing_source(engine, "s1", be::StationSource::Icecast));
+  CHECK(status_of(engine, "s1").source_reason == "powrót do głównego źródła");
+  wait_media(engine, 2 * 48000);
+  uint64_t from = 0;
+  const Frames rec = out.stop_recording(&from);
+  const std::string map = heard_map(rec);
+  MESSAGE("heard: " << map);
+  // Icecast, the quiet until the failover is decided (the stream's loss fades out), AES67, Icecast
+  CHECK(runs_of(map) == "I.AI");
+  CHECK(max_step(rec) < kStepBound);
+}
+
+TEST_CASE("encoder engine: the main source switched back inside the 5 ms crossfade: no click, nothing repeated") {
+  const std::string group = "239.69.190.9";
+  constexpr uint16_t kInPort = 15298;
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  cfg.stations = {source_station(group, kInPort, server.url())};
+  be::EncoderConfig to_ice = cfg;
+  to_ice.stations[0].source.primary = be::StationSource::Icecast;
+  cfg = ready(cfg);
+  to_ice = ready(to_ice);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
+  AesReceiver out(engine, aes67_of(engine, "s1").address, 24000, 26400);
+  REQUIRE(wait_for([&] { return out.packets() > 500; }, 10000));
+  out.start_recording(media_now(engine));
+  wait_media(engine, 48000);
+  // 60 changes back to back, 0 to 6 ms apart (a ramp is 5 ms): many of them reverse a ramp half way
+  for (int i = 0; i < 60; ++i) {
+    engine.apply_config(i % 2 == 0 ? to_ice : cfg);
+    bp::sleep_ns(int64_t((i * 5) % 7) * 1'000'000);
+  }
+  engine.apply_config(cfg);  // an even count of changes ends on AES67 (the last one makes it sure)
+  CHECK(playing_source(engine, "s1", be::StationSource::Aes67));
+  wait_media(engine, 2 * 48000);
+  uint64_t from = 0;
+  const Frames rec = out.stop_recording(&from);
+  const std::string map = heard_map(rec);
+  MESSAGE("heard: " << map.substr(0, 80));
+  CHECK(map.back() == 'A');
+  CHECK(map.find_first_not_of('A') != std::string::npos);  // the changes were heard (the Icecast tone, mixed in)
+  CHECK(max_step(rec) < kStepBound);
+  CHECK(aes67_of(engine, "s1").gaps == 0);
+  // the AES67 tone after the changes is the input bit for bit at the output delay: nothing repeated or skipped
+  CHECK(aes_windows_exact(rec, from, map) > 40);
 }
 
 #endif  // BAM_WITH_CODECS

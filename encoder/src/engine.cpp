@@ -278,6 +278,13 @@ struct EncoderEngine::Impl {
   void apply(const EncoderConfig& next);
   void update_inputs(StationRuntime& rt, const StationConfig& sc);
   void update_icecast(StationRuntime& rt, const StationConfig& sc);
+  // Icecast inputs the engine let go of: ~IcecastInput joins its thread (up to ~0.2 s), so the last
+  // reference is dropped here, outside the engine lock (drain_ice), once the station let go of its plan.
+  std::vector<std::shared_ptr<IcecastInput>> ice_retired;  // under m
+  void retire_ice(std::shared_ptr<IcecastInput> ice) {
+    if (ice) ice_retired.push_back(std::move(ice));
+  }
+  void drain_ice();  // m not held
   void source_housekeeping(StationRuntime& rt, int64_t now);
   std::atomic<bool> saving{false};  // a preset save is under way (one at a time in the service)
 
@@ -479,7 +486,7 @@ static const char* source_label(StationSource s) { return s == StationSource::Ic
 void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig& sc) {
   const IcecastInputConfig& ic = sc.icecast_input;
   if (!ic.enabled) {
-    rt.ice.reset();
+    retire_ice(std::move(rt.ice));
     rt.ice_delay.reset();
     rt.ice_plan.reset();
     rt.ice_url.clear();
@@ -487,6 +494,7 @@ void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig
     rt.ice_password.clear();
   } else {
     if (!rt.ice || rt.ice_url != ic.url || rt.ice_user != ic.user || rt.ice_password != ic.password) {
+      retire_ice(std::move(rt.ice));  // the old one stops outside the lock, once the station let go of it
       rt.ice = std::make_shared<IcecastInput>(ic, encoder_user_agent());
       rt.ice_delay = detail::make_delay_line();
       rt.ice_url = ic.url;
@@ -510,6 +518,22 @@ void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig
     log_info("Stacja \"" + sc.name + "\": źródło stacji zmienione na " + source_label(rt.selector.playing()) +
              " (przyczyna: " + rt.source_reason + ")");
   }
+}
+
+void EncoderEngine::Impl::drain_ice() {
+  std::vector<std::shared_ptr<IcecastInput>> dead;
+  {
+    std::lock_guard lock(m);
+    for (auto it = ice_retired.begin(); it != ice_retired.end();) {
+      if (it->use_count() == 1) {  // the station let go of it: nobody else can take a reference
+        dead.push_back(std::move(*it));
+        it = ice_retired.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  dead.clear();  // the inputs' threads are joined here, without the lock
 }
 
 // Every kHousekeepingNs for a station with an Icecast input: one observation per source for the
@@ -946,6 +970,8 @@ void EncoderEngine::Impl::apply(const EncoderConfig& next) {
   // stations removed or disabled (their streams were stopped above)
   for (auto& [id, rt] : stations) {
     rt->station->stop();
+    rt->ice_plan.reset();
+    retire_ice(std::move(rt->ice));
     if (rt->proc.worker) finished.push_back(std::move(rt->proc.worker));
     log_info("Stacja \"" + rt->cfg.name + "\" zatrzymana");
   }
@@ -973,6 +999,7 @@ void EncoderEngine::Impl::housekeeping_loop() {
       std::lock_guard lock(m);
       if (running) housekeeping();
     }
+    drain_ice();
     hk.lock();
   }
 }
@@ -1074,6 +1101,8 @@ void EncoderEngine::Impl::shutdown() {
   std::vector<std::shared_ptr<ProcessingWorker>> processing;
   for (auto& [id, rt] : stations) {
     rt->station->stop();
+    rt->ice_plan.reset();
+    retire_ice(std::move(rt->ice));
     for (auto& [sid, w] : rt->streams) workers.push_back(w);
     if (rt->proc.worker) processing.push_back(rt->proc.worker);
   }
@@ -1196,6 +1225,10 @@ void EncoderEngine::stop() {
   }
   m.hk_cv.notify_all();
   if (m.housekeeper.joinable()) m.housekeeper.join();  // before taking m: it takes m itself
+  struct DrainAtExit {  // after the lock below is released
+    EncoderEngine::Impl& impl;
+    ~DrainAtExit() { impl.drain_ice(); }
+  } drain{m};
   std::lock_guard lock(m.m);
   if (!m.running) return;
   m.running = false;
@@ -1213,6 +1246,10 @@ void EncoderEngine::stop() {
 
 void EncoderEngine::apply_config(const EncoderConfig& config) {
   auto& m = *impl_;
+  struct DrainAtExit {  // after the lock below is released
+    EncoderEngine::Impl& impl;
+    ~DrainAtExit() { impl.drain_ice(); }
+  } drain{m};
   std::lock_guard lock(m.m);
   std::vector<std::string> deleted;  // stations no longer configured at all (not just disabled)
   for (const StationConfig& o : m.config.stations)
