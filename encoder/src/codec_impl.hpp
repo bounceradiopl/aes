@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "bam/encoder/audio_encoder.hpp"
+#include "stream_decoder.hpp"
 
 namespace bam::encoder::detail {
 
@@ -22,6 +23,10 @@ std::vector<std::string> library_candidates(const std::vector<std::string>& dirs
 std::shared_ptr<const LameApi> load_lame(const std::vector<std::string>& dirs);
 std::shared_ptr<const FdkApi> load_fdk(const std::vector<std::string>& dirs);
 
+// The libraries the encoders use (loaded once, see codecs.cpp); nullptr when missing.
+std::shared_ptr<const LameApi> cached_lame();
+std::shared_ptr<const FdkApi> cached_fdk();
+
 // The path each library was loaded from.
 const std::string& library_path(const LameApi& api);
 const std::string& library_path(const FdkApi& api);
@@ -29,6 +34,19 @@ const std::string& library_path(const FdkApi& api);
 std::unique_ptr<AudioEncoder> make_lame_encoder(std::shared_ptr<const LameApi> api);
 std::unique_ptr<AudioEncoder> make_fdk_encoder(Codec codec, std::shared_ptr<const FdkApi> api);
 std::unique_ptr<AudioEncoder> make_flac_encoder();
+
+// Stream decoders (Icecast input). The decoder functions of the libraries are optional: nullptr
+// + a Polish *error when this library does not export them.
+std::unique_ptr<StreamDecoder> make_lame_decoder(std::shared_ptr<const LameApi> api, std::string* error);
+std::unique_ptr<StreamDecoder> make_fdk_decoder(std::shared_ptr<const FdkApi> api, std::string* error);
+std::unique_ptr<StreamDecoder> make_ogg_flac_decoder(std::string* error);
+
+// MPEG audio Layer III frame header at p (avail bytes): the frame length in bytes, 0 when p does
+// not start a valid one (needs avail >= 4).
+size_t mp3_frame_length(const uint8_t* p, size_t avail);
+
+// A decoder gives up (feed() fails) after this many input bytes without a single decoded frame.
+inline constexpr size_t kDecoderJunkLimit = 512 * 1024;
 
 // open(): the settings must be for this encoder's codec and pass validate_encoder_settings().
 bool check_open_settings(Codec encoder_codec, const EncoderSettings& s, std::string* error);

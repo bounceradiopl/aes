@@ -3,6 +3,7 @@
 // Codec Library: see LICENSING.md ("Dodatkowe uprawnienie dla FDK AAC").
 // AAC-LC / HE-AAC / HE-AACv2 through fdk-aac, loaded at run time (spec §5.3): CBR, ADTS,
 // afterburner on, 16-bit PCM input converted from float with saturation.
+#include <aacdecoder_lib.h>
 #include <aacenc_lib.h>
 
 #include <algorithm>
@@ -20,6 +21,14 @@ struct FdkApi {
   decltype(&::aacEncInfo) info = nullptr;
   decltype(&::aacEncoder_SetParam) set_param = nullptr;
   decltype(&::aacEncoder_GetParam) get_param = nullptr;
+  // Decoder: optional; a library without it still encodes. dec_set_param is only a refinement.
+  decltype(&::aacDecoder_Open) dec_open = nullptr;
+  decltype(&::aacDecoder_Fill) dec_fill = nullptr;
+  decltype(&::aacDecoder_DecodeFrame) dec_decode = nullptr;
+  decltype(&::aacDecoder_GetStreamInfo) dec_info = nullptr;
+  decltype(&::aacDecoder_Close) dec_close = nullptr;
+  decltype(&::aacDecoder_SetParam) dec_set_param = nullptr;
+  bool has_decoder() const { return dec_open && dec_fill && dec_decode && dec_info && dec_close; }
 };
 
 namespace {
@@ -173,6 +182,131 @@ class FdkEncoder final : public AudioEncoder {
   std::vector<uint8_t> out_buf_;
 };
 
+// ADTS decoding. aacDecoder_Fill takes what fits into the decoder's own buffer, so feed() loops
+// Fill / DecodeFrame until all input is taken and the decoder asks for more.
+class FdkDecoder final : public StreamDecoder {
+ public:
+  explicit FdkDecoder(std::shared_ptr<const FdkApi> api) : api_(std::move(api)), pcm_(kMaxFrame * kMaxChannels) {}
+  ~FdkDecoder() override { close(); }
+
+  bool open(std::string* error) {
+    if (!reopen()) {
+      if (error) *error = "nie udało się utworzyć dekodera AAC (fdk-aac)";
+      return false;
+    }
+    return true;
+  }
+
+  bool feed(std::span<const uint8_t> bytes, std::vector<float>& out, std::string* error) override {
+    if (!failed_.empty()) return fail(error);
+    input_.assign(bytes.begin(), bytes.end());
+    size_t pos = 0;
+    bool decoded_any = false;
+    int errors = 0;
+    for (;;) {
+      const size_t before = pos;
+      if (pos < input_.size()) {
+        UCHAR* buf = input_.data() + pos;
+        const UINT size = UINT(input_.size() - pos);
+        UINT valid = size;
+        if (api_->dec_fill(dec_, &buf, &size, &valid) != AAC_DEC_OK) {
+          if (!reopen()) {
+            failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
+            return fail(error);
+          }
+          break;
+        }
+        pos += size - valid;
+      }
+      const AAC_DECODER_ERROR e = api_->dec_decode(dec_, pcm_.data(), INT(pcm_.size()), 0);
+      if (e == AAC_DEC_OK) {
+        errors = 0;
+        decoded_any |= take_frame(out);
+      } else if (e == AAC_DEC_NOT_ENOUGH_BITS) {
+        if (pos >= input_.size()) break;
+        if (pos == before && ++errors > 8) {  // the decoder takes no more input and wants more
+          if (!reopen()) {
+            failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
+            return fail(error);
+          }
+          break;
+        }
+      } else {
+        // sync lost, damaged frame or an unsupported one: the decoder skips it by itself
+        if (IS_INIT_ERROR(e) && !reopen()) {
+          failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
+          return fail(error);
+        }
+        if (++errors > 10000) {  // never loop for ever on a misbehaving library
+          if (!reopen()) {
+            failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
+            return fail(error);
+          }
+          break;
+        }
+      }
+    }
+    since_output_ = decoded_any ? 0 : since_output_ + bytes.size();
+    if (since_output_ > kDecoderJunkLimit) {
+      failed_ = "w strumieniu AAC nie ma rozpoznawalnych ramek ADTS";
+      return fail(error);
+    }
+    return true;
+  }
+
+  DecodedInfo info() const override { return info_; }
+
+ private:
+  static constexpr size_t kMaxFrame = 2048;  // samples per channel (HE-AAC with SBR)
+  static constexpr size_t kMaxChannels = 8;
+
+  bool fail(std::string* error) const {
+    if (error) *error = failed_;
+    return false;
+  }
+
+  void close() {
+    if (dec_) api_->dec_close(dec_);
+    dec_ = nullptr;
+  }
+
+  bool reopen() {
+    close();
+    dec_ = api_->dec_open(TT_MP4_ADTS, 1);
+    if (!dec_) return false;
+    if (api_->dec_set_param) api_->dec_set_param(dec_, AAC_PCM_OUTPUT_CHANNEL_MAPPING, 1);  // WAV order: L, R first
+    return true;
+  }
+
+  // Appends the frame just decoded as stereo; false when it holds nothing usable.
+  bool take_frame(std::vector<float>& out) {
+    const CStreamInfo* si = api_->dec_info(dec_);
+    if (!si || si->numChannels < 1 || si->frameSize < 1 || si->sampleRate < 1) return false;
+    const size_t channels = size_t(si->numChannels), frames = size_t(si->frameSize);
+    if (channels > kMaxChannels || frames > kMaxFrame) return false;
+    for (size_t i = 0; i < frames; ++i) {
+      const float l = float(pcm_[i * channels]) / 32768.0f;
+      out.push_back(l);
+      out.push_back(channels > 1 ? float(pcm_[i * channels + 1]) / 32768.0f : l);
+    }
+    info_.sample_rate = uint32_t(si->sampleRate);
+    info_.channels = si->numChannels;
+    info_.bitrate_kbps = si->bitRate > 0 ? (si->bitRate + 500) / 1000 : 0;
+    const bool ps = si->extAot == AOT_PS || si->aot == AOT_PS || (si->aacNumChannels == 1 && si->numChannels == 2);
+    const bool sbr = si->extAot == AOT_SBR || si->aot == AOT_SBR || si->sampleRate > si->aacSampleRate;
+    info_.codec = ps ? "HE-AACv2" : sbr ? "HE-AAC" : "AAC-LC";
+    return true;
+  }
+
+  std::shared_ptr<const FdkApi> api_;
+  HANDLE_AACDECODER dec_ = nullptr;
+  std::vector<INT_PCM> pcm_;
+  std::vector<uint8_t> input_;
+  DecodedInfo info_;
+  size_t since_output_ = 0;
+  std::string failed_;
+};
+
 }  // namespace
 
 const std::string& library_path(const FdkApi& api) { return api.lib.path(); }
@@ -195,11 +329,28 @@ std::shared_ptr<const FdkApi> load_fdk(const std::vector<std::string>& dirs) {
                   resolve(l, "aacEncoder_SetParam", api->set_param) &&
                   resolve(l, "aacEncoder_GetParam", api->get_param);
   if (!ok) return nullptr;
+  // optional: the decoder
+  const bool decoder = resolve(l, "aacDecoder_Open", api->dec_open) && resolve(l, "aacDecoder_Fill", api->dec_fill) &&
+                       resolve(l, "aacDecoder_DecodeFrame", api->dec_decode) &&
+                       resolve(l, "aacDecoder_GetStreamInfo", api->dec_info) &&
+                       resolve(l, "aacDecoder_Close", api->dec_close);
+  if (!decoder) api->dec_open = nullptr, api->dec_fill = nullptr, api->dec_decode = nullptr, api->dec_info = nullptr, api->dec_close = nullptr;
+  resolve(l, "aacDecoder_SetParam", api->dec_set_param);  // a refinement only
   return api;
 }
 
 std::unique_ptr<AudioEncoder> make_fdk_encoder(Codec codec, std::shared_ptr<const FdkApi> api) {
   return std::make_unique<FdkEncoder>(codec, std::move(api));
+}
+
+std::unique_ptr<StreamDecoder> make_fdk_decoder(std::shared_ptr<const FdkApi> api, std::string* error) {
+  if (!api || !api->has_decoder()) {
+    if (error) *error = "biblioteka AAC (fdk-aac) nie zawiera dekodera: nie można odtworzyć strumienia AAC";
+    return nullptr;
+  }
+  auto dec = std::make_unique<FdkDecoder>(std::move(api));
+  if (!dec->open(error)) return nullptr;
+  return dec;
 }
 
 }  // namespace bam::encoder::detail
