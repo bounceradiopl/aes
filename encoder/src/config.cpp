@@ -133,6 +133,12 @@ std::string lower(std::string s) { return ascii_lower(s); }
 
 bool same_server(const StreamConfig& a, const StreamConfig& b) { return a.port == b.port && lower(a.host) == lower(b.host); }
 
+// Both addresses parse and name the same server (host without regard to case, and port).
+bool same_icecast_server(std::string_view a, std::string_view b) {
+  const auto ua = parse_icecast_url(a, nullptr), ub = parse_icecast_url(b, nullptr);
+  return ua && ub && ua->port == ub->port && lower(ua->host) == lower(ub->host);
+}
+
 bool is_blank(char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; }
 
 std::string trim_blanks(std::string_view s) {
@@ -278,9 +284,18 @@ json to_json(const EncoderConfig& c, bool api) {
       streams.push_back(std::move(sj));
     }
     json processing = {{"enabled", st.processing.enabled},
+                       {"sources", {{"aes67", st.processing.sources.aes67}, {"icecast", st.processing.sources.icecast}}},
                        {"license_key", api ? std::string() : st.processing.license_key},
                        {"preset", st.processing.preset},
                        {"web_port_slot", st.processing.web_port_slot}};
+    json icecast_input = {{"enabled", st.icecast_input.enabled},
+                          {"url", st.icecast_input.url},
+                          {"user", st.icecast_input.user},
+                          {"password", api ? std::string() : st.icecast_input.password},
+                          {"gain_db", st.icecast_input.gain_db},
+                          {"delay_s", st.icecast_input.delay_s},
+                          {"meter", st.icecast_input.meter}};
+    if (api) icecast_input["password_set"] = !st.icecast_input.password.empty();
     if (api) processing["license_key_set"] = !st.processing.license_key.empty();
     stations.push_back({{"id", st.id},
                         {"name", st.name},
@@ -293,6 +308,13 @@ json to_json(const EncoderConfig& c, bool api) {
                           {"name", st.aes67_output.name},
                           {"address", st.aes67_output.address},
                           {"ptime_us", st.aes67_output.ptime_us}}},
+                        {"source",
+                         {{"primary", st.source.primary == StationSource::Icecast ? "icecast" : "aes67"},
+                          {"failover", st.source.failover},
+                          {"silence_dbfs", st.source.silence_dbfs},
+                          {"silence_s", st.source.silence_s},
+                          {"return_s", st.source.return_s}}},
+                        {"icecast_input", std::move(icecast_input)},
                         {"meter_output", st.meter_output}});
   }
   j["stations"] = std::move(stations);
@@ -325,6 +347,48 @@ bool valid_preset_name(std::string_view name) {
     if (stem == device) return false;
   if (stem.size() == 4 && (stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0) && stem[3] >= '0' && stem[3] <= '9') return false;
   return true;
+}
+
+std::optional<HttpUrl> parse_icecast_url(std::string_view url, std::string* error) {
+  auto fail = [&](const char* message) -> std::optional<HttpUrl> {
+    if (error) *error = message;
+    return std::nullopt;
+  };
+  if (url.empty()) return fail("podaj adres strumienia (np. http://serwer:8000/radio.mp3)");
+  for (unsigned char ch : url)
+    if (ch <= 0x20 || ch == 0x7f) return fail("adres nie może zawierać spacji ani znaków sterujących");
+  constexpr std::string_view http = "http://", https = "https://";
+  if (lower(std::string(url.substr(0, https.size()))) == https) return fail("HTTPS nie jest obsługiwane");
+  if (lower(std::string(url.substr(0, http.size()))) != http) return fail("adres musi zaczynać się od „http://”");
+  url.remove_prefix(http.size());
+
+  const size_t authority_end = url.find_first_of("/?");
+  const std::string_view authority = url.substr(0, authority_end);
+  std::string path = authority_end == std::string_view::npos ? std::string("/") : std::string(url.substr(authority_end));
+  if (path[0] == '?') path.insert(path.begin(), '/');
+
+  constexpr const char* bad_host =
+      "nieprawidłowa nazwa serwera w adresie (litery, cyfry, „.”, „-” i „_”; login i hasło wpisz w osobnych polach)";
+  if (authority.find('@') != std::string_view::npos) return fail(bad_host);  // "user:password@host"
+  std::string_view host = authority;
+  HttpUrl out;
+  if (const size_t colon = authority.rfind(':'); colon != std::string_view::npos) {
+    host = authority.substr(0, colon);
+    const std::string_view digits = authority.substr(colon + 1);
+    int port = 0;
+    bool ok = !digits.empty() && digits.size() <= 5;
+    for (char ch : digits) {
+      if (ch < '0' || ch > '9') ok = false;
+      else if (ok) port = port * 10 + (ch - '0');
+    }
+    if (!ok || port < 1 || port > 65535) return fail("port w adresie musi być w zakresie 1–65535");
+    out.port = static_cast<uint16_t>(port);
+  }
+  if (host.empty()) return fail("w adresie brakuje nazwy serwera");
+  if (host.size() > kMaxHostBytes || !valid_host(host)) return fail(bad_host);
+  out.host = std::string(host);
+  out.path = std::move(path);
+  return out;
 }
 
 const std::string& effective_stereotool_key(const EncoderConfig& c, const StationConfig& st) {
@@ -403,6 +467,14 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
       read_object(sj, "processing", sp, [&](const json& pj) {
         const std::string pp = sp + "processing.";
         read_field(pj, "enabled", st.processing.enabled, pp);
+        // a file from before 1.4 has no "sources": processing ran on the AES67 mix
+        st.processing.sources.aes67 = st.processing.enabled;
+        read_object(pj, "sources", pp, [&](const json& oj) {
+          // present: taken as it is, what it leaves out is off
+          st.processing.sources = {};
+          read_field(oj, "aes67", st.processing.sources.aes67, pp + "sources.");
+          read_field(oj, "icecast", st.processing.sources.icecast, pp + "sources.");
+        });
         read_field(pj, "license_key", st.processing.license_key, pp);
         read_field(pj, "preset", st.processing.preset, pp);
         read_field(pj, "license_key_clear", st.processing.license_key_clear, pp);
@@ -414,6 +486,30 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
         read_field(oj, "name", st.aes67_output.name, op);
         read_field(oj, "address", st.aes67_output.address, op);
         read_field(oj, "ptime_us", st.aes67_output.ptime_us, op);
+      });
+      read_object(sj, "source", sp, [&](const json& oj) {
+        const std::string op = sp + "source.";
+        if (oj.contains("primary")) {
+          std::string primary;
+          read_field(oj, "primary", primary, op);
+          if (primary == "aes67") st.source.primary = StationSource::Aes67;
+          else if (primary == "icecast") st.source.primary = StationSource::Icecast;
+          else bad_field(op + "primary", "nieznane źródło (dozwolone: aes67, icecast)");
+        }
+        read_field(oj, "failover", st.source.failover, op);
+        read_field(oj, "silence_dbfs", st.source.silence_dbfs, op);
+        read_field(oj, "silence_s", st.source.silence_s, op);
+        read_field(oj, "return_s", st.source.return_s, op);
+      });
+      read_object(sj, "icecast_input", sp, [&](const json& oj) {
+        const std::string op = sp + "icecast_input.";
+        read_field(oj, "enabled", st.icecast_input.enabled, op);
+        read_field(oj, "url", st.icecast_input.url, op);
+        read_field(oj, "user", st.icecast_input.user, op);
+        read_field(oj, "password", st.icecast_input.password, op);
+        read_field(oj, "gain_db", st.icecast_input.gain_db, op);
+        read_field(oj, "delay_s", st.icecast_input.delay_s, op);
+        read_field(oj, "meter", st.icecast_input.meter, op);
       });
       c.stations.push_back(std::move(st));
     });
@@ -666,6 +762,41 @@ std::vector<EncoderConfigIssue> validate_config(const EncoderConfig& c) {
           add(of + "address", label + "ten sam adres wyjścia AES67 co " + station_mention(c.stations[it->second], it->second));
       }
     }
+
+    // station source (1.4)
+    const SourceConfig& so = st.source;
+    const std::string srcf = sp + ".source.";
+    if (!(so.silence_dbfs >= kMinSilenceDbfs && so.silence_dbfs <= kMaxSilenceDbfs))
+      add(srcf + "silence_dbfs", label + "próg ciszy musi być w zakresie −80…−20 dBFS");
+    if (!(so.silence_s >= kMinSilenceSeconds && so.silence_s <= kMaxSilenceSeconds))
+      add(srcf + "silence_s", label + "czas ciszy do przełączenia musi być w zakresie 2–120 s");
+    if (!(so.return_s >= kMinReturnSeconds && so.return_s <= kMaxReturnSeconds))
+      add(srcf + "return_s", label + "czas powrotu na źródło główne musi być w zakresie 2–600 s");
+    if (so.primary == StationSource::Icecast && !st.icecast_input.enabled)
+      add(srcf + "primary", label + "źródło główne „Icecast” wymaga włączonego wejścia Icecast");
+    if (so.failover) {
+      if (!st.icecast_input.enabled)
+        add(srcf + "failover", label + "przełączanie awaryjne wymaga włączonego wejścia Icecast");
+      else if (std::none_of(st.inputs.begin(), st.inputs.end(), [](const InputConfig& in) { return in.enabled; }))
+        add(srcf + "failover", label + "przełączanie awaryjne wymaga co najmniej jednego włączonego wejścia AES67");
+    }
+
+    // Icecast input (1.4): ranges and lengths always, the address while enabled
+    const IcecastInputConfig& ic = st.icecast_input;
+    const std::string icf = sp + ".icecast_input.";
+    const std::string icp = station_label(st, i) + ", wejście Icecast: ";
+    if (!in_gain_range(ic.gain_db)) add(icf + "gain_db", icp + "gain musi być w zakresie −60…+12 dB");
+    if (!(ic.delay_s >= 0 && ic.delay_s <= kMaxDelaySeconds)) add(icf + "delay_s", icp + "opóźnienie musi być w zakresie 0–60 s");
+    if (ic.user.size() > kMaxFieldBytes) add(icf + "user", icp + "użytkownik może mieć najwyżej 255 bajtów");
+    if (ic.password.size() > kMaxFieldBytes) add(icf + "password", icp + "hasło może mieć najwyżej 255 bajtów");
+    if (ic.url.size() > kMaxIcecastUrlBytes) {
+      add(icf + "url", icp + "adres może mieć najwyżej 1024 bajty");
+    } else if (ic.enabled) {
+      std::string why;
+      if (!parse_icecast_url(ic.url, &why)) add(icf + "url", icp + why);
+    }
+    if (ic.enabled && ic.user.size() <= kMaxFieldBytes && (ic.user.find(':') != std::string::npos || has_control(ic.user)))
+      add(icf + "user", icp + "użytkownik nie może zawierać znaku „:” ani znaków sterujących");
   }
 
   // an input receiving one of this encoder's own AES67 outputs would feed it back into itself
@@ -734,6 +865,8 @@ std::vector<std::string> normalize_config(EncoderConfig& c) {
     st.processing.license_key = trim_blanks(st.processing.license_key);
     st.processing.license_key_clear = false;
     if (const auto ip = parse_ipv4(st.aes67_output.address)) st.aes67_output.address = ipv4_to_string(*ip);  // canonical
+    st.icecast_input.gain_db = round_to(st.icecast_input.gain_db, 0.5);
+    st.icecast_input.delay_s = std::round(st.icecast_input.delay_s * 10.0) / 10.0;
 
     for (size_t j = 0; j < st.inputs.size(); ++j) {
       auto& in = st.inputs[j];
@@ -771,6 +904,7 @@ EncoderConfig mask_passwords(const EncoderConfig& c) {
   m.stereotool_default_key.clear();
   for (auto& st : m.stations) {
     st.processing.license_key.clear();
+    st.icecast_input.password.clear();
     for (auto& s : st.streams) s.password.clear();
   }
   return m;
@@ -812,6 +946,8 @@ void merge_passwords(EncoderConfig& next, const EncoderConfig& previous) {
     if (!old_station) continue;
     if (keep_key && !clear_key) st.processing.license_key = old_station->processing.license_key;
     if (st.processing.web_port_slot == -1) st.processing.web_port_slot = old_station->processing.web_port_slot;
+    if (st.icecast_input.password.empty() && same_icecast_server(st.icecast_input.url, old_station->icecast_input.url))
+      st.icecast_input.password = old_station->icecast_input.password;
     for (auto& s : st.streams) {
       if (!s.password.empty() || s.id.empty()) continue;
       for (const auto& o : old_station->streams)

@@ -6,6 +6,7 @@
 #ifdef BAM_WITH_CODECS
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -1502,6 +1503,452 @@ TEST_CASE("encoder config: meter reference level range") {
     CHECK(issues[0].field == "meter_reference_dbfs");
     CHECK(issues[0].message == "Poziom odniesienia mierników: od −24 do 0 dBFS");
   }
+}
+
+// ---- Bounce Encoder 1.4: station source, Icecast input, processing sources ----
+
+namespace {
+// A valid station with the Icecast input switched on.
+be::EncoderConfig sample_with_icecast() {
+  auto c = sample();
+  auto& ic = c.stations[0].icecast_input;
+  ic.enabled = true;
+  ic.url = "http://icecast.example.com:8000/radio.mp3";
+  ic.user = "listener";
+  ic.password = "tajne-ic";
+  return c;
+}
+
+// The issue of `field`, which must be the only one.
+void expect_only_issue(const be::EncoderConfig& c, const std::string& field, const std::string& message) {
+  const auto issues = be::validate_config(c);
+  REQUIRE_MESSAGE(issues.size() == 1, dump(issues));
+  CHECK(issues[0].field == field);
+  CHECK(issues[0].message == message);
+}
+}  // namespace
+
+TEST_CASE("encoder config: station source and Icecast input defaults, file and API round trip") {
+  be::StationConfig st;
+  CHECK(st.source.primary == be::StationSource::Aes67);
+  CHECK_FALSE(st.source.failover);
+  CHECK(st.source.silence_dbfs == -50);
+  CHECK(st.source.silence_s == 10);
+  CHECK(st.source.return_s == 10);
+  CHECK_FALSE(st.icecast_input.enabled);
+  CHECK(st.icecast_input.url.empty());
+  CHECK(st.icecast_input.user.empty());
+  CHECK(st.icecast_input.password.empty());
+  CHECK(st.icecast_input.gain_db == 0);
+  CHECK(st.icecast_input.delay_s == 0);
+  CHECK_FALSE(st.icecast_input.meter);
+  CHECK_FALSE(st.processing.sources.aes67);
+  CHECK_FALSE(st.processing.sources.icecast);
+
+  // an old file without the fields keeps the defaults
+  std::string err;
+  auto old = be::config_from_json(R"({"version":1,"stations":[{"name":"A"}]})", &err);
+  REQUIRE_MESSAGE(old, err);
+  CHECK(old->stations[0].source.primary == be::StationSource::Aes67);
+  CHECK_FALSE(old->stations[0].icecast_input.enabled);
+
+  auto c = sample_with_icecast();
+  auto& s = c.stations[0];
+  s.source.primary = be::StationSource::Icecast;
+  s.source.failover = true;
+  s.source.silence_dbfs = -42.5;
+  s.source.silence_s = 7;
+  s.source.return_s = 30;
+  s.icecast_input.gain_db = -3.5;
+  s.icecast_input.delay_s = 1.5;
+  s.icecast_input.meter = true;
+  s.processing.sources.aes67 = true;
+  s.processing.sources.icecast = true;
+  CHECK_MESSAGE(be::validate_config(c).empty(), dump(be::validate_config(c)));
+
+  // file form: everything, including the password
+  const std::string file = be::config_to_json(c);
+  auto back = be::config_from_json(file, &err);
+  REQUIRE_MESSAGE(back, err);
+  CHECK(be::config_to_json(*back) == file);
+  const auto& b = back->stations[0];
+  CHECK(b.source.primary == be::StationSource::Icecast);
+  CHECK(b.source.failover);
+  CHECK(b.source.silence_dbfs == -42.5);
+  CHECK(b.source.silence_s == 7);
+  CHECK(b.source.return_s == 30);
+  CHECK(b.icecast_input.enabled);
+  CHECK(b.icecast_input.url == "http://icecast.example.com:8000/radio.mp3");
+  CHECK(b.icecast_input.user == "listener");
+  CHECK(b.icecast_input.password == "tajne-ic");
+  CHECK(b.icecast_input.gain_db == -3.5);
+  CHECK(b.icecast_input.delay_s == 1.5);
+  CHECK(b.icecast_input.meter);
+  CHECK(b.processing.sources.aes67);
+  CHECK(b.processing.sources.icecast);
+
+  // the documented JSON keys
+  const auto j = nlohmann::json::parse(file)["stations"][0];
+  CHECK(j["source"]["primary"] == "icecast");
+  CHECK(j["source"]["failover"] == true);
+  CHECK(j["source"]["silence_dbfs"] == -42.5);
+  CHECK(j["source"]["silence_s"] == 7);
+  CHECK(j["source"]["return_s"] == 30);
+  CHECK(j["icecast_input"]["enabled"] == true);
+  CHECK(j["icecast_input"]["password"] == "tajne-ic");
+  CHECK(j["processing"]["sources"]["aes67"] == true);
+  CHECK(j["processing"]["sources"]["icecast"] == true);
+  CHECK(nlohmann::json::parse(be::config_to_json(be::default_encoder_config()))["stations"].empty());
+
+  // API form: the password is empty, "password_set" tells whether there is one
+  const std::string api = be::config_to_api_json(c);
+  CHECK_FALSE(contains(api, "tajne-ic"));
+  const auto aj = nlohmann::json::parse(api)["stations"][0]["icecast_input"];
+  CHECK(aj["password"] == "");
+  CHECK(aj["password_set"] == true);
+  auto api_back = be::config_from_json(api, &err);
+  REQUIRE_MESSAGE(api_back, err);
+  CHECK(api_back->stations[0].icecast_input.password.empty());
+  CHECK(api_back->stations[0].icecast_input.url == "http://icecast.example.com:8000/radio.mp3");
+  c.stations[0].icecast_input.password.clear();
+  CHECK(nlohmann::json::parse(be::config_to_api_json(c))["stations"][0]["icecast_input"]["password_set"] == false);
+}
+
+TEST_CASE("encoder config: parse errors of the new fields name the field") {
+  std::string err;
+  CHECK_FALSE(be::config_from_json(R"({"stations":[{"source":{"primary":"radio"}}]})", &err));
+  CHECK(contains(err, "stations[0].source.primary"));
+  CHECK_FALSE(be::config_from_json(R"({"stations":[{"source":{"primary":3}}]})", &err));
+  CHECK(contains(err, "stations[0].source.primary"));
+  CHECK_FALSE(be::config_from_json(R"({"stations":[{"source":{"silence_s":"x"}}]})", &err));
+  CHECK(contains(err, "stations[0].source.silence_s"));
+  CHECK_FALSE(be::config_from_json(R"({"stations":[{"icecast_input":{"enabled":"yes"}}]})", &err));
+  CHECK(contains(err, "stations[0].icecast_input.enabled"));
+  CHECK_FALSE(be::config_from_json(R"({"stations":[{"processing":{"sources":{"icecast":1}}}]})", &err));
+  CHECK(contains(err, "stations[0].processing.sources.icecast"));
+  CHECK_FALSE(be::config_from_json(R"({"stations":[{"source":[]}]})", &err));
+  CHECK(contains(err, "stations[0].source"));
+}
+
+TEST_CASE("encoder config: processing.sources migrates from the old processing.enabled") {
+  std::string err;
+  auto on = be::config_from_json(R"({"version":1,"stations":[{"processing":{"enabled":true,"preset":"A.sts"}}]})", &err);
+  REQUIRE_MESSAGE(on, err);
+  CHECK(on->stations[0].processing.enabled);
+  CHECK(on->stations[0].processing.sources.aes67);
+  CHECK_FALSE(on->stations[0].processing.sources.icecast);
+
+  auto off = be::config_from_json(R"({"version":1,"stations":[{"processing":{"enabled":false}}]})", &err);
+  REQUIRE_MESSAGE(off, err);
+  CHECK_FALSE(off->stations[0].processing.sources.aes67);
+  CHECK_FALSE(off->stations[0].processing.sources.icecast);
+
+  auto none = be::config_from_json(R"({"version":1,"stations":[{"name":"A"}]})", &err);
+  REQUIRE_MESSAGE(none, err);
+  CHECK_FALSE(none->stations[0].processing.sources.aes67);
+
+  // once "sources" is in the file it is taken as it is
+  auto given = be::config_from_json(
+      R"({"version":1,"stations":[{"processing":{"enabled":true,"sources":{"aes67":false,"icecast":true}}}]})", &err);
+  REQUIRE_MESSAGE(given, err);
+  CHECK_FALSE(given->stations[0].processing.sources.aes67);
+  CHECK(given->stations[0].processing.sources.icecast);
+  auto partial = be::config_from_json(R"({"version":1,"stations":[{"processing":{"enabled":true,"sources":{"icecast":true}}}]})", &err);
+  REQUIRE_MESSAGE(partial, err);
+  CHECK_FALSE(partial->stations[0].processing.sources.aes67);
+  CHECK(partial->stations[0].processing.sources.icecast);
+}
+
+TEST_CASE("encoder config: station source validation") {
+  auto c = sample_with_icecast();
+  CHECK_MESSAGE(be::validate_config(c).empty(), dump(be::validate_config(c)));
+  auto& s = c.stations[0];
+
+  SUBCASE("silence level range") {
+    for (double ok : {-80.0, -50.0, -20.0}) {
+      s.source.silence_dbfs = ok;
+      CHECK(be::validate_config(c).empty());
+    }
+    for (double bad : {-80.5, -19.5, 0.0}) {
+      s.source.silence_dbfs = bad;
+      expect_only_issue(c, "stations[0].source.silence_dbfs",
+                        "Stacja „Radio Bounce”: próg ciszy musi być w zakresie −80…−20 dBFS");
+    }
+  }
+  SUBCASE("silence time range") {
+    for (double ok : {2.0, 10.0, 120.0}) {
+      s.source.silence_s = ok;
+      CHECK(be::validate_config(c).empty());
+    }
+    for (double bad : {1.9, 120.5, 0.0}) {
+      s.source.silence_s = bad;
+      expect_only_issue(c, "stations[0].source.silence_s",
+                        "Stacja „Radio Bounce”: czas ciszy do przełączenia musi być w zakresie 2–120 s");
+    }
+  }
+  SUBCASE("return time range") {
+    for (double ok : {2.0, 10.0, 600.0}) {
+      s.source.return_s = ok;
+      CHECK(be::validate_config(c).empty());
+    }
+    for (double bad : {1.0, 601.0}) {
+      s.source.return_s = bad;
+      expect_only_issue(c, "stations[0].source.return_s",
+                        "Stacja „Radio Bounce”: czas powrotu na źródło główne musi być w zakresie 2–600 s");
+    }
+  }
+  SUBCASE("not a number") {
+    s.source.silence_dbfs = std::nan("");
+    CHECK(find_issue(be::validate_config(c), "stations[0].source.silence_dbfs"));
+    s.source.silence_dbfs = -50;
+    s.source.silence_s = std::nan("");
+    CHECK(find_issue(be::validate_config(c), "stations[0].source.silence_s"));
+    s.source.silence_s = 10;
+    s.source.return_s = std::nan("");
+    CHECK(find_issue(be::validate_config(c), "stations[0].source.return_s"));
+  }
+  SUBCASE("primary Icecast needs the Icecast input switched on") {
+    s.source.primary = be::StationSource::Icecast;
+    CHECK(be::validate_config(c).empty());
+    s.icecast_input.enabled = false;
+    expect_only_issue(c, "stations[0].source.primary",
+                      "Stacja „Radio Bounce”: źródło główne „Icecast” wymaga włączonego wejścia Icecast");
+  }
+  SUBCASE("failover needs the Icecast input switched on") {
+    s.source.failover = true;
+    CHECK(be::validate_config(c).empty());
+    s.icecast_input.enabled = false;
+    expect_only_issue(c, "stations[0].source.failover",
+                      "Stacja „Radio Bounce”: przełączanie awaryjne wymaga włączonego wejścia Icecast");
+  }
+  SUBCASE("failover needs an enabled AES67 input") {
+    s.source.failover = true;
+    s.inputs[0].enabled = false;
+    expect_only_issue(c, "stations[0].source.failover",
+                      "Stacja „Radio Bounce”: przełączanie awaryjne wymaga co najmniej jednego włączonego wejścia AES67");
+    s.inputs.clear();
+    expect_only_issue(c, "stations[0].source.failover",
+                      "Stacja „Radio Bounce”: przełączanie awaryjne wymaga co najmniej jednego włączonego wejścia AES67");
+  }
+}
+
+TEST_CASE("encoder config: Icecast input validation") {
+  auto c = sample_with_icecast();
+  CHECK_MESSAGE(be::validate_config(c).empty(), dump(be::validate_config(c)));
+  auto& ic = c.stations[0].icecast_input;
+  const std::string url_field = "stations[0].icecast_input.url";
+  const std::string label = "Stacja „Radio Bounce”, wejście Icecast: ";
+
+  SUBCASE("an enabled input needs a valid address") {
+    ic.url.clear();
+    expect_only_issue(c, url_field, label + "podaj adres strumienia (np. http://serwer:8000/radio.mp3)");
+    ic.url = "https://icecast.example.com/radio";
+    expect_only_issue(c, url_field, label + "HTTPS nie jest obsługiwane");
+    ic.url = "ftp://h/m";
+    expect_only_issue(c, url_field, label + "adres musi zaczynać się od „http://”");
+    ic.url = "http://h:0/m";
+    expect_only_issue(c, url_field, label + "port w adresie musi być w zakresie 1–65535");
+    ic.url = "http:///m";
+    expect_only_issue(c, url_field, label + "w adresie brakuje nazwy serwera");
+  }
+  SUBCASE("a disabled input may be left half filled in") {
+    ic.enabled = false;
+    ic.url = "https://x";
+    CHECK(be::validate_config(c).empty());
+    ic.url.clear();
+    CHECK(be::validate_config(c).empty());
+  }
+  SUBCASE("the address is at most 1024 bytes, also when disabled") {
+    ic.url = "http://h/" + std::string(1024 - 9, 'a');
+    CHECK(ic.url.size() == 1024);
+    CHECK(be::validate_config(c).empty());
+    ic.url += "a";
+    expect_only_issue(c, url_field, label + "adres może mieć najwyżej 1024 bajty");
+    ic.enabled = false;
+    expect_only_issue(c, url_field, label + "adres może mieć najwyżej 1024 bajty");
+  }
+  SUBCASE("user and password are at most 255 bytes") {
+    ic.user = std::string(255, 'u');
+    ic.password = std::string(255, 'p');
+    CHECK(be::validate_config(c).empty());
+    ic.user += "u";
+    expect_only_issue(c, "stations[0].icecast_input.user", label + "użytkownik może mieć najwyżej 255 bajtów");
+    ic.user = "listener";
+    ic.password += "p";
+    expect_only_issue(c, "stations[0].icecast_input.password", label + "hasło może mieć najwyżej 255 bajtów");
+  }
+  SUBCASE("the user may not hold a colon (Basic authentication)") {
+    ic.user = "a:b";
+    expect_only_issue(c, "stations[0].icecast_input.user", label + "użytkownik nie może zawierać znaku „:” ani znaków sterujących");
+  }
+  SUBCASE("gain range") {
+    for (double ok : {-60.0, 0.0, 12.0}) {
+      ic.gain_db = ok;
+      CHECK(be::validate_config(c).empty());
+    }
+    for (double bad : {-60.5, 12.5}) {
+      ic.gain_db = bad;
+      expect_only_issue(c, "stations[0].icecast_input.gain_db", label + "gain musi być w zakresie −60…+12 dB");
+    }
+  }
+  SUBCASE("delay range") {
+    for (double ok : {0.0, 30.0, 60.0}) {
+      ic.delay_s = ok;
+      CHECK(be::validate_config(c).empty());
+    }
+    for (double bad : {-0.1, 60.5}) {
+      ic.delay_s = bad;
+      expect_only_issue(c, "stations[0].icecast_input.delay_s", label + "opóźnienie musi być w zakresie 0–60 s");
+    }
+    ic.delay_s = std::nan("");
+    CHECK(find_issue(be::validate_config(c), "stations[0].icecast_input.delay_s"));
+  }
+  SUBCASE("the password may be empty (a public stream)") {
+    ic.password.clear();
+    ic.user.clear();
+    CHECK(be::validate_config(c).empty());
+  }
+}
+
+TEST_CASE("encoder config: parse_icecast_url") {
+  std::string err;
+  auto u = be::parse_icecast_url("http://h/m", &err);
+  REQUIRE_MESSAGE(u, err);
+  CHECK(u->host == "h");
+  CHECK(u->port == 80);
+  CHECK(u->path == "/m");
+
+  u = be::parse_icecast_url("http://h:8000/m", &err);
+  REQUIRE_MESSAGE(u, err);
+  CHECK(u->host == "h");
+  CHECK(u->port == 8000);
+  CHECK(u->path == "/m");
+
+  u = be::parse_icecast_url("HTTP://H:8000", &err);  // the scheme in any case; the path defaults to "/"
+  REQUIRE_MESSAGE(u, err);
+  CHECK(u->host == "H");
+  CHECK(u->port == 8000);
+  CHECK(u->path == "/");
+
+  u = be::parse_icecast_url("http://192.168.1.5:65535/a/b.mp3?x=1&y=2", &err);
+  REQUIRE_MESSAGE(u, err);
+  CHECK(u->host == "192.168.1.5");
+  CHECK(u->port == 65535);
+  CHECK(u->path == "/a/b.mp3?x=1&y=2");
+
+  u = be::parse_icecast_url("http://h:1/", &err);
+  REQUIRE_MESSAGE(u, err);
+  CHECK(u->port == 1);
+  CHECK(u->path == "/");
+
+  u = be::parse_icecast_url("http://h?x=1", &err);  // a query without a path
+  REQUIRE_MESSAGE(u, err);
+  CHECK(u->path == "/?x=1");
+
+  CHECK(be::parse_icecast_url("http://h/m", nullptr));  // no error text wanted
+
+  struct Bad {
+    const char* url;
+    const char* message;
+  };
+  const Bad bad[] = {
+      {"https://h/m", "HTTPS nie jest obsługiwane"},
+      {"HTTPS://h/m", "HTTPS nie jest obsługiwane"},
+      {"ftp://h/m", "adres musi zaczynać się od „http://”"},
+      {"h/m", "adres musi zaczynać się od „http://”"},
+      {"", "podaj adres strumienia (np. http://serwer:8000/radio.mp3)"},
+      {"http://h:0/m", "port w adresie musi być w zakresie 1–65535"},
+      {"http://h:65536/m", "port w adresie musi być w zakresie 1–65535"},
+      {"http://h:80a/m", "port w adresie musi być w zakresie 1–65535"},
+      {"http://h:/m", "port w adresie musi być w zakresie 1–65535"},
+      {"http://h:-1/m", "port w adresie musi być w zakresie 1–65535"},
+      {"http://h:999999999999999999999/m", "port w adresie musi być w zakresie 1–65535"},
+      {"http:///m", "w adresie brakuje nazwy serwera"},
+      {"http://:8000/m", "w adresie brakuje nazwy serwera"},
+      {"http://", "w adresie brakuje nazwy serwera"},
+      {"http://ho st/m", "adres nie może zawierać spacji ani znaków sterujących"},
+      {"http://h/a b", "adres nie może zawierać spacji ani znaków sterujących"},
+      {"http://h/a\tb", "adres nie może zawierać spacji ani znaków sterujących"},
+      {" http://h/m", "adres nie może zawierać spacji ani znaków sterujących"},
+      {"http://h/m\n", "adres nie może zawierać spacji ani znaków sterujących"},
+      {"http://us:pw@h/m", "nieprawidłowa nazwa serwera w adresie (litery, cyfry, „.”, „-” i „_”; login i hasło wpisz w osobnych polach)"},
+      {"http://[::1]:8000/m", "nieprawidłowa nazwa serwera w adresie (litery, cyfry, „.”, „-” i „_”; login i hasło wpisz w osobnych polach)"},
+      {"http://zażółć/m", "nieprawidłowa nazwa serwera w adresie (litery, cyfry, „.”, „-” i „_”; login i hasło wpisz w osobnych polach)"},
+  };
+  for (const auto& b : bad) {
+    err.clear();
+    CHECK_MESSAGE(!be::parse_icecast_url(b.url, &err), b.url);
+    CHECK_MESSAGE(err == std::string(b.message), b.url);
+  }
+  CHECK_FALSE(be::parse_icecast_url("https://h", nullptr));  // nullptr is fine on failure too
+}
+
+TEST_CASE("encoder config: normalize rounds the Icecast input gain and delay") {
+  auto c = sample_with_icecast();
+  auto& ic = c.stations[0].icecast_input;
+  ic.gain_db = -3.3;
+  ic.delay_s = 1.26;
+  be::normalize_config(c);
+  CHECK(ic.gain_db == -3.5);
+  CHECK(ic.delay_s == 1.3);
+  ic.gain_db = 4.8;
+  ic.delay_s = 2.3;
+  be::normalize_config(c);
+  CHECK(ic.gain_db == 5.0);
+  CHECK(ic.delay_s == 2.3);
+  CHECK(be::validate_config(c).empty());
+}
+
+TEST_CASE("encoder config: the Icecast input password is masked and merged by server") {
+  const auto stored = sample_with_icecast();  // http://icecast.example.com:8000/radio.mp3, "tajne-ic"
+
+  // mask_passwords empties it, the rest stays
+  const auto masked = be::mask_passwords(stored);
+  CHECK(masked.stations[0].icecast_input.password.empty());
+  CHECK(masked.stations[0].icecast_input.url == stored.stations[0].icecast_input.url);
+  CHECK(masked.stations[0].icecast_input.user == "listener");
+
+  auto merge = [&](auto change) {
+    auto next = stored;
+    next.stations[0].icecast_input.password.clear();
+    change(next.stations[0].icecast_input);
+    be::merge_passwords(next, stored);
+    return next.stations[0].icecast_input.password;
+  };
+  CHECK(merge([](be::IcecastInputConfig&) {}) == "tajne-ic");  // same server: keep
+  CHECK(merge([](be::IcecastInputConfig& ic) { ic.url = "http://ICECAST.example.com:8000/other"; }) == "tajne-ic");  // host in any case, other path
+  CHECK(merge([](be::IcecastInputConfig& ic) { ic.user = "someone"; ic.gain_db = 3; }) == "tajne-ic");
+  CHECK(merge([](be::IcecastInputConfig& ic) { ic.url = "http://icecast.example.com:8001/radio.mp3"; }).empty());  // other port
+  CHECK(merge([](be::IcecastInputConfig& ic) { ic.url = "http://icecast.example.com/radio.mp3"; }).empty());       // port 80
+  CHECK(merge([](be::IcecastInputConfig& ic) { ic.url = "http://other.example.com:8000/radio.mp3"; }).empty());   // other host
+  CHECK(merge([](be::IcecastInputConfig& ic) { ic.url = "https://icecast.example.com:8000/x"; }).empty());        // not parsable
+  CHECK(merge([](be::IcecastInputConfig& ic) { ic.url.clear(); }).empty());
+
+  // a password sent is kept as it is, also for another server
+  auto next = stored;
+  next.stations[0].icecast_input.password = "nowe";
+  next.stations[0].icecast_input.url = "http://other.example.com:9000/x";
+  be::merge_passwords(next, stored);
+  CHECK(next.stations[0].icecast_input.password == "nowe");
+
+  // matched by station id, never by position: a new station and a swapped one get nothing
+  auto fresh = stored;
+  fresh.stations[0].id = "s9";
+  fresh.stations[0].icecast_input.password.clear();
+  be::merge_passwords(fresh, stored);
+  CHECK(fresh.stations[0].icecast_input.password.empty());
+  auto unnamed = stored;
+  unnamed.stations[0].id.clear();
+  unnamed.stations[0].icecast_input.password.clear();
+  be::merge_passwords(unnamed, stored);
+  CHECK(unnamed.stations[0].icecast_input.password.empty());
+
+  // through the API form: a panel that got the masked form sends the password empty and keeps it
+  std::string err;
+  auto from_panel = be::config_from_json(be::config_to_api_json(stored), &err);
+  REQUIRE_MESSAGE(from_panel, err);
+  be::merge_passwords(*from_panel, stored);
+  CHECK(from_panel->stations[0].icecast_input.password == "tajne-ic");
 }
 
 #endif  // BAM_WITH_CODECS
