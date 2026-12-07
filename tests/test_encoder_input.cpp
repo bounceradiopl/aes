@@ -7,6 +7,7 @@
 #ifdef BAM_WITH_CODECS
 
 #include <lame.h>
+#include <ogg/ogg.h>
 
 #include <algorithm>
 #include <cmath>
@@ -17,6 +18,7 @@
 
 #include "bam/encoder/audio_encoder.hpp"
 #include "bam/platform/dynlib.hpp"
+#include "../encoder/src/codec_impl.hpp"
 #include "../encoder/src/stream_decoder.hpp"
 
 namespace be = bam::encoder;
@@ -43,12 +45,12 @@ std::vector<float> sine_stereo(uint32_t rate, double seconds, double freq = 1000
   return f;
 }
 
-std::vector<uint8_t> encode_stream(be::Codec codec, uint32_t kbps, uint32_t rate, double seconds) {
+std::vector<uint8_t> encode_stream(be::Codec codec, uint32_t kbps, uint32_t rate, double seconds, double amplitude = 0.5) {
   auto enc = be::make_encoder(codec);
   REQUIRE(enc);
   std::string err;
   REQUIRE_MESSAGE(enc->open({codec, kbps, rate, 2}, &err), err);
-  const std::vector<float> pcm = sine_stereo(rate, seconds);
+  const std::vector<float> pcm = sine_stereo(rate, seconds, 1000.0, amplitude);
   std::vector<uint8_t> out;
   const size_t frames = pcm.size() / 2;
   size_t pos = 0;
@@ -121,6 +123,7 @@ Decoded decode_in_pieces(be::StreamFormat fmt, const std::vector<uint8_t>& bytes
     for (size_t pos = 0; pos < data.size() && d.ok; pos += piece) {
       const size_t n = std::min(piece, data.size() - pos);
       d.ok = dec->feed(std::span<const uint8_t>(data.data() + pos, n), d.pcm, &d.error);
+      while (d.ok && dec->pending()) d.ok = dec->feed({}, d.pcm, &d.error);  // the cap per call
     }
   };
   if (prefix) feed_all(*prefix);
@@ -248,8 +251,10 @@ TEST_CASE("encoder input: info() is final from the first decoded frame on") {
     auto dec = be::make_stream_decoder(it.fmt, &err);
     REQUIRE_MESSAGE(dec, err);
     std::vector<float> out;
-    for (size_t pos = 0; pos < bytes.size() && out.empty(); pos += 100)
+    for (size_t pos = 0; pos < bytes.size() && out.empty(); pos += 100) {
       REQUIRE(dec->feed(std::span<const uint8_t>(bytes.data() + pos, std::min<size_t>(100, bytes.size() - pos)), out, &err));
+      while (dec->pending()) REQUIRE(dec->feed({}, out, &err));
+    }
     REQUIRE_FALSE(out.empty());
     const be::DecodedInfo first = dec->info();
     CHECK(first.sample_rate == it.rate);
@@ -340,7 +345,9 @@ TEST_CASE("encoder input: random noise and damaged streams never crash a decoder
       std::vector<uint8_t> noise(1000);
       for (int i = 0; i < 200; ++i) {
         for (auto& b : noise) b = uint8_t(next());
-        if (!dec->feed(noise, out, &err)) break;
+        bool ok = dec->feed(noise, out, &err);
+        while (ok && dec->pending()) ok = dec->feed({}, out, &err);
+        if (!ok) break;
       }
     }
     {  // a good stream with a byte flipped at 30, 50 and 70 % (an Ogg page with a bad checksum is
@@ -364,7 +371,10 @@ TEST_CASE("encoder input: a stream of nothing but junk ends with an error, not a
     const std::vector<uint8_t> junk(4096, 0x55);
     std::vector<float> out;
     bool failed = false;
-    for (int i = 0; i < 1024 && !failed; ++i) failed = !dec->feed(junk, out, &err);  // up to 4 MiB
+    for (int i = 0; i < 1024 && !failed; ++i) {
+      failed = !dec->feed(junk, out, &err);  // up to 4 MiB
+      while (!failed && dec->pending()) failed = !dec->feed({}, out, &err);
+    }
     CHECK(failed);
     CHECK_FALSE(err.empty());
     CHECK(out.empty());
@@ -499,6 +509,254 @@ TEST_CASE("encoder input: format names and unsupported decoders") {
   err.clear();
   CHECK_FALSE(be::make_stream_decoder(SF::Unknown, &err));
   CHECK_FALSE(err.empty());
+}
+
+namespace {
+
+uint8_t crc8(const std::vector<uint8_t>& d) {
+  uint8_t c = 0;
+  for (uint8_t b : d) {
+    c ^= b;
+    for (int i = 0; i < 8; ++i) c = uint8_t((c & 0x80) ? (c << 1) ^ 0x07 : c << 1);
+  }
+  return c;
+}
+
+uint16_t crc16(const std::vector<uint8_t>& d) {
+  uint16_t c = 0;
+  for (uint8_t b : d) {
+    c = uint16_t(c ^ (b << 8));
+    for (int i = 0; i < 8; ++i) c = uint16_t((c & 0x8000) ? (c << 1) ^ 0x8005 : c << 1);
+  }
+  return c;
+}
+
+// One FLAC frame of 65535 stereo samples of digital silence, 16 bytes (two constant subframes).
+std::vector<uint8_t> tiny_flac_frame(uint32_t number) {
+  std::vector<uint8_t> f = {0xFF, 0xF8, 0x7A, 0x18};  // fixed block size, 16-bit block size field, 48 kHz, 2 ch, 16 bit
+  if (number < 0x80) {
+    f.push_back(uint8_t(number));
+  } else if (number < 0x800) {
+    f.push_back(uint8_t(0xC0 | (number >> 6)));
+    f.push_back(uint8_t(0x80 | (number & 0x3F)));
+  } else {
+    f.push_back(uint8_t(0xE0 | (number >> 12)));
+    f.push_back(uint8_t(0x80 | ((number >> 6) & 0x3F)));
+    f.push_back(uint8_t(0x80 | (number & 0x3F)));
+  }
+  f.push_back(0xFF);  // block size - 1 = 65534
+  f.push_back(0xFE);
+  f.push_back(crc8(f));
+  f.insert(f.end(), {0x00, 0x00, 0x00, 0x00, 0x00, 0x00});  // subframe header + 16-bit value, twice
+  const uint16_t c = crc16(f);
+  f.push_back(uint8_t(c >> 8));
+  f.push_back(uint8_t(c & 0xFF));
+  return f;
+}
+
+// An Ogg FLAC stream (48 kHz stereo, block size 65535) of `frames` tiny frames, in whole pages.
+std::vector<uint8_t> hostile_flac_stream(uint32_t frames, uint16_t max_blocksize = 0xFFFF) {
+  std::vector<uint8_t> header = {0x7F, 'F', 'L', 'A', 'C', 1, 0, 0, 0, 'f', 'L', 'a', 'C', 0x80, 0, 0, 34};
+  header.insert(header.end(), {uint8_t(max_blocksize >> 8), uint8_t(max_blocksize & 0xFF)});  // min block size
+  header.insert(header.end(), {uint8_t(max_blocksize >> 8), uint8_t(max_blocksize & 0xFF)});  // max block size
+  header.insert(header.end(), {0, 0, 0, 0, 0, 0});                                            // frame sizes unknown
+  const uint64_t packed = uint64_t(48000) << 44 | uint64_t(1) << 41 | uint64_t(15) << 36;     // rate, channels-1, bits-1
+  for (int i = 7; i >= 0; --i) header.push_back(uint8_t(packed >> (8 * i)));
+  header.insert(header.end(), 16, 0);  // MD5
+
+  ogg_stream_state os;
+  ogg_stream_init(&os, 4242);
+  std::vector<uint8_t> out;
+  auto take_pages = [&](bool flush) {
+    ogg_page og;
+    while ((flush ? ogg_stream_flush(&os, &og) : ogg_stream_pageout(&os, &og)) > 0) {
+      out.insert(out.end(), og.header, og.header + og.header_len);
+      out.insert(out.end(), og.body, og.body + og.body_len);
+    }
+  };
+  auto put = [&](std::vector<uint8_t>& data, bool bos, long long packetno) {
+    ogg_packet op{};
+    op.packet = data.data();
+    op.bytes = long(data.size());
+    op.b_o_s = bos;
+    op.granulepos = 0;
+    op.packetno = packetno;
+    ogg_stream_packetin(&os, &op);
+  };
+  put(header, true, 0);
+  take_pages(true);
+  for (uint32_t i = 0; i < frames; ++i) {
+    auto frame = tiny_flac_frame(i);
+    put(frame, false, i + 1);
+    take_pages(false);
+  }
+  take_pages(true);
+  ogg_stream_clear(&os);
+  return out;
+}
+
+// Feeds `bytes` in `piece`-sized steps and drains each step through pending(); returns the
+// per-call maxima and totals.
+struct Drained {
+  size_t total_frames = 0, max_frames_per_call = 0, calls = 0;
+  bool saw_pending = false, ok = true, pending_at_end = false;
+  std::string error;
+};
+Drained drain(be::StreamDecoder& dec, const std::vector<uint8_t>& bytes, size_t piece) {
+  Drained r;
+  std::vector<float> out;
+  auto take = [&] {
+    r.max_frames_per_call = std::max(r.max_frames_per_call, out.size() / 2);
+    r.total_frames += out.size() / 2;
+    ++r.calls;
+    out.clear();  // memory stays bounded by one call's output
+  };
+  for (size_t pos = 0; pos < bytes.size() && r.ok; pos += piece) {
+    const size_t n = std::min(piece, bytes.size() - pos);
+    r.ok = dec.feed(std::span<const uint8_t>(bytes.data() + pos, n), out, &r.error);
+    take();
+    while (r.ok && dec.pending()) {
+      r.saw_pending = true;
+      r.ok = dec.feed({}, out, &r.error);
+      take();
+    }
+  }
+  r.pending_at_end = dec.pending();
+  return r;
+}
+
+}  // namespace
+
+TEST_CASE("encoder input: hostile FLAC (tiny frames of 65535 samples) is decoded under the per-call cap") {
+  const uint32_t kFrames = 150;
+  const auto bytes = hostile_flac_stream(kFrames);
+  REQUIRE(bytes.size() < 4000 + kFrames * 20);  // a few KB hold ~10 million samples
+  std::string err;
+  for (size_t piece : {size_t(4096), size_t(333)}) {
+    CAPTURE(piece);
+    auto dec = be::make_stream_decoder(be::StreamFormat::OggFlac, &err);
+    REQUIRE(dec);
+    const Drained d = drain(*dec, bytes, piece);
+    REQUIRE_MESSAGE(d.ok, d.error);
+    CHECK(d.saw_pending);
+    CHECK_FALSE(d.pending_at_end);
+    CHECK(d.max_frames_per_call <= be::detail::kMaxFeedFrames);
+    CHECK(d.total_frames == size_t(kFrames) * 65535);
+    CHECK(dec->info().sample_rate == 48000);
+  }
+}
+
+TEST_CASE("encoder input: FLAC frames that do not fit STREAMINFO are dropped") {
+  // STREAMINFO promises blocks of at most 4608 samples: every 65535-sample frame is hostile
+  const auto bytes = hostile_flac_stream(20, 4608);
+  std::string err;
+  auto dec = be::make_stream_decoder(be::StreamFormat::OggFlac, &err);
+  REQUIRE(dec);
+  const Drained d = drain(*dec, bytes, 4096);
+  CHECK(d.ok);
+  CHECK(d.total_frames == 0);
+}
+
+TEST_CASE("encoder input: ADTS silence (many samples per byte) is decoded under the per-call cap") {
+  SKIP_UNLESS_AVAILABLE(be::Codec::HeAacV2);
+  // fdk-aac decodes nothing from frames without elements, so the densest input is the smallest
+  // legitimate stream: HE-AACv2 32 kb/s silence, ~85 bytes for 2048 stereo samples. 60 s.
+  const auto bytes = encode_stream(be::Codec::HeAacV2, 32, 44100, 60.0, 0.0);
+  std::string err;
+  size_t reference = 0;
+  for (size_t piece : {size_t(60000), size_t(7000)}) {
+    CAPTURE(piece);
+    auto dec = be::make_stream_decoder(be::StreamFormat::AacAdts, &err);
+    REQUIRE_MESSAGE(dec, err);
+    const Drained d = drain(*dec, bytes, piece);
+    REQUIRE_MESSAGE(d.ok, d.error);
+    CHECK(d.max_frames_per_call <= be::detail::kMaxFeedFrames);
+    CHECK_FALSE(d.pending_at_end);
+    CHECK(d.saw_pending);  // 60000 bytes decode to ~1.4 million samples
+    CHECK(d.total_frames >= size_t(44100 * 58.0));
+    if (piece == 60000) reference = d.total_frames;
+    else CHECK(d.total_frames == reference);
+  }
+}
+
+TEST_CASE("encoder input: a decoder that is never drained fails instead of growing") {
+  const be::StreamFormat formats[] = {be::StreamFormat::Mp3, be::StreamFormat::AacAdts, be::StreamFormat::OggFlac};
+  for (auto fmt : formats) {
+    CAPTURE(be::stream_format_name(fmt));
+    std::string err;
+    auto dec = be::make_stream_decoder(fmt, &err);
+    if (!dec) continue;
+    const std::vector<uint8_t> big(1024 * 1024 + 1, 0x55);
+    std::vector<float> out;
+    CHECK_FALSE(dec->feed(big, out, &err));
+    CHECK_FALSE(err.empty());
+    CHECK_FALSE(dec->pending());
+  }
+  // the queue of a decoder with a backlog counts too: hostile FLAC pages without draining
+  const auto bytes = hostile_flac_stream(150);
+  std::string err;
+  auto dec = be::make_stream_decoder(be::StreamFormat::OggFlac, &err);
+  REQUIRE(dec);
+  std::vector<float> out;
+  for (int round = 0; round < 400; ++round) {
+    out.clear();
+    if (!dec->feed(std::span<const uint8_t>(bytes.data(), std::min<size_t>(bytes.size(), 4096)), out, &err)) break;
+    CHECK(out.size() <= be::detail::kMaxFeedFrames * 2);
+  }
+  CHECK_FALSE(err.empty());  // 400 x 4 KiB queued without a drain: over 1 MiB
+}
+
+TEST_CASE("encoder input: an ID3 tag split into tiny pieces is skipped as a whole") {
+  SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
+  // the tag body looks like MP3 frames: skipping it byte by byte would decode them
+  std::vector<uint8_t> tag = {'I', 'D', '3', 4, 0, 0, 0, 0, 0x0D, 0x22};  // 2 * 417 = 834 bytes of body
+  for (int i = 0; i < 2; ++i) {
+    auto f = mp3_frame_head();
+    tag.insert(tag.end(), f.begin(), f.end());
+  }
+  const auto stream = encode_stream(be::Codec::Mp3, 128, 44100, 1.0);
+  const auto bytes = concat({tag, stream});
+  const Decoded one = decode_in_pieces(be::StreamFormat::Mp3, bytes, 100000);
+  const Decoded tiny = decode_in_pieces(be::StreamFormat::Mp3, bytes, 1);
+  REQUIRE(one.ok);
+  REQUIRE(tiny.ok);
+  CHECK(!one.pcm.empty());
+  CHECK(tiny.pcm.size() == one.pcm.size());
+}
+
+TEST_CASE("encoder input: a library without decoder functions still encodes, its decoder is unavailable") {
+  const std::string mp3_dir = std::string(BAM_MP3LAME_PATH).substr(0, std::string(BAM_MP3LAME_PATH).find_last_of("/\\"));
+  const std::string fdk_dir = std::string(BAM_FDKAAC_PATH).substr(0, std::string(BAM_FDKAAC_PATH).find_last_of("/\\"));
+  std::string err;
+  if (auto lame = be::detail::load_lame_without_decoder({mp3_dir})) {
+    CHECK_FALSE(be::detail::make_lame_decoder(lame, &err));
+    CHECK(err.find("nie zawiera dekodera") != std::string::npos);
+    auto enc = be::detail::make_lame_encoder(lame);
+    REQUIRE(enc);
+    REQUIRE(enc->open({be::Codec::Mp3, 128, 44100, 2}, &err));
+    const auto pcm = sine_stereo(44100, 0.5);
+    std::vector<uint8_t> out;
+    enc->encode(pcm.data(), pcm.size() / 2, out);
+    enc->flush(out);
+    CHECK(out.size() > 1000);
+  } else {
+    MESSAGE("libmp3lame missing, MP3 part skipped");
+  }
+  if (auto fdk = be::detail::load_fdk_without_decoder({fdk_dir})) {
+    err.clear();
+    CHECK_FALSE(be::detail::make_fdk_decoder(fdk, &err));
+    CHECK(err.find("nie zawiera dekodera") != std::string::npos);
+    auto enc = be::detail::make_fdk_encoder(be::Codec::AacLc, fdk);
+    REQUIRE(enc);
+    REQUIRE(enc->open({be::Codec::AacLc, 128, 48000, 2}, &err));
+    const auto pcm = sine_stereo(48000, 0.5);
+    std::vector<uint8_t> out;
+    enc->encode(pcm.data(), pcm.size() / 2, out);
+    enc->flush(out);
+    CHECK(out.size() > 500);
+  } else {
+    MESSAGE("libfdk-aac missing, AAC part skipped");
+  }
 }
 
 #endif  // BAM_WITH_CODECS

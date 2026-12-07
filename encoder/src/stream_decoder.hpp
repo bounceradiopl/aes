@@ -37,8 +37,19 @@ class StreamDecoder {
   // Feeds compressed bytes (any piece size); appends the decoded interleaved stereo float to
   // `out` (mono duplicated, more than two channels: the first two). Bytes that do not form a
   // frame yet are kept for the next call; damaged parts are skipped. false + Polish *error
-  // on an unrecoverable stream error (also after a long stretch without a single frame).
+  // on an unrecoverable stream error (also after a long stretch without a single frame, and
+  // when more than 1 MiB of input is queued undecoded).
+  //
+  // One call appends at most 65 536 stereo frames (131 072 floats): tiny hostile frames can
+  // decode to megabytes. What is not decoded yet stays queued inside the decoder. While
+  // pending() is true the caller loops feed({}, out, error) (an empty span) to decode the
+  // queue under the same cap, e.g.
+  //     ok = dec.feed(bytes, out, &err);
+  //     while (ok && dec.pending()) ok = dec.feed({}, out, &err);
   virtual bool feed(std::span<const uint8_t> bytes, std::vector<float>& out, std::string* error) = 0;
+  // True when more output may be decoded from the bytes already queued, without new input.
+  // It can be true once without any output following (then feed({}) clears it).
+  virtual bool pending() const = 0;
   virtual DecodedInfo info() const = 0;  // valid after the first decoded frame
 };
 

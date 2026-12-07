@@ -154,12 +154,40 @@ class LameDecoder final : public StreamDecoder {
 
   bool feed(std::span<const uint8_t> bytes, std::vector<float>& out, std::string* error) override {
     if (!failed_.empty()) return fail(error);
+    limiter_.begin(out);
+    const bool ok = feed_limited(bytes, out);
+    limiter_.end(out);
+    return ok ? true : fail(error);
+  }
+
+  bool pending() const override { return failed_.empty() && (more_ || limiter_.has_spill()); }
+
+  DecodedInfo info() const override { return info_; }
+
+ private:
+  bool fail(std::string* error) {
+    if (error) *error = failed_;
+    buffer_.clear();
+    more_ = false;
+    return false;
+  }
+
+  bool feed_limited(std::span<const uint8_t> bytes, std::vector<float>& out) {
+    if (buffer_.size() + bytes.size() > kMaxQueuedInput) {
+      failed_ = "bufor wejściowy dekodera MP3 jest przepełniony";
+      return false;
+    }
     buffer_.insert(buffer_.end(), bytes.begin(), bytes.end());
     size_t pos = 0;
-    bool decoded_any = false;
+    more_ = false;
     while (pos + 4 <= buffer_.size()) {
+      if (limiter_.full(out)) {
+        more_ = true;
+        break;
+      }
       const uint8_t* p = buffer_.data() + pos;
       const size_t avail = buffer_.size() - pos;
+      if (avail < 10 && std::memcmp(p, "ID3", std::min<size_t>(avail, 3)) == 0) break;  // a tag header, wait
       if (const size_t tag = id3_length(p, avail)) {
         if (tag > avail) break;  // wait for the rest of the tag
         pos += tag;
@@ -175,25 +203,13 @@ class LameDecoder final : public StreamDecoder {
         ++pos;  // not a real frame
         continue;
       }
-      decoded_any |= decode_frame(p, len, out);
+      decode_frame(p, len, out);
       pos += len;
     }
     buffer_.erase(buffer_.begin(), buffer_.begin() + std::ptrdiff_t(pos));
-    since_output_ = decoded_any ? 0 : since_output_ + bytes.size();
-    if (since_output_ > kDecoderJunkLimit || !failed_.empty()) {
-      if (failed_.empty()) failed_ = "w strumieniu MP3 nie ma rozpoznawalnych ramek";
-      return fail(error);
-    }
-    return true;
-  }
-
-  DecodedInfo info() const override { return info_; }
-
- private:
-  bool fail(std::string* error) {
-    if (error) *error = failed_;
-    buffer_.clear();
-    return false;
+    since_output_ = limiter_.produced(out) ? 0 : since_output_ + bytes.size();
+    if (since_output_ > kDecoderJunkLimit && failed_.empty()) failed_ = "w strumieniu MP3 nie ma rozpoznawalnych ramek";
+    return failed_.empty();
   }
 
   bool create() {
@@ -248,6 +264,8 @@ class LameDecoder final : public StreamDecoder {
   hip_t hip_ = nullptr;
   mp3data_struct data_{};
   short left_[2304] = {}, right_[2304] = {};
+  FeedLimiter limiter_;
+  bool more_ = false;
   std::vector<unsigned char> buffer_;  // input not yet used
   std::vector<unsigned char> frame_;
   DecodedInfo info_;
@@ -297,6 +315,12 @@ std::shared_ptr<const LameApi> load_lame(const std::vector<std::string>& dirs) {
 
 std::unique_ptr<AudioEncoder> make_lame_encoder(std::shared_ptr<const LameApi> api) {
   return std::make_unique<LameEncoder>(std::move(api));
+}
+
+std::shared_ptr<const LameApi> load_lame_without_decoder(const std::vector<std::string>& dirs) {
+  auto api = std::const_pointer_cast<LameApi>(load_lame(dirs));
+  if (api) api->hip_init = nullptr, api->hip_decode = nullptr, api->hip_exit = nullptr;
+  return api;
 }
 
 std::unique_ptr<StreamDecoder> make_lame_decoder(std::shared_ptr<const LameApi> api, std::string* error) {

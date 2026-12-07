@@ -149,37 +149,68 @@ class OggFlacDecoder final : public StreamDecoder {
 
   bool feed(std::span<const uint8_t> bytes, std::vector<float>& out, std::string* error) override {
     if (!failed_.empty()) return fail(error);
-    if (bytes.empty()) return true;
+    limiter_.begin(out);
     out_ = &out;
-    frames_before_ = decoded_frames_;
-    char* buf = ogg_sync_buffer(&sync_, long(bytes.size()));
-    if (!buf) {
-      failed_ = "brak pamięci na dekodowanie strumienia FLAC";
-      return fail(error);
-    }
-    std::memcpy(buf, bytes.data(), bytes.size());
-    ogg_sync_wrote(&sync_, long(bytes.size()));
-    ogg_page page;
-    for (;;) {
-      const int r = ogg_sync_pageout(&sync_, &page);
-      if (r == 0) break;
-      if (r > 0) handle_page(page);  // r < 0: bytes were skipped to find the next page
-      if (!failed_.empty()) return fail(error);
-    }
-    since_output_ = decoded_frames_ != frames_before_ ? 0 : since_output_ + bytes.size();
-    if (since_output_ > kDecoderJunkLimit) {
-      failed_ = "w strumieniu Ogg nie ma rozpoznawalnych ramek FLAC";
-      return fail(error);
-    }
-    return true;
+    const bool ok = feed_limited(bytes, out);
+    limiter_.end(out);
+    return ok ? true : fail(error);
   }
+
+  bool pending() const override { return failed_.empty() && (more_ || limiter_.has_spill()); }
 
   DecodedInfo info() const override { return info_; }
 
  private:
-  bool fail(std::string* error) const {
+  bool fail(std::string* error) {
     if (error) *error = failed_;
+    more_ = false;
     return false;
+  }
+
+  // Decodes packets (those still queued in libogg first, then new pages) until the queues are
+  // empty or the cap is reached.
+  bool feed_limited(std::span<const uint8_t> bytes, std::vector<float>& out) {
+    const size_t queued = size_t(sync_.fill - sync_.returned);
+    if (queued + bytes.size() > kMaxQueuedInput) {
+      failed_ = "bufor wejściowy dekodera FLAC jest przepełniony";
+      return false;
+    }
+    if (!bytes.empty()) {
+      char* buf = ogg_sync_buffer(&sync_, long(bytes.size()));
+      if (!buf) {
+        failed_ = "brak pamięci na dekodowanie strumienia FLAC";
+        return false;
+      }
+      std::memcpy(buf, bytes.data(), bytes.size());
+      ogg_sync_wrote(&sync_, long(bytes.size()));
+    }
+    more_ = false;
+    for (;;) {
+      if (limiter_.full(out)) {
+        more_ = true;
+        break;
+      }
+      if (have_stream_) {
+        ogg_packet packet;
+        const int r = ogg_stream_packetout(&os_, &packet);
+        if (r != 0) {  // r < 0: a gap, the packet before it is lost, the next ones are fine
+          if (r > 0) handle_packet(packet);
+          if (!failed_.empty()) return false;
+          continue;
+        }
+      }
+      ogg_page page;
+      const int r = ogg_sync_pageout(&sync_, &page);
+      if (r == 0) break;
+      if (r > 0) handle_page(page);  // r < 0: bytes were skipped to find the next page
+      if (!failed_.empty()) return false;
+    }
+    since_output_ = limiter_.produced(out) ? 0 : since_output_ + bytes.size();
+    if (since_output_ > kDecoderJunkLimit) {
+      failed_ = "w strumieniu Ogg nie ma rozpoznawalnych ramek FLAC";
+      return false;
+    }
+    return true;
   }
 
   // ---- Ogg layer ----
@@ -204,15 +235,7 @@ class OggFlacDecoder final : public StreamDecoder {
     } else if (!have_stream_ || serial != serial_) {
       return;  // a page of a stream we are not following
     }
-    if (ogg_stream_pagein(&os_, &page) < 0) return;
-    ogg_packet packet;
-    for (;;) {
-      const int r = ogg_stream_packetout(&os_, &packet);
-      if (r == 0) break;
-      if (r < 0) continue;  // a gap: the packet before it is lost, the next ones are fine
-      handle_packet(packet);
-      if (!failed_.empty()) return;
-    }
+    ogg_stream_pagein(&os_, &page);  // its packets are taken by feed_limited()
   }
 
   void handle_packet(const ogg_packet& packet) {
@@ -307,23 +330,21 @@ class OggFlacDecoder final : public StreamDecoder {
                                                  const FLAC__int32* const buffer[], void* client) {
     auto* self = static_cast<OggFlacDecoder*>(client);
     const unsigned channels = frame->header.channels, bps = frame->header.bits_per_sample;
-    if (channels < 1 || bps < 4 || bps > 32) return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+    // a frame that does not match STREAMINFO is damaged or hostile: skipped
+    const unsigned max_block = self->max_blocksize_ ? self->max_blocksize_ : 65535;
+    if (channels < 1 || bps < 4 || bps > 32 || frame->header.blocksize > max_block ||
+        frame->header.sample_rate != self->info_.sample_rate || int(channels) != self->info_.channels)
+      return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
     const float scale = 1.0f / float(uint64_t(1) << (bps - 1));
     std::vector<float>& out = *self->out_;
-    out.reserve(out.size() + size_t(frame->header.blocksize) * 2);
     for (unsigned i = 0; i < frame->header.blocksize; ++i) {
       const float l = float(buffer[0][i]) * scale;
       out.push_back(l);
       out.push_back(channels > 1 ? float(buffer[1][i]) * scale : l);
     }
-    ++self->decoded_frames_;
-    self->info_.sample_rate = frame->header.sample_rate;
-    self->info_.channels = int(channels);
-    self->info_.codec = "FLAC";
     self->decoded_samples_ += frame->header.blocksize;
-    if (self->decoded_samples_ > 0)
-      self->info_.bitrate_kbps =
-          int(double(self->audio_bytes_) * 8.0 * double(frame->header.sample_rate) / double(self->decoded_samples_) / 1000.0);
+    self->info_.bitrate_kbps =
+        int(double(self->audio_bytes_) * 8.0 * double(frame->header.sample_rate) / double(self->decoded_samples_) / 1000.0);
     return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
   }
 
@@ -333,6 +354,7 @@ class OggFlacDecoder final : public StreamDecoder {
     self->info_.sample_rate = m->data.stream_info.sample_rate;
     self->info_.channels = int(m->data.stream_info.channels);
     self->info_.codec = "FLAC";
+    self->max_blocksize_ = m->data.stream_info.max_blocksize;
   }
 
   static void error_cb(const FLAC__StreamDecoder*, FLAC__StreamDecoderErrorStatus, void*) {}
@@ -348,7 +370,10 @@ class OggFlacDecoder final : public StreamDecoder {
   size_t queue_size_ = 0;
   std::vector<float>* out_ = nullptr;
   DecodedInfo info_;
-  uint64_t audio_bytes_ = 0, decoded_samples_ = 0, decoded_frames_ = 0, frames_before_ = 0;
+  FeedLimiter limiter_;
+  bool more_ = false;
+  unsigned max_blocksize_ = 0;  // from STREAMINFO
+  uint64_t audio_bytes_ = 0, decoded_samples_ = 0;
   size_t since_output_ = 0;
   std::string failed_;
 };

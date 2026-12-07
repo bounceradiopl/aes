@@ -199,60 +199,13 @@ class FdkDecoder final : public StreamDecoder {
 
   bool feed(std::span<const uint8_t> bytes, std::vector<float>& out, std::string* error) override {
     if (!failed_.empty()) return fail(error);
-    input_.assign(bytes.begin(), bytes.end());
-    size_t pos = 0;
-    bool decoded_any = false;
-    int errors = 0;
-    for (;;) {
-      const size_t before = pos;
-      if (pos < input_.size()) {
-        UCHAR* buf = input_.data() + pos;
-        const UINT size = UINT(input_.size() - pos);
-        UINT valid = size;
-        if (api_->dec_fill(dec_, &buf, &size, &valid) != AAC_DEC_OK) {
-          if (!reopen()) {
-            failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
-            return fail(error);
-          }
-          break;
-        }
-        pos += size - valid;
-      }
-      const AAC_DECODER_ERROR e = api_->dec_decode(dec_, pcm_.data(), INT(pcm_.size()), 0);
-      if (e == AAC_DEC_OK) {
-        errors = 0;
-        decoded_any |= take_frame(out);
-      } else if (e == AAC_DEC_NOT_ENOUGH_BITS) {
-        if (pos >= input_.size()) break;
-        if (pos == before && ++errors > 8) {  // the decoder takes no more input and wants more
-          if (!reopen()) {
-            failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
-            return fail(error);
-          }
-          break;
-        }
-      } else {
-        // sync lost, damaged frame or an unsupported one: the decoder skips it by itself
-        if (IS_INIT_ERROR(e) && !reopen()) {
-          failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
-          return fail(error);
-        }
-        if (++errors > 10000) {  // never loop for ever on a misbehaving library
-          if (!reopen()) {
-            failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
-            return fail(error);
-          }
-          break;
-        }
-      }
-    }
-    since_output_ = decoded_any ? 0 : since_output_ + bytes.size();
-    if (since_output_ > kDecoderJunkLimit) {
-      failed_ = "w strumieniu AAC nie ma rozpoznawalnych ramek ADTS";
-      return fail(error);
-    }
-    return true;
+    limiter_.begin(out);
+    const bool ok = feed_limited(bytes, out);
+    limiter_.end(out);
+    return ok ? true : fail(error);
   }
+
+  bool pending() const override { return failed_.empty() && (more_ || limiter_.has_spill()); }
 
   DecodedInfo info() const override { return info_; }
 
@@ -260,9 +213,80 @@ class FdkDecoder final : public StreamDecoder {
   static constexpr size_t kMaxFrame = 2048;  // samples per channel (HE-AAC with SBR)
   static constexpr size_t kMaxChannels = 8;
 
-  bool fail(std::string* error) const {
+  bool fail(std::string* error) {
     if (error) *error = failed_;
+    queue_.clear();
+    more_ = false;
     return false;
+  }
+
+  // Fill / DecodeFrame until the queue is taken and the decoder wants more, or the cap is reached.
+  bool feed_limited(std::span<const uint8_t> bytes, std::vector<float>& out) {
+    if (queue_.size() + bytes.size() > kMaxQueuedInput) {
+      failed_ = "bufor wejściowy dekodera AAC jest przepełniony";
+      return false;
+    }
+    queue_.insert(queue_.end(), bytes.begin(), bytes.end());
+    size_t pos = 0;
+    int errors = 0;
+    more_ = false;
+    for (;;) {
+      if (limiter_.full(out)) {
+        more_ = true;
+        break;
+      }
+      const size_t before = pos;
+      if (pos < queue_.size()) {
+        UCHAR* buf = queue_.data() + pos;
+        const UINT size = UINT(queue_.size() - pos);
+        UINT valid = size;
+        if (api_->dec_fill(dec_, &buf, &size, &valid) != AAC_DEC_OK) {
+          if (!reopen()) {
+            failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
+            return false;
+          }
+          pos = queue_.size();
+          break;
+        }
+        pos += size - valid;
+      }
+      const AAC_DECODER_ERROR e = api_->dec_decode(dec_, pcm_.data(), INT(pcm_.size()), 0);
+      if (e == AAC_DEC_OK) {
+        errors = 0;
+        take_frame(out);
+      } else if (e == AAC_DEC_NOT_ENOUGH_BITS) {
+        if (pos >= queue_.size()) break;
+        if (pos == before && ++errors > 8) {  // the decoder takes no more input and wants more
+          if (!reopen()) {
+            failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
+            return false;
+          }
+          pos = queue_.size();
+          break;
+        }
+      } else {
+        // sync lost, damaged frame or an unsupported one: the decoder skips it by itself
+        if (IS_INIT_ERROR(e) && !reopen()) {
+          failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
+          return false;
+        }
+        if (++errors > 10000) {  // never loop for ever on a misbehaving library
+          if (!reopen()) {
+            failed_ = "nie udało się odtworzyć dekodera AAC (fdk-aac)";
+            return false;
+          }
+          pos = queue_.size();
+          break;
+        }
+      }
+    }
+    queue_.erase(queue_.begin(), queue_.begin() + std::ptrdiff_t(pos));
+    since_output_ = limiter_.produced(out) ? 0 : since_output_ + bytes.size();
+    if (since_output_ > kDecoderJunkLimit) {
+      failed_ = "w strumieniu AAC nie ma rozpoznawalnych ramek ADTS";
+      return false;
+    }
+    return true;
   }
 
   void close() {
@@ -301,7 +325,9 @@ class FdkDecoder final : public StreamDecoder {
   std::shared_ptr<const FdkApi> api_;
   HANDLE_AACDECODER dec_ = nullptr;
   std::vector<INT_PCM> pcm_;
-  std::vector<uint8_t> input_;
+  FeedLimiter limiter_;
+  bool more_ = false;
+  std::vector<uint8_t> queue_;  // input not yet given to the decoder
   DecodedInfo info_;
   size_t since_output_ = 0;
   std::string failed_;
@@ -341,6 +367,14 @@ std::shared_ptr<const FdkApi> load_fdk(const std::vector<std::string>& dirs) {
 
 std::unique_ptr<AudioEncoder> make_fdk_encoder(Codec codec, std::shared_ptr<const FdkApi> api) {
   return std::make_unique<FdkEncoder>(codec, std::move(api));
+}
+
+std::shared_ptr<const FdkApi> load_fdk_without_decoder(const std::vector<std::string>& dirs) {
+  auto api = std::const_pointer_cast<FdkApi>(load_fdk(dirs));
+  if (api)
+    api->dec_open = nullptr, api->dec_fill = nullptr, api->dec_decode = nullptr, api->dec_info = nullptr,
+    api->dec_close = nullptr;
+  return api;
 }
 
 std::unique_ptr<StreamDecoder> make_fdk_decoder(std::shared_ptr<const FdkApi> api, std::string* error) {
