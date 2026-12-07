@@ -4,7 +4,8 @@
 // station thread takes 48 kHz audio at the media clock's pace. This FIFO sits between the two.
 // The producer resamples the decoded audio to 48 kHz with bam::DriftResampler; the consumer
 // measures the fill and trims the resampling ratio (bam::RateController, at most +-500 ppm) so
-// the fill stays at the target of 1 s. The buffer has no clock of its own: the consumer passes
+// the fill stays at the target of 1 s. The controller sees a slowly smoothed fill, so a server that
+// delivers in blocks does not make the ratio swing. The buffer has no clock of its own: the consumer passes
 // the time since its previous pull, so tests run in simulated time.
 //
 // Threading: one producer thread (push, reset) and one consumer thread (pull); stats() from
@@ -43,8 +44,8 @@ class IcecastInputBuffer {
 
   // Consumer: fills `frames` 48 kHz stereo frames. Returns false and writes silence while
   // starved: before the buffer has filled to the target for the first time (or again after a
-  // run-dry) it stays silent; then it plays with a 5 ms fade in, from the newest 1 s (audio
-  // above the target is discarded at that moment, not counted as an overflow). When the buffer runs dry in
+  // run-dry) it stays silent; then it plays with a 5 ms fade in. When more than 1.5 s is queued
+  // then (a burst), the oldest audio is discarded down to the target first (not an overflow). When the buffer runs dry in
   // the middle of a pull, the audio that is left fades out over 5 ms, the rest of `out` is
   // silence, and the call returns false. dt_seconds: time since the previous pull; it drives the
   // rate controller.
@@ -81,6 +82,7 @@ class IcecastInputBuffer {
   std::vector<float> fifo_;  // interleaved stereo; the unread audio starts at head_
   size_t head_ = 0;          // in floats
   RateController controller_;
+  double smoothed_fill_ = 0;  // frames, low-passed fill the controller works on
   bool playing_ = false;
   size_t fade_pos_ = 0;  // frames of the fade in played so far (while playing)
   uint64_t overflows_ = 0, underruns_ = 0;

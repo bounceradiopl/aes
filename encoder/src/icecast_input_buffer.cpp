@@ -9,6 +9,16 @@ namespace bam::encoder {
 
 namespace {
 constexpr size_t kChunkFrames = 4096;       // input frames per resampler call
+// The rate controller (core) is tuned for a smooth fill: a fill error of about 2 ms already
+// saturates its 500 ppm limit. A server delivers in blocks of 250 to 500 ms, so the fill the
+// consumer sees jumps by hundreds of ms. The controller therefore gets the fill smoothed with a
+// 10 s time constant, and its error and time are both scaled by kLoopScale: P x g, I x g^2 is
+// the same loop run slower by 1/g (same damping, natural period about 8 minutes). The block
+// ripple that is left over moves the ratio by a few tens of ppm, slowly. Starvation, the start
+// trim and the overflow work on the raw fill.
+constexpr size_t kStartSlackFrames = IcecastInputBuffer::kRate / 2;  // 0.5 s
+constexpr double kSmoothTauS = 30.0;
+constexpr double kLoopScale = 0.03;
 constexpr size_t kCompactFloats = 2 * 24000;  // consumed audio is erased from the FIFO in blocks of this size
 
 // Multiplies `count` frames by a linear ramp from `from` to `to` (exclusive end: the last frame
@@ -95,13 +105,18 @@ bool IcecastInputBuffer::pull(float* out, size_t frames, double dt_seconds) {
       std::memset(out, 0, frames * 2 * sizeof(float));
       return false;
     }
-    // Playing starts at the target: whatever a burst queued above it (the oldest audio) is
-    // dropped before the first audible sample. The controller moves 500 ppm at most, so an
-    // excess left in would stay as extra delay for half an hour.
-    head_ += (queued - kTargetFrames) * 2;
-    queued = kTargetFrames;
+    // Playing starts at the target: a burst that queued far more (the oldest audio) is dropped
+    // before the first audible sample, or its excess would stay as extra delay for half an
+    // hour (the controller moves 500 ppm at most). A moderate excess is a block that just
+    // arrived and stays: the fill then swings around the target, and trimming to exactly the
+    // target would start every connection half a block below its mean.
+    if (queued > kTargetFrames + kStartSlackFrames) {
+      head_ += (queued - kTargetFrames) * 2;
+      queued = kTargetFrames;
+    }
     playing_ = true;
     fade_pos_ = 0;
+    smoothed_fill_ = static_cast<double>(queued);
     controller_.reset();
   }
   const float* src = fifo_.data() + head_;
@@ -125,8 +140,12 @@ bool IcecastInputBuffer::pull(float* out, size_t frames, double dt_seconds) {
   }
   head_ += frames * 2;
   queued -= frames;
-  if (dt_seconds > 0 && std::isfinite(dt_seconds))
-    multiplier_.store(controller_.update(static_cast<double>(queued), dt_seconds), std::memory_order_relaxed);
+  if (dt_seconds > 0 && std::isfinite(dt_seconds)) {
+    smoothed_fill_ += (static_cast<double>(queued) - smoothed_fill_) * (1.0 - std::exp(-dt_seconds / kSmoothTauS));
+    const double target = static_cast<double>(kTargetFrames);
+    multiplier_.store(controller_.update(target + kLoopScale * (smoothed_fill_ - target), dt_seconds * kLoopScale),
+                      std::memory_order_relaxed);
+  }
   return true;
 }
 

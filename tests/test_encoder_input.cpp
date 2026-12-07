@@ -847,9 +847,9 @@ struct BufferSim {
 void run_drift_case(uint32_t rate, double drift_ppm) {
   BufferSim sim(rate, drift_ppm);
   sim.watch_from = 150;
-  sim.ppm_from = 540;
+  sim.ppm_from = 1100;
   sim.push_seconds(1.0);  // the cushion the playout starts from
-  for (int i = 0; i < 60000; ++i) sim.step();  // 600 s
+  for (int i = 0; i < 120000; ++i) sim.step();  // 1200 s: the loop settles in minutes
   const auto st = sim.buf.stats();
   CHECK(st.playing);
   CHECK(st.underruns == 0);
@@ -860,16 +860,79 @@ void run_drift_case(uint32_t rate, double drift_ppm) {
   CHECK(std::fabs(st.ratio_ppm) <= 500.0);
   // a 1 kHz sine of 0.5 moves at most 0.0654 per output frame; the correction adds nothing audible
   CHECK(sim.max_step < 0.075);
-  CHECK(sim.pulls_true > 59900);
+  CHECK(sim.pulls_true > 119900);
+}
+
+
+// The source delivers in blocks (a server sends 250-500 ms at a time): `block_s` seconds, or random
+// 250-750 ms (average 500) when `jitter` is set. The audio is produced continuously by a clock
+// `drift_ppm` fast; a block is pushed whole when its time has come.
+void run_chunked_case(double drift_ppm, bool jitter, double preroll_s = 1.25, int steps = 60000, double settled_from = 400) {
+  BufferSim sim(48000, drift_ppm);
+  sim.push_seconds(preroll_s);  // the first block; 1.25 s makes the start fill the middle of the swing
+  uint32_t lcg = 12345;
+  auto next_block_s = [&] {
+    if (!jitter) return 0.5;
+    lcg = lcg * 1664525u + 1013904223u;
+    return 0.25 + 0.5 * double(lcg >> 8) / double(1u << 24);
+  };
+  double src_acc = 0, src_t = 0, boundary = next_block_s();
+  double prev_ppm = 0, max_delta = 0, max_err = 0, min_fill = 1e9, max_fill = 0;
+  double last_t = 0;
+  for (int i = 0; i < steps; ++i) {
+    src_acc += 48000.0 * (1.0 + drift_ppm * 1e-6) * 0.01;
+    src_t += 0.01;
+    if (src_t >= boundary) {
+      const size_t n = size_t(src_acc);
+      src_acc -= double(n);
+      sim.push_frames(n);
+      src_t = 0;
+      boundary = next_block_s();
+    }
+    sim.step(false, true);
+    const auto st = sim.buf.stats();
+    if (i > 0) max_delta = std::max(max_delta, std::fabs(st.ratio_ppm - prev_ppm));
+    prev_ppm = st.ratio_ppm;
+    if (sim.t > settled_from) {
+      max_err = std::max(max_err, std::fabs(st.ratio_ppm - drift_ppm));
+      min_fill = std::min(min_fill, st.fill_ms);
+      max_fill = std::max(max_fill, st.fill_ms);
+    }
+    last_t = sim.t;
+  }
+  REQUIRE(last_t > double(steps) * 0.01 - 1);
+  const auto st = sim.buf.stats();
+  CHECK(st.underruns == 0);
+  CHECK(st.overflows == 0);
+  CHECK(max_err < 100.0);   // the ratio follows the true drift ...
+  CHECK(max_delta < 5.0);   // ... and moves by less than 5 ppm from one 10 ms pull to the next
+  CHECK(min_fill > 1000.0 - 750.0);
+  CHECK(max_fill < 1000.0 + 750.0);
+  CHECK(sim.max_step < 0.075);
+  CHECK(sim.pulls_true > uint64_t(steps) - 100);
 }
 
 }  // namespace
 
-TEST_CASE("encoder input: buffer follows a source clock 200 ppm fast (48 kHz, 600 s simulated)") { run_drift_case(48000, 200); }
+TEST_CASE("encoder input: buffer follows a source clock 200 ppm fast (48 kHz, 1200 s simulated)") { run_drift_case(48000, 200); }
 
-TEST_CASE("encoder input: buffer follows a source clock 200 ppm slow (48 kHz, 600 s simulated)") { run_drift_case(48000, -200); }
+TEST_CASE("encoder input: buffer follows a source clock 200 ppm slow (48 kHz, 1200 s simulated)") { run_drift_case(48000, -200); }
 
-TEST_CASE("encoder input: buffer follows a 44.1 kHz source with 100 ppm drift (600 s simulated)") { run_drift_case(44100, 100); }
+TEST_CASE("encoder input: buffer follows a 44.1 kHz source with 100 ppm drift (1200 s simulated)") { run_drift_case(44100, 100); }
+
+TEST_CASE("encoder input: buffer follows +200 ppm with a server that delivers 500 ms blocks (1000 s simulated)") { run_chunked_case(200, false, 1.25, 100000, 700); }
+
+TEST_CASE("encoder input: buffer follows -200 ppm with a server that delivers 500 ms blocks (1000 s simulated)") { run_chunked_case(-200, false, 1.25, 100000, 700); }
+
+TEST_CASE("encoder input: buffer follows +200 ppm with blocks of 250-750 ms (1500 s simulated)") { run_chunked_case(200, true, 1.25, 150000, 1000); }
+
+TEST_CASE("encoder input: buffer follows -200 ppm with blocks of 250-750 ms (1500 s simulated)") { run_chunked_case(-200, true, 1.25, 150000, 1000); }
+
+TEST_CASE("encoder input: buffer starting half a block below its mean fill still converges (1500 s simulated)") {
+  // 1.15 s queued when playing starts: the swing of 500 ms blocks then sits 0.1 s too low; the
+  // controller needs minutes to move it (500 ppm is 24 frames per second at most), safely.
+  run_chunked_case(200, false, 1.15, 150000, 1300);
+}
 
 TEST_CASE("encoder input: buffer limits the rate correction to 500 ppm") {
   BufferSim sim(48000, 20000);  // 2 %: the source is far further off than the controller may follow
@@ -1284,7 +1347,11 @@ TEST_CASE("encoder input: the server closes the stream: it reconnects, counts it
   be::IcecastInput in(input_config(server.url()), be::encoder_user_agent());
   // first connection: audio, then it ends
   CHECK(pull_signal(in, 24000).size() / 2 >= 24000);
-  REQUIRE(in_wait([&] { return in.status().reconnects >= 1; }));
+  std::vector<float> block(480 * 2);
+  REQUIRE(in_wait([&] {  // the station keeps pulling, so the reader gets to the end of the stream
+    in.pull(block.data(), 480, 0.01);
+    return in.status().reconnects >= 1;
+  }));
   // second connection: signal again
   const auto pcm = pull_signal(in, 48000);
   REQUIRE(pcm.size() / 2 >= 48000);
