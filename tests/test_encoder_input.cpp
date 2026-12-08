@@ -1478,7 +1478,7 @@ TEST_CASE("encoder input: a server that goes silent is dropped after the read ti
 TEST_CASE("encoder input: the destructor returns within 2 s: connected, silent server, waiting to reconnect") {
   SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
   const auto mp3 = encode_stream(be::Codec::Mp3, 128, 44100, 1.5);
-  {  // connected and playing
+  {  // connected and receiving audio (nothing pulls here, so the buffer is "buffering", never "playing")
     InputHooks hooks({50});
     FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) {
       send_text(s, ok_head("audio/mpeg"));
@@ -1486,7 +1486,7 @@ TEST_CASE("encoder input: the destructor returns within 2 s: connected, silent s
       hold_open(s, stop);
     });
     auto in = std::make_unique<be::IcecastInput>(input_config(server.url()), be::encoder_user_agent());
-    REQUIRE(in_wait([&] { return in->status().state == be::IcecastInputStatus::State::Playing; }));
+    REQUIRE(in_wait([&] { return in->status().state == be::IcecastInputStatus::State::Buffering; }));
     const auto t0 = InClock::now();
     in.reset();
     CHECK(in_ms_since(t0) < 2000);
