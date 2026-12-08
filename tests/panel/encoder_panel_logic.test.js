@@ -347,7 +347,7 @@ test("the station body never carries license_key_set; a typed key and the clear 
   assert.deepEqual(L.stationBody(st).processing, { enabled: true, license_key: "", preset: "FM.sts", web_port_slot: 2 });
   st.processing.license_key_clear = true;
   assert.equal(L.stationBody(st).processing.license_key_clear, true);
-  assert.deepEqual(L.newStation().processing, { enabled: false, license_key: "", preset: "", web_port_slot: -1 });
+  assert.deepEqual(L.newStation().processing, { enabled: false, sources: { aes67: true, icecast: false }, license_key: "", preset: "", web_port_slot: -1 });
 });
 
 test("processing states in Polish", () => {
@@ -552,4 +552,203 @@ test("meter wall: non-finite positions and missing auth state", () => {
   assert.equal(L.meterPos(-Infinity, -9), 0);
   assert.equal(L.authScreen(null, { groups: [{}] }), "setup");
   assert.equal(L.authScreen(undefined, null), "setup");
+});
+
+// ---------------------------------------------------------------- Bounce Encoder 1.4: source, Icecast input, export and import
+test("1.4 defaults: a new station carries every new object (rule R4: the editor sends it whole)", () => {
+  assert.deepEqual(L.newSource(), { primary: "aes67", failover: false, silence_dbfs: -50, silence_s: 10, return_s: 10 });
+  assert.deepEqual(L.newIcecastInput(), { enabled: false, url: "", user: "", password: "", gain_db: 0, delay_s: 0, meter: false });
+  const st = L.newStation();
+  assert.deepEqual(st.source, L.newSource());
+  assert.deepEqual(st.icecast_input, L.newIcecastInput());
+  assert.deepEqual(st.processing.sources, { aes67: true, icecast: false });
+  // objects are never shared between stations
+  st.source.failover = true;
+  st.processing.sources.icecast = true;
+  assert.equal(L.newStation().source.failover, false);
+  assert.equal(L.newStation().processing.sources.icecast, false);
+  // the body keeps all of it and drops only the panel-only keys and password_set
+  const body = L.stationBody({ ...L.newStation(), icecast_input: { ...L.newIcecastInput(), password_set: true, _x: 1 } });
+  assert.deepEqual(Object.keys(body.icecast_input), ["enabled", "url", "user", "password", "gain_db", "delay_s", "meter"]);
+  assert.deepEqual(body.source, L.newSource());
+  assert.deepEqual(body.processing.sources, { aes67: true, icecast: false });
+});
+
+test("1.4 an older station copy gets the new objects with defaults; the processing sources follow the old switch", () => {
+  const old = { id: "s1", name: "R", inputs: [], streams: [], processing: { enabled: true, preset: "A.sts" } };
+  L.withSourceObjects(old);
+  assert.deepEqual(old.source, L.newSource());
+  assert.deepEqual(old.icecast_input, L.newIcecastInput());
+  assert.deepEqual(old.processing.sources, { aes67: true, icecast: false });
+  const kept = L.withSourceObjects({ source: { primary: "icecast" }, icecast_input: { enabled: true, url: "http://a:1/x", password_set: true },
+    processing: { enabled: false, sources: { aes67: false, icecast: true } } });
+  assert.equal(kept.source.primary, "icecast");
+  assert.equal(kept.source.silence_s, 10);
+  assert.equal(kept.icecast_input.password_set, true);
+  assert.equal(kept.icecast_input.gain_db, 0);
+  assert.deepEqual(kept.processing.sources, { aes67: false, icecast: true });
+});
+
+test("1.4 the source rules the server checks (spec §4): Icecast main source and failover", () => {
+  const st = (over) => ({ inputs: [{ enabled: true }], icecast_input: { enabled: true }, source: { ...L.newSource(), ...over } });
+  assert.deepEqual(L.sourceRules(st({})), { icecast: true, aes67: true, failover: true });
+  assert.equal(L.sourceRules({ inputs: [{ enabled: false }], icecast_input: { enabled: true } }).failover, false);
+  assert.equal(L.sourceRules({ inputs: [{ enabled: true }], icecast_input: { enabled: false } }).failover, false);
+  // switching the Icecast input off sends the main source back to AES67 and the failover off
+  const a = st({ primary: "icecast", failover: true });
+  a.icecast_input.enabled = false;
+  assert.equal(L.fixSource(a), true);
+  assert.equal(a.source.primary, "aes67");
+  assert.equal(a.source.failover, false);
+  // no enabled AES67 input: the failover goes off, the Icecast main source stays
+  const b = st({ primary: "icecast", failover: true });
+  b.inputs[0].enabled = false;
+  assert.equal(L.fixSource(b), true);
+  assert.equal(b.source.primary, "icecast");
+  assert.equal(b.source.failover, false);
+  assert.equal(L.fixSource(st({ failover: true })), false);  // nothing to fix
+  // the ranges of the failover fields (spec §4)
+  const l = L.LIMITS;
+  assert.deepEqual([l.silenceDbfsMin, l.silenceDbfsMax, l.silenceSMin, l.silenceSMax, l.returnSMin, l.returnSMax], [-80, -20, 2, 120, 2, 600]);
+});
+
+test("1.4 processing: the sources are chosen, and none chosen is warned about", () => {
+  assert.equal(L.processingSourcesWarning({ enabled: true, sources: { aes67: true, icecast: false } }), "");
+  assert.equal(L.processingSourcesWarning({ enabled: true, sources: { aes67: false, icecast: true } }), "");
+  assert.match(L.processingSourcesWarning({ enabled: true, sources: { aes67: false, icecast: false } }), /Nie wybrano żadnego źródła/);
+  assert.equal(L.processingSourcesWarning({ enabled: false, sources: { aes67: false, icecast: false } }), "");
+});
+
+test("1.4 Icecast address: the rules and the words of the server", () => {
+  const err = (u) => L.icecastUrlError(u);
+  assert.equal(err("http://stream.example.pl:8000/radio.mp3"), "");
+  assert.equal(err("HTTP://Stream.Example/x?y=1"), "");
+  assert.equal(err("http://192.168.1.20"), "");          // no path: "/"
+  assert.equal(err("http://host?x=1"), "");
+  assert.equal(err("http://my_host-1.example:65535/a"), "");
+  assert.equal(err(""), "podaj adres strumienia (np. http://serwer:8000/radio.mp3)");
+  assert.equal(err("https://stream.example/x"), "HTTPS nie jest obsługiwane");
+  assert.equal(err("HTTPS://stream.example/x"), "HTTPS nie jest obsługiwane");
+  assert.equal(err("ftp://x/y"), "adres musi zaczynać się od „http://”");
+  assert.equal(err("stream.example/x"), "adres musi zaczynać się od „http://”");
+  assert.equal(err("http://a b/x"), "adres nie może zawierać spacji ani znaków sterujących");
+  assert.equal(err("http://a/x\n"), "adres nie może zawierać spacji ani znaków sterujących");
+  assert.match(err("http://user:pass@host/x"), /^nieprawidłowa nazwa serwera/);
+  assert.match(err("http://ho$t/x"), /^nieprawidłowa nazwa serwera/);
+  assert.match(err("http://zażółć.pl/x"), /^nieprawidłowa nazwa serwera/);
+  assert.equal(err("http:///x"), "w adresie brakuje nazwy serwera");
+  assert.equal(err("http://:8000/x"), "w adresie brakuje nazwy serwera");
+  for (const bad of ["http://h:0/x", "http://h:65536/x", "http://h:/x", "http://h:80a/x", "http://h:123456/x"])
+    assert.equal(err(bad), "port w adresie musi być w zakresie 1–65535", bad);
+  assert.equal(err(`http://h/${"a".repeat(1030)}`), "adres może mieć najwyżej 1024 bajty");
+  assert.equal(err(`http://h/${"a".repeat(1010)}`), "");  // 1017 bytes: fine
+  assert.deepEqual(L.parseIcecastUrl("http://Host.example:8001/a/b?c"), { host: "Host.example", port: 8001, path: "/a/b?c" });
+  assert.deepEqual(L.parseIcecastUrl("http://h?x"), { host: "h", port: 80, path: "/?x" });
+});
+
+test("1.4 the stored Icecast password follows the server (host without case, and port)", () => {
+  const saved = { url: "http://Stream.Example:8000/a.mp3", password_set: true };
+  assert.equal(L.icecastServerChanged(saved.url, "http://stream.example:8000/other"), false);
+  assert.equal(L.icecastServerChanged(saved.url, "http://stream.example:8001/a.mp3"), true);
+  assert.equal(L.icecastServerChanged(saved.url, "http://other.example:8000/a.mp3"), true);
+  assert.equal(L.icecastServerChanged(saved.url, "stream.example"), true);  // an address that does not parse is another server
+  assert.equal(L.icecastPasswordDropped(saved, { url: "http://other:8000/a", password: "" }), true);
+  assert.equal(L.icecastPasswordDropped(saved, { url: "http://other:8000/a", password: "nowe" }), false);
+  assert.equal(L.icecastPasswordDropped(saved, { url: "http://stream.example:8000/z", password: "" }), false);
+  assert.equal(L.icecastPasswordDropped({ ...saved, password_set: false }, { url: "http://other:8000/a", password: "" }), false);
+  assert.equal(L.icecastPasswordDropped(null, { url: "http://other:8000/a", password: "" }), false);
+});
+
+test("1.4 the state of the station source in Polish", () => {
+  const st = (source, over = {}) => ({ enabled: true, running: true, source: { primary: "aes67", playing: "aes67", on_backup: false, reason: "", ...source }, ...over });
+  assert.deepEqual(L.sourceStateText(null), { kind: "", text: "—" });
+  assert.deepEqual(L.sourceStateText({ enabled: true }), { kind: "", text: "—" });  // a server without the 1.4 status
+  assert.deepEqual(L.sourceStateText(st({})), { kind: "on", text: "gra: wejścia AES67" });
+  assert.deepEqual(L.sourceStateText(st({ primary: "icecast", playing: "icecast" })), { kind: "on", text: "gra: wejście Icecast" });
+  assert.deepEqual(L.sourceStateText(st({ primary: "aes67", playing: "icecast", on_backup: true, reason: "brak sygnału AES67" })),
+    { kind: "warn", text: "gra: wejście Icecast · na zapasie: brak sygnału AES67" });
+  assert.deepEqual(L.sourceStateText(st({ primary: "icecast", playing: "aes67", on_backup: true, reason: "cisza w strumieniu Icecast" })),
+    { kind: "warn", text: "gra: wejścia AES67 · na zapasie: cisza w strumieniu Icecast" });
+  assert.equal(L.sourceStateText(st({ on_backup: true, playing: "icecast" })).text, "gra: wejście Icecast · na zapasie");  // no reason given
+  assert.equal(L.sourceStateText(st({}, { enabled: false })).text, "stacja wyłączona");
+  assert.equal(L.sourceStateText(st({}, { running: false })).kind, "");  // enabled but not running: no green
+});
+
+test("1.4 the state of the Icecast input in Polish", () => {
+  const ic = (x) => ({ state: "playing", error: "", retry_in_s: 0, codec: "MP3", sample_rate: 44100, channels: 2, bitrate_kbps: 128, ...x });
+  assert.deepEqual(L.icecastState(null, true), { kind: "", text: "—" });
+  assert.equal(L.icecastState(ic({}), false).text, "stacja wyłączona");
+  assert.deepEqual(L.icecastState(ic({ state: "off" }), true), { kind: "", text: "wyłączone" });
+  assert.deepEqual(L.icecastState(ic({ state: "connecting" }), true), { kind: "warn", text: "łączy się…" });
+  assert.deepEqual(L.icecastState(ic({}), true), { kind: "on", text: "gra: MP3 128 kb/s 44,1 kHz stereo" });
+  assert.equal(L.icecastState(ic({ codec: "FLAC", bitrate_kbps: 0, sample_rate: 48000, channels: 1 }), true).text, "gra: FLAC 48 kHz mono");
+  assert.equal(L.icecastState(ic({ codec: "", bitrate_kbps: 0, sample_rate: 0, channels: 0 }), true).text, "gra: strumień");
+  // an error and the next try go together
+  assert.deepEqual(L.icecastState(ic({ state: "error", error: "serwer odpowiedział 404", retry_in_s: 5 }), true),
+    { kind: "err", text: "brak strumienia: serwer odpowiedział 404, ponowne łączenie za 5 s" });
+  assert.equal(L.icecastState(ic({ state: "error", error: "błędny login (401)", retry_in_s: 125 }), true).text,
+    "brak strumienia: błędny login (401), ponowne łączenie za 2 min 5 s");
+  assert.equal(L.icecastState(ic({ state: "error", error: "HTTPS nie jest obsługiwane", retry_in_s: 0 }), true).text, "brak strumienia: HTTPS nie jest obsługiwane");
+  assert.equal(L.icecastState(ic({ state: "error", error: "", retry_in_s: 0 }), true).text, "brak strumienia: błąd połączenia");
+  assert.equal(L.icecastFormat(ic({ channels: 6 })), "MP3 128 kb/s 44,1 kHz 6 kan.");
+});
+
+test("1.4 the processing reasons of the source switch", () => {
+  const p = (reason_code) => ({ enabled: true, state: "bypass", reason_code, reason: "", retry_in_s: -1 });
+  assert.deepEqual(L.processingState(p("source_bypassed"), true), { kind: "", text: "źródło bez processingu", title: "źródło bez processingu" });
+  assert.equal(L.processingState(p("no_source"), true).kind, "warn");
+  assert.equal(L.processingState(p("no_source"), true).text, "nie wybrano źródła processingu");
+});
+
+test("1.4 export: the file name comes from Content-Disposition", () => {
+  assert.equal(L.exportFileName('attachment; filename="bounce-encoder-Studio-2026-12-08.json"'), "bounce-encoder-Studio-2026-12-08.json");
+  assert.equal(L.exportFileName("attachment; filename=plik.json"), "plik.json");
+  assert.equal(L.exportFileName('attachment; filename="../../etc/x.json"'), "x.json");  // never a path
+  assert.equal(L.exportFileName(null), "bounce-encoder.json");
+  assert.equal(L.exportFileName('attachment; filename=""'), "bounce-encoder.json");
+  assert.match(L.EXPORT_SECRETS_WARNING, /Chroń go jak hasło\.$/);
+});
+
+test("1.4 import preview: what changes, what is switched off, the warnings", () => {
+  const preview = {
+    ok: true, errors: [], notices: ["Stacja „Radio”: opóźnienie zaokrąglone do 0,1 s"],
+    warnings: [{ field: "stations[1].icecast_input.password", message: "Stacja Jazz: wejście Icecast ma użytkownika, ale nie ma hasła — wpisz je po imporcie" }],
+    stations: { added: ["Jazz"], changed: ["Radio", "Rock"], removed: [] },
+    streams_disabled: [{ station: "Radio", mount: "/radio.mp3" }],
+    settings_changed: ["http_port", "meter_reference_dbfs"],
+  };
+  const lines = L.importPreviewLines(preview);
+  const text = lines.map((l) => `${l.kind}: ${l.text}`);
+  assert.deepEqual(text, [
+    "info: Stacje dodane (1): „Jazz”",
+    "info: Stacje zmienione (2): „Radio”, „Rock”",
+    "info: Ustawienia wspólne, które się zmienią: port panelu, poziom odniesienia mierników",
+    "warn: Zmienia się adres lub port panelu: nowy adres zadziała po ponownym uruchomieniu usługi, a panel pod starym adresem przestanie działać.",
+    "warn: Strumień „/radio.mp3” stacji „Radio” zostanie wyłączony: brak hasła (wpisz je po imporcie i włącz strumień).",
+    "warn: Stacja Jazz: wejście Icecast ma użytkownika, ale nie ma hasła — wpisz je po imporcie",
+    "warn: Stacja „Radio”: opóźnienie zaokrąglone do 0,1 s",
+  ]);
+  // after the import itself: the past tense
+  const done = L.importPreviewLines(preview, { done: true }).map((l) => l.text);
+  assert.ok(done.includes("Ustawienia wspólne, które się zmieniły: port panelu, poziom odniesienia mierników"));
+  assert.ok(done.includes("Strumień „/radio.mp3” stacji „Radio” został wyłączony: brak hasła (wpisz je i włącz strumień)."));
+  assert.deepEqual(L.importPreviewLines({ ok: true, errors: [], warnings: [], notices: [], streams_disabled: [], settings_changed: [],
+    stations: { added: [], changed: [], removed: ["Stara"] } }).map((l) => l.text), ["Stacje usunięte (1): „Stara”"]);
+  assert.deepEqual(L.importPreviewLines({ ok: true, stations: { added: [], changed: [], removed: [] } }).map((l) => l.text), ["Stacje bez zmian."]);
+  assert.match(L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["interface_ip"] }).map((l) => l.text).join("\n"), /karta sieciowa AoIP/);
+  assert.equal(L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["interface_ip"] }).some((l) => l.kind === "warn" && /karta sieciowa/.test(l.text)), true);
+  // errors come first and no "no changes" line is added next to them
+  const bad = L.importPreviewLines({ ok: false, errors: [{ field: "stations", message: "to nie jest plik konfiguracji Bounce Encoder" }],
+    stations: { added: [], changed: [], removed: [] } });
+  assert.deepEqual(bad, [{ kind: "err", text: "to nie jest plik konfiguracji Bounce Encoder" }]);
+  assert.deepEqual(L.importPreviewLines(null), [{ kind: "info", text: "Stacje bez zmian." }]);
+});
+
+test("1.4 import errors: the preview shape and the plain { error } shape both read", () => {
+  assert.deepEqual(L.importErrors(400, { ok: false, errors: [{ field: "x", message: "a" }, { field: "", message: "b" }] }), ["a", "b"]);
+  assert.deepEqual(L.importErrors(400, { error: "nieprawidłowy JSON" }), ["nieprawidłowy JSON"]);
+  assert.deepEqual(L.importErrors(413, { error: "treść żądania jest za duża" }), ["treść żądania jest za duża"]);
+  assert.deepEqual(L.importErrors(413, null), ["plik jest za duży (najwyżej 1 MB)"]);
+  assert.deepEqual(L.importErrors(500, "oops"), ["Błąd importu (HTTP 500)"]);
+  assert.deepEqual(L.importErrors(400, { errors: [] }), ["Błąd importu (HTTP 400)"]);
 });
