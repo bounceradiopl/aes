@@ -3039,6 +3039,22 @@ TEST_CASE("encoder HTTP: export without and with secrets") {
   CHECK(f.client->Get("/api/config/export?secrets=2", f.auth)->status == 400);
 }
 
+TEST_CASE("encoder HTTP: an export without secrets drops the query of the Icecast input address") {
+  Fixture f;
+  f.setup_and_login();
+  json st = icecast_station_json("Radio Token", false, "haslo-wejscia");
+  st["icecast_input"]["url"] = "http://127.0.0.1:1/zrodlo.mp3?token=tajny-token&x=1";
+  REQUIRE(f.post("/api/stations", st)->status == 200);
+  const json lean = json::parse(f.client->Get("/api/config/export?secrets=0", f.auth)->body);
+  CHECK(lean["stations"][0]["icecast_input"]["url"] == "http://127.0.0.1:1/zrodlo.mp3");
+  CHECK(f.client->Get("/api/config/export", f.auth)->body.find("tajny-token") == std::string::npos);
+  // with secrets the address is exported as it is stored
+  const json full = json::parse(f.client->Get("/api/config/export?secrets=1", f.auth)->body);
+  CHECK(full["stations"][0]["icecast_input"]["url"] == "http://127.0.0.1:1/zrodlo.mp3?token=tajny-token&x=1");
+  // the station on the encoder keeps its query
+  CHECK(f.file()["stations"][0]["icecast_input"]["url"] == "http://127.0.0.1:1/zrodlo.mp3?token=tajny-token&x=1");
+}
+
 TEST_CASE("encoder HTTP: an export imported on a fresh encoder gives the same stations") {
   json exported;
   {

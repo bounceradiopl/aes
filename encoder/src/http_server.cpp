@@ -734,9 +734,21 @@ std::time_t now_time() { return static_cast<std::time_t>(platform::realtime_ns()
 
 // The file as the service stores it, minus what never leaves the computer: the panel password hash
 // and the station counter. Without `secrets` no stream password, Icecast input password or Stereo
-// Tool key either (mask_passwords). "export" says where and when the file was made.
+// Tool key either (mask_passwords), and no query in the Icecast input address. "export" says where
+// and when the file was made.
 json export_json(const EncoderConfig& c, bool secrets) {
   json doc = json::parse(config_to_json(secrets ? c : mask_passwords(c)));
+  // The query of an Icecast input address often carries an access token: a lean export keeps the
+  // address up to the query only (a token in the address is entered again after an import).
+  if (!secrets && doc.contains("stations") && doc["stations"].is_array())
+    for (json& st : doc["stations"]) {
+      if (!st.is_object() || !st.contains("icecast_input") || !st["icecast_input"].is_object()) continue;
+      json& url = st["icecast_input"]["url"];
+      if (!url.is_string()) continue;
+      const std::string text = url.get<std::string>();
+      const size_t cut = text.find_first_of("?#");
+      if (cut != std::string::npos) url = text.substr(0, cut);
+    }
   doc.erase("password_hash");
   doc.erase("next_station_number");
   json out = {{"export",

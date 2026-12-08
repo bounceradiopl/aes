@@ -131,6 +131,7 @@ Cała konfiguracja (wszystkie stacje i ustawienia wspólne) może trafić do jed
 
 **Eksport.** **Eksportuj konfigurację…** otwiera okno z opcją **Razem z hasłami i kluczami** (domyślnie wyłączoną) i przyciskiem **Pobierz plik**. Przeglądarka zapisuje plik `bounce-encoder-<nazwa komputera>-<RRRR-MM-DD>.json`.
 - **Bez tej opcji** plik nie zawiera haseł strumieni Icecast, hasła wejścia Icecast ani kluczy licencji Stereo Tool (kluczy stacji i domyślnego). Taki plik jest bezpieczniejszy do przesłania, a po imporcie hasła i klucze trzeba wpisać na nowym komputerze (niżej).
+- **Adres wejścia Icecast bez zapytania.** Adres po znaku `?` (np. `?token=…`) często jest tokenem dostępu, więc eksport bez tej opcji zapisuje adres tylko do tego znaku (`http://serwer:8000/live` zamiast `http://serwer:8000/live?token=…`). Po imporcie takiego pliku dopisz zapytanie w adresie wejścia. Eksport z opcją **Razem z hasłami i kluczami** zostawia adres bez zmian. Nazwę użytkownika i hasło wpisuj w osobne pola wejścia, a nie w adres.
 - **Z tą opcją** plik zawiera te hasła i klucze. Panel ostrzega: „Plik będzie zawierał hasła do serwerów Icecast i klucze licencji Stereo Tool. Chroń go jak hasło.” Nie wysyłaj go e-mailem ani nie zostawiaj w ogólnodostępnym folderze.
 - **Hasło do panelu nigdy nie trafia do pliku** (ani jego skrót), tak samo jak wewnętrzny licznik numerów stacji.
 
