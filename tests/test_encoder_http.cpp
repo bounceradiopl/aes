@@ -3302,6 +3302,31 @@ TEST_CASE("encoder HTTP: an import keeps the Icecast input password of the same 
   CHECK(st["processing"]["preset"] == "FM.sts");
 }
 
+TEST_CASE("encoder HTTP: an import judges the licence key after the trim") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", icecast_station_json("Radio", false, "haslo-wejscia"))->status == 200);
+  json file = json::parse(f.client->Get("/api/config/export?secrets=0", f.auth)->body);
+  // a key of blanks is no key: the processing comes in off instead of the whole import being refused
+  file["stations"][0]["processing"] = {{"enabled", true}, {"sources", {{"aes67", true}, {"icecast", false}}}, {"preset", "FM.sts"}, {"license_key", "   "}};
+  auto r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json p = json::parse(r->body);
+  REQUIRE(p["warnings"].size() == 1);
+  CHECK(p["warnings"][0]["field"] == "stations[0].processing.enabled");
+  CHECK(f.file()["stations"][0]["processing"]["enabled"] == false);
+
+  // the same with no source selected: the configuration still needs its key (validate_config), so it comes in off too
+  file["stations"][0]["processing"] = {{"enabled", true}, {"sources", {{"aes67", false}, {"icecast", false}}}, {"preset", "FM.sts"}, {"license_key", ""}};
+  r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  p = json::parse(r->body);
+  CHECK(p["warnings"].size() == 1);
+  CHECK(f.file()["stations"][0]["processing"]["enabled"] == false);
+}
+
 TEST_CASE("encoder HTTP: an import never changes the panel password, whatever the file says") {
   Fixture f;
   f.setup_and_login();

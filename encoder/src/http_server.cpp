@@ -619,9 +619,6 @@ json preset_info_json(const std::vector<PresetInfo>& presets, std::string_view n
   return nullptr;
 }
 
-// Processing runs (Bounce Encoder 1.4) when it is switched on and at least one source is selected.
-bool processing_runs(const ProcessingConfig& p) { return p.enabled && (p.sources.aes67 || p.sources.icecast); }
-
 // "„Radio X”" / "nr 2": the station in messages
 std::string station_name(const StationConfig& st, size_t i) {
   return st.name.empty() ? "nr " + std::to_string(i + 1) : "„" + st.name + "”";
@@ -1075,17 +1072,22 @@ struct EncoderHttpServer::Impl {
         str.enabled = false;
         disabled_streams.emplace_back(i, str.mount);
       }
-      if (st.processing.enabled && effective_stereotool_key(*next, st).empty()) {
-        st.processing.enabled = false;
-        warnings.push_back({{"field", station_path(i) + ".processing.enabled"},
-                            {"message", "Stacja " + station_name(st, i) + ": processing Stereo Tool zaimportowano jako wyłączony, bo brakuje klucza licencji (wpisz go i włącz processing)"}});
-      }
       // an Icecast input with a user but no password (a lean export): imported as it is, the user fills it in
       if (st.icecast_input.enabled && !st.icecast_input.user.empty() && st.icecast_input.password.empty())
         warnings.push_back({{"field", station_path(i) + ".icecast_input.password"},
                             {"message", "Stacja " + station_name(st, i) + ": wejście Icecast ma użytkownika, ale nie ma hasła — wpisz je po imporcie"}});
     }
     std::vector<std::string> notices = normalize_config(*next);
+    // configured processing without a licence key comes in off, as validate_config would refuse it
+    // otherwise (it asks for the key whatever the sources are). The keys are trimmed by now, so a key
+    // of blanks counts as missing.
+    for (size_t i = 0; i < next->stations.size(); ++i) {
+      StationConfig& st = next->stations[i];
+      if (!st.processing.enabled || !effective_stereotool_key(*next, st).empty()) continue;
+      st.processing.enabled = false;
+      warnings.push_back({{"field", station_path(i) + ".processing.enabled"},
+                          {"message", "Stacja " + station_name(st, i) + ": processing Stereo Tool zaimportowano jako wyłączony, bo brakuje klucza licencji (wpisz go i włącz processing)"}});
+    }
     std::vector<EncoderConfigIssue> issues = validate_config(*next);
     // a preset that is not on this computer does not stop an import (R13): processing comes in off
     if (issues.empty())

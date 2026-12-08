@@ -106,6 +106,10 @@ struct ProcessingConfig {
   int web_port_slot = -1;
 };
 
+// Stereo Tool runs for the station: processing is configured and has a source to run on. The one
+// rule the engine, the HTTP server and config_warnings share.
+inline bool processing_runs(const ProcessingConfig& p) { return p.enabled && (p.sources.aes67 || p.sources.icecast); }
+
 // The station's AES67 output (Bounce Encoder 1.2): its finished signal, the one its streams get,
 // as one L24 48 kHz stereo multicast stream on the PTP clock ("aes67_output" in the JSON).
 inline constexpr uint32_t kAes67PtimesUs[] = {1000, 1333, 4000};

@@ -819,7 +819,7 @@ std::vector<EncoderConfigIssue> config_warnings(const EncoderConfig& c) {
   for (size_t i = 0; i < c.stations.size(); ++i) {
     const StationConfig& st = c.stations[i];
     const std::string& key = effective_stereotool_key(c, st);
-    if (!st.enabled || !st.processing.enabled || key.empty()) continue;
+    if (!st.enabled || !processing_runs(st.processing) || key.empty()) continue;
     auto [it, inserted] = first_on_key.emplace(key, i);
     if (inserted) continue;
     const StationConfig& first = c.stations[it->second];

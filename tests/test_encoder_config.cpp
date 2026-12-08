@@ -828,6 +828,7 @@ be::EncoderConfig two_stations() {
 
 void enable_processing(be::StationConfig& st, std::string key, std::string preset = "FM Rock.sts") {
   st.processing.enabled = true;
+  st.processing.sources.aes67 = true;  // processing runs (a source is selected)
   st.processing.license_key = std::move(key);
   st.processing.preset = std::move(preset);
 }
@@ -1153,6 +1154,12 @@ TEST_CASE("encoder config: the same Stereo Tool key on two stations is a warning
     CHECK(be::config_warnings(c).empty());
     c.stations[1].enabled = true;
     c.stations[1].processing.enabled = false;
+    CHECK(be::config_warnings(c).empty());
+  }
+  SUBCASE("processing with no source selected runs no Stereo Tool, so it shares no key") {
+    c.stations[1].processing.license_key = kKeyA;
+    CHECK(be::config_warnings(c).size() == 1);
+    c.stations[1].processing.sources = {};
     CHECK(be::config_warnings(c).empty());
   }
   SUBCASE("three stations on one key: each later one is warned") {

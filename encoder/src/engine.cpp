@@ -188,8 +188,6 @@ struct InputEntry {
   std::shared_ptr<const StationPlan::Input> plan_input;
 };
 
-// Stereo Tool runs for the station while processing is configured and has a source to run on.
-static bool processing_runs(const ProcessingConfig& p) { return p.enabled && (p.sources.aes67 || p.sources.icecast); }
 // The playing source `source` is one the processing is applied to (spec §6).
 static bool source_processed(const ProcessingConfig& p, StationSource source) {
   return source == StationSource::Icecast ? p.sources.icecast : p.sources.aes67;
