@@ -456,6 +456,7 @@
     if (!stationOn) return { kind: "", text: "stacja wyłączona" };
     switch (ic.state) {
       case "connecting": return { kind: "warn", text: "łączy się…" };
+      case "buffering": return { kind: "warn", text: "buforowanie…" };
       case "playing": return { kind: "on", text: `gra: ${L.icecastFormat(ic) || "strumień"}` };
       case "error": {
         const retry = ic.retry_in_s > 0 ? `, ponowne łączenie za ${L.fmtWait(ic.retry_in_s)}` : "";

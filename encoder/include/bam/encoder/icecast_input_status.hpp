@@ -27,7 +27,9 @@ struct IcecastBufferStats {
 };
 
 struct IcecastInputStatus {
-  enum class State { Off, Connecting, Playing, Error } state = State::Off;
+  // Buffering: connected and decoding, but the buffer has not (yet, or again after a run-dry) filled
+  // to its target, so nothing plays. Playing: the buffer plays (the signal of the input).
+  enum class State { Off, Connecting, Buffering, Playing, Error } state = State::Off;
   // Polish; empty unless Error. It names what went wrong and stays while the input waits to
   // reconnect (retry_in_s counts down); a new attempt (Connecting) clears it.
   std::string error;

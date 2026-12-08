@@ -233,7 +233,8 @@ Zapisz stację, żeby wejście zaczęło działać. Panel pokazuje jego **stan**
 
 | Stan | Znaczenie |
 |---|---|
-| łączy się… | trwa łączenie z serwerem albo napełnianie bufora |
+| łączy się… | trwa łączenie z serwerem |
+| buforowanie… | połączenie działa, ale bufor (cel: 1 s dźwięku) jeszcze się napełnia albo opróżnił się po przerwie w strumieniu; nic jeszcze nie gra i wejście nie ma sygnału |
 | gra: MP3 128 kb/s 44,1 kHz stereo | strumień gra; panel podaje kodek, bitrate (jeśli serwer go podał), częstotliwość i liczbę kanałów |
 | brak strumienia: *przyczyna*, ponowne łączenie za *N* s | połączenie się nie udało albo się zerwało. Przyczyna to np. „serwer odpowiedział 404”, „błędny login (401)” (także 403), „nie znaleziono serwera …”, „serwer zamknął połączenie”, „brak danych od serwera przez 10 s”, „nieobsługiwany format: Ogg (nieobsługiwany kodek)” (Vorbis, Opus), „nieobsługiwany format: nieznany format” (np. AAC w MP4), „brak biblioteki MP3 (libmp3lame)…” albo „brak biblioteki AAC (libfdk-aac)…” |
 | wyłączone, stacja wyłączona | wejście albo stacja jest wyłączona |

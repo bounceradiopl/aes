@@ -1567,6 +1567,30 @@ TEST_CASE("encoder input: a 32 kb/s start burst of 64 KB does not overflow, play
   CHECK(max_fill <= 1150.0);
 }
 
+TEST_CASE("encoder input: while the buffer fills the status says buffering, not playing") {
+  SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
+  const auto mp3 = encode_stream(be::Codec::Mp3, 128, 44100, 0.5);  // half a second: below the 1 s target
+  InputHooks hooks({50}, 700);
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>& stop) {
+    send_text(s, ok_head("audio/mpeg"));
+    send_bytes(s, mp3, 4000);
+    hold_open(s, stop);
+  });
+  be::IcecastInput in(input_config(server.url()), be::encoder_user_agent());
+  std::vector<float> block(480 * 2);
+  REQUIRE(in_wait([&] {  // the station keeps pulling: it gets silence, the audio waits
+    in.pull(block.data(), 480, 0.01);
+    return in.status().buffer.fill_ms > 300.0;
+  }));
+  auto st = in.status();
+  CHECK_FALSE(in.pull(block.data(), 480, 0.01));
+  CHECK_FALSE(st.buffer.playing);
+  CHECK(st.buffer.fill_ms < 1000.0);
+  CHECK(st.state == be::IcecastInputStatus::State::Buffering);
+  CHECK(st.error.empty());
+  CHECK(st.info.codec == "MP3");  // the stream is known, only the buffer has not filled
+}
+
 TEST_CASE("encoder input: a station that does not pull is no timeout, and the destructor still returns in 2 s") {
   SKIP_UNLESS_AVAILABLE(be::Codec::Mp3);
   const auto mp3 = encode_stream(be::Codec::Mp3, 128, 44100, 3.5);
@@ -1577,10 +1601,11 @@ TEST_CASE("encoder input: a station that does not pull is no timeout, and the de
     hold_open(s, stop);
   });
   auto in = std::make_unique<be::IcecastInput>(input_config(server.url()), be::encoder_user_agent());
-  REQUIRE(in_wait([&] { return in->status().state == be::IcecastInputStatus::State::Playing; }));
+  // nothing pulls, so the buffer never starts to play: the status says it is still buffering
+  REQUIRE(in_wait([&] { return in->status().buffer.fill_ms > 1000.0; }));
   std::this_thread::sleep_for(std::chrono::milliseconds(2200));  // no pull(), three times the read timeout
   auto st = in->status();
-  CHECK(st.state == be::IcecastInputStatus::State::Playing);
+  CHECK(st.state == be::IcecastInputStatus::State::Buffering);
   CHECK(st.error.empty());
   CHECK(st.reconnects == 0);
   CHECK(st.buffer.overflows == 0);

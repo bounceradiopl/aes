@@ -314,6 +314,7 @@ const char* source_name(StationSource s) { return s == StationSource::Icecast ? 
 const char* icecast_input_state_name(IcecastInputStatus::State s) {
   switch (s) {
     case IcecastInputStatus::State::Connecting: return "connecting";
+    case IcecastInputStatus::State::Buffering: return "buffering";
     case IcecastInputStatus::State::Playing: return "playing";
     case IcecastInputStatus::State::Error: return "error";
     case IcecastInputStatus::State::Off: break;

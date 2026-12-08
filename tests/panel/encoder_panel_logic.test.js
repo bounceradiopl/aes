@@ -684,6 +684,8 @@ test("1.4 the state of the Icecast input in Polish", () => {
   assert.equal(L.icecastState(ic({}), false).text, "stacja wyłączona");
   assert.deepEqual(L.icecastState(ic({ state: "off" }), true), { kind: "", text: "wyłączone" });
   assert.deepEqual(L.icecastState(ic({ state: "connecting" }), true), { kind: "warn", text: "łączy się…" });
+  // connected, but the buffer is filling (or ran dry): nothing plays yet
+  assert.deepEqual(L.icecastState(ic({ state: "buffering" }), true), { kind: "warn", text: "buforowanie…" });
   assert.deepEqual(L.icecastState(ic({}), true), { kind: "on", text: "gra: MP3 128 kb/s 44,1 kHz stereo" });
   assert.equal(L.icecastState(ic({ codec: "FLAC", bitrate_kbps: 0, sample_rate: 48000, channels: 1 }), true).text, "gra: FLAC 48 kHz mono");
   assert.equal(L.icecastState(ic({ codec: "", bitrate_kbps: 0, sample_rate: 0, channels: 0 }), true).text, "gra: strumień");

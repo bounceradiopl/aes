@@ -232,6 +232,8 @@ IcecastInputStatus IcecastInput::status() const {
     }
   }
   s.buffer = buffer_.stats();
+  // the connection delivers audio (Playing) but the buffer is filling or ran dry: nothing is heard yet
+  if (s.state == IcecastInputStatus::State::Playing && !s.buffer.playing) s.state = IcecastInputStatus::State::Buffering;
   return s;
 }
 
