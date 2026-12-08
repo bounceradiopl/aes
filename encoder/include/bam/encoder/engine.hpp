@@ -143,6 +143,7 @@ enum class ProcessingReason {
   Saving,        // a preset save took longer than 200 ms: unprocessed until it is over, then back
   PreviousCrash,  // the previous run of the service ended unclean with processing: off until restarted by hand
   SourceBypassed,  // processing is configured but the playing source is not one of processing.sources
+  NoSource,        // processing is configured but processing.sources selects no source: no Stereo Tool runs
 };
 inline const char* processing_reason_name(ProcessingReason r) {
   switch (r) {
@@ -157,6 +158,7 @@ inline const char* processing_reason_name(ProcessingReason r) {
     case ProcessingReason::Saving: return "saving";
     case ProcessingReason::PreviousCrash: return "previous_crash";
     case ProcessingReason::SourceBypassed: return "source_bypassed";
+    case ProcessingReason::NoSource: return "no_source";
     case ProcessingReason::None: break;
   }
   return "";

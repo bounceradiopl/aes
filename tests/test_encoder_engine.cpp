@@ -4724,7 +4724,10 @@ TEST_CASE("encoder engine: sources changed live: the worker is kept while a sour
   wait_media(engine, 3 * 48000 / 2);
   rig.set_sources(false, false);  // nothing to process: the worker goes
   CHECK(wait_for([&] { return fake().value("live") == 0; }, 5000));
-  CHECK(rig.bypassed_for_source());  // configured, but it processes nothing
+  CHECK(rig.proc().state == be::ProcessingState::Bypass);  // configured, but it processes nothing, and says another thing
+  CHECK(rig.proc().reason_code == be::ProcessingReason::NoSource);
+  CHECK(std::string(be::processing_reason_name(rig.proc().reason_code)) == "no_source");
+  CHECK(rig.proc().reason.find("nie wybrano żadnego źródła") != std::string::npos);
   CHECK(rig.proc().enabled);
   wait_media(engine, 3 * 48000 / 2);
   const uint64_t new_worker_at = media_now(engine);
@@ -4758,6 +4761,7 @@ TEST_CASE("encoder engine: processing in and out at a source switch never repeat
   auto& engine = rig.engine;
   REQUIRE(processing_running(engine, "s1"));
   wait_media(engine, 48000);
+  const uint64_t gaps_before = aes67_of(engine, "s1").gaps;
   rig.out->start_recording(media_now(engine));
   wait_media(engine, 48000);
   std::vector<uint64_t> back_at;  // the media time the station went back to AES67
@@ -4770,7 +4774,7 @@ TEST_CASE("encoder engine: processing in and out at a source switch never repeat
   }
   uint64_t from = 0;
   const Frames rec = rig.out->stop_recording(&from);
-  REQUIRE(rec.size() > 5 * 48000);
+  REQUIRE(rec.size() > 4 * 48000);  // about 5.5 s of recording, less the receiver's lag
   CHECK(rig.out->rx->stats().overruns == 0);
   constexpr uint64_t kAmbiguous = UINT64_MAX;
   using Where = std::unordered_map<uint64_t, uint64_t>;
@@ -4828,6 +4832,9 @@ TEST_CASE("encoder engine: processing in and out at a source switch never repeat
   CHECK(a.repeated == 0);
   CHECK(a.backwards == 0);
   CHECK(a.off_timeline == 0);
+  // the pause at each enter and leave is a delay change the output expects: no counted gap
+  MESSAGE("AES67 gaps through six switches: " << aes67_of(engine, "s1").gaps - gaps_before);
+  CHECK(aes67_of(engine, "s1").gaps == gaps_before);
 
   // the stream (FLAC, 16 bit; two frames in a row tell a position): no timeline of its own, but
   // after each stretch of Icecast the AES67 audio goes on from where the input is now, not from

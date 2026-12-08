@@ -242,6 +242,9 @@ inline constexpr const char* kPreviousCrashReason =
 // The reason of a station whose playing source is not processed (ProcessingReason::SourceBypassed).
 inline constexpr const char* kSourceBypassedReason =
     "źródło bez processingu — grające źródło stacji nie jest wybrane do processingu (Stereo Tool czeka)";
+// Processing is configured but no source is selected: there is no Stereo Tool at all (ProcessingReason::NoSource).
+inline constexpr const char* kNoSourceReason =
+    "processing skonfigurowany, ale nie wybrano żadnego źródła — sygnał stacji idzie bez processingu";
 
 // What a ProcessingWorker runs with, fixed for its lifetime.
 struct ProcessingSettings {
@@ -401,7 +404,11 @@ class ProcessingWorker {
   // nothing more to the streams nor the AES67 output (faded_out()). For a switch away from this
   // worker: the station's new path fades in once faded_out() (the engine waits for it, bounded).
   void fade_out() { fade_wanted_.store(true, std::memory_order_relaxed); }
-  bool faded_out() const { return faded_out_.load(std::memory_order_acquire); }
+  // Not while a resume() is pending: the output thread clears its flag when it handles the resume
+  // (up to ~20 ms later), and until then the worker may still deliver, so "faded out" must not be true.
+  bool faded_out() const {
+    return faded_out_.load(std::memory_order_acquire) && !resume_.load(std::memory_order_acquire);
+  }
   // Any thread: undoes fade_out() (a fade under way turns back, a faded-out worker comes back), for
   // a station whose playing source enters its processing again, or a fade out that did not finish.
   // The instance stays; what Stereo Tool still holds from before is not used: the output goes on

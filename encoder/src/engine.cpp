@@ -98,6 +98,7 @@ void stop_workers(std::vector<std::shared_ptr<Worker>> workers) {
 
 constexpr int64_t kFadeOutWaitNs = 500'000'000;  // an old processing worker's 5 ms fade out, at most
 constexpr int64_t kRouteRetryNs = 1'000'000'000;   // a fade out that did not finish: tried again after this
+constexpr int64_t kRoutePollNs = 10'000'000;       // housekeeping looks this often while a fade out is under way
 // Ruling S1: a Stereo Tool that fell behind is retried after these waits (the last one repeats),
 // and the count starts again after kRetryResetNs of processing.
 constexpr std::array<int64_t, 4> kRetryWaitsNs = {30'000'000'000LL, 120'000'000'000LL, 300'000'000'000LL, 600'000'000'000LL};
@@ -201,6 +202,9 @@ struct ProcessingRuntime {
   // feeds the streams and the AES67 output itself. Only the engine thread changes it (set_route).
   bool routed = false;
   int64_t route_retry_ns = 0;  // a route change that did not finish is tried again after this
+  // A fade out of the worker was asked for by route_housekeeping(): the worker still has the signal
+  // (routed) until faded_out(); the switch is given up at this time (0: none under way).
+  int64_t leaving_until_ns = 0;
   std::string key;          // as built (a secret: compared, never logged)
   int web_port = 0;         // as built
   std::string preset;       // the configured name it runs with
@@ -263,6 +267,7 @@ struct EncoderEngine::Impl {
   bool ptp_ever_locked = false;  // since start(): the outputs may send (spec §4)
   bool ptp_holdover = false;     // locked once, not now
 
+  std::atomic<bool> route_pending{false};  // a worker's fade out is under way: housekeeping ticks faster
   std::mutex hk_m;
   std::condition_variable hk_cv;
   bool hk_stop = false;
@@ -690,12 +695,21 @@ void EncoderEngine::Impl::update_processing(StationRuntime& rt, const EncoderCon
 // or left the processing's sources. The worker stays up. Out of processing: the worker fades out
 // over 5 ms and the station fades its own output in (the two ramps of a worker switched off);
 // into processing: the worker takes the signal up again on its next block, unprocessed first and
-// crossfading into processing (ProcessingWorker::resume), like a worker just built. false: a fade
-// out that did not finish (a Stereo Tool call that holds the output thread): the worker keeps the
-// signal, the next housekeeping tries again. The caller publishes the plan.
+// crossfading into processing (ProcessingWorker::resume), like a worker just built. This is the
+// apply_config path, which waits (at most kFadeOutWaitNs) for the fade out; route_housekeeping()
+// does the same in two ticks, without waiting. false: a fade out that did not finish (a Stereo
+// Tool call that holds the output thread): the worker keeps the signal, housekeeping tries again.
+// The caller publishes the plan.
 bool EncoderEngine::Impl::set_route(StationRuntime& rt, bool route) {
   ProcessingRuntime& p = rt.proc;
-  if (!p.worker || p.routed == route) return true;
+  if (!p.worker) return true;
+  if (p.routed == route) {
+    if (route && p.leaving_until_ns != 0) {  // a fade out under way turns back
+      p.worker->resume();
+      p.leaving_until_ns = 0;
+    }
+    return true;
+  }
   const std::string who = processing_who(rt.cfg.name);
   const std::string source = source_label(rt.selector.playing());
   if (route) {
@@ -707,9 +721,9 @@ bool EncoderEngine::Impl::set_route(StationRuntime& rt, bool route) {
   p.worker->fade_out();
   if (rt.aes67) rt.aes67->expect_hole();
   const int64_t until = platform::monotonic_ns() + kFadeOutWaitNs;
-  while ((!p.worker->faded_out() || p.worker->resume_pending()) && platform::monotonic_ns() < until)
-    platform::sleep_ns(1'000'000);
-  if (!p.worker->faded_out() || p.worker->resume_pending()) {
+  while (!p.worker->faded_out() && platform::monotonic_ns() < until) platform::sleep_ns(1'000'000);
+  p.leaving_until_ns = 0;
+  if (!p.worker->faded_out()) {
     p.worker->resume();  // keeps the signal: no fade out half done, no second writer
     p.route_retry_ns = platform::monotonic_ns() + kRouteRetryNs;
     log_warning(who + "wyjście processingu nie wyciszyło się w " + wait_text(kFadeOutWaitNs) + ", źródło " + source +
@@ -722,14 +736,43 @@ bool EncoderEngine::Impl::set_route(StationRuntime& rt, bool route) {
   return true;
 }
 
-// After a change of the playing source (and again while a route change keeps failing).
+// After a change of the playing source, in two ticks so that the housekeeping thread never sleeps
+// under the engine lock: the first starts the worker's fade out (the station still sends it the
+// signal, and housekeeping then ticks every kRoutePollNs), a later one switches the station's path
+// once faded_out(), or turns the fade back and tries again after kRouteRetryNs when the worker did
+// not fade out in kFadeOutWaitNs. Entering processing is one tick (the worker needs no waiting).
 void EncoderEngine::Impl::route_housekeeping(StationRuntime& rt, int64_t now) {
-  const ProcessingRuntime& p = rt.proc;
-  if (!p.worker || now < p.route_retry_ns) return;
+  ProcessingRuntime& p = rt.proc;
+  if (!p.worker) return;
   const bool route = source_processed(rt.cfg.processing, rt.selector.playing());
+  if (p.leaving_until_ns != 0) {
+    if (route) {
+      set_route(rt, true);  // back before it had faded out
+    } else if (p.worker->faded_out()) {
+      p.leaving_until_ns = 0;
+      p.routed = false;
+      ++rt.fade_in;
+      log_info(processing_who(rt.cfg.name) + "źródło " + source_label(rt.selector.playing()) +
+               " bez processingu (Stereo Tool czeka)");
+      publish(rt);
+    } else if (now >= p.leaving_until_ns) {
+      p.worker->resume();
+      p.leaving_until_ns = 0;
+      p.route_retry_ns = now + kRouteRetryNs;
+      log_warning(processing_who(rt.cfg.name) + "wyjście processingu nie wyciszyło się w " + wait_text(kFadeOutWaitNs) +
+                  ", źródło " + source_label(rt.selector.playing()) + " zostaje w processingu do następnej próby");
+    }
+    return;
+  }
   if (p.routed == route) return;
-  set_route(rt, route);
-  publish(rt);
+  if (route) {
+    set_route(rt, true);
+    publish(rt);
+  } else if (now >= p.route_retry_ns) {
+    p.worker->fade_out();
+    if (rt.aes67) rt.aes67->expect_hole();
+    p.leaving_until_ns = now + kFadeOutWaitNs;
+  }
 }
 
 // The old workers on web interface port `port` that a new worker of `rt` must let go first: the
@@ -1065,7 +1108,7 @@ void EncoderEngine::Impl::apply(const EncoderConfig& next) {
 void EncoderEngine::Impl::housekeeping_loop() {
   std::unique_lock hk(hk_m);
   while (!hk_stop) {
-    hk_cv.wait_for(hk, std::chrono::nanoseconds(kHousekeepingNs));
+    hk_cv.wait_for(hk, std::chrono::nanoseconds(route_pending.load() ? kRoutePollNs : kHousekeepingNs));
     if (hk_stop) break;
     hk.unlock();
     {
@@ -1107,6 +1150,9 @@ void EncoderEngine::Impl::housekeeping() {
     // a station without a worker: D follows the input latency (the worker syncs its own D)
     if (rt->aes67 && !rt->proc.routed && rt->aes67->delay() != aes67_base(*rt)) rt->aes67->set_delay(aes67_base(*rt));
   }
+  bool leaving = false;
+  for (const auto& [id, rt] : stations) leaving |= rt->proc.leaving_until_ns != 0;
+  route_pending.store(leaving);
   if (rx_changed) update_rx_set();
   release_rx_sets();
   aes67_housekeeping();
@@ -1439,9 +1485,10 @@ StationStatus EncoderEngine::Impl::station_status(const StationConfig& sc) const
   // selected, or the playing one is not): says so, unless Stereo Tool has an error to show
   if (rt && sc.processing.enabled && st.processing.state != ProcessingState::Error &&
       (!processing_runs(sc.processing) || (rt->proc.worker && !rt->proc.routed))) {
+    const bool none = !processing_runs(sc.processing);
     st.processing.state = ProcessingState::Bypass;
-    st.processing.reason_code = ProcessingReason::SourceBypassed;
-    st.processing.reason = detail::kSourceBypassedReason;
+    st.processing.reason_code = none ? ProcessingReason::NoSource : ProcessingReason::SourceBypassed;
+    st.processing.reason = none ? detail::kNoSourceReason : detail::kSourceBypassedReason;
     st.processing.cpu_pct = 0;
     st.processing.latency_ms = 0;
   }

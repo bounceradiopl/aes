@@ -391,6 +391,10 @@ test("processing states in Polish", () => {
   assert.equal(bypassed.kind, "");
   assert.equal(bypassed.text, "źródło bez processingu");
   assert.match(bypassed.title, /nie jest wybrane do processingu/);
+  const none = L.processingState(p({ state: "bypass", reason_code: "no_source", reason: "processing skonfigurowany, ale nie wybrano żadnego źródła — sygnał stacji idzie bez processingu" }), true);
+  assert.equal(none.kind, "warn");
+  assert.equal(none.text, "nie wybrano źródła processingu");
+  assert.match(none.title, /nie wybrano żadnego źródła/);
   assert.equal(L.processingState(p({ state: "off", web_port: 0 }), true).kind, "err");
   assert.equal(L.fmtPct(12.34), "12,3 %");
   assert.equal(L.fmtMs(7.66), "7,7 ms");

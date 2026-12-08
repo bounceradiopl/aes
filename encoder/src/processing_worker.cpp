@@ -589,6 +589,7 @@ std::string ProcessingWorker::reason_text(Reason why, uint64_t failure_id) const
     }
     case Reason::PreviousCrash: return kPreviousCrashReason;  // the engine's (a held station has no worker)
     case Reason::SourceBypassed: return kSourceBypassedReason;  // the engine's (the worker itself waits for blocks)
+    case Reason::NoSource: return kNoSourceReason;              // the engine's (there is no worker)
   }
   return {};
 }

@@ -1067,6 +1067,33 @@ TEST_CASE("processing: switched on and off, the worker and the station never bot
   CHECK(late.load() == 0);
 }
 
+TEST_CASE("processing: resume() brings a faded-out worker back, and faded_out() is false from the moment it is called") {
+  UseFake use;
+  Collector col;
+  Input input;
+  PW w(settings(col), "rs");
+  REQUIRE(feed_until(w, input, be::ProcessingState::Running));
+  feed(w, input, 9600);
+  for (int round = 0; round < 3; ++round) {
+    w.fade_out();
+    for (int k = 0; k < 500 && !w.faded_out(); ++k) feed(w, input, 480);
+    REQUIRE(w.faded_out());
+    feed(w, input, 4800);  // the station's last pushes before it takes the plan
+    w.resume();
+    // the output thread has not handled it yet, perhaps: the engine must not take "faded out" for true
+    // (it would hand the streams and the AES67 output to another writer while this one delivers again)
+    CHECK_FALSE(w.faded_out());
+    feed(w, input, 9600);
+    CHECK_FALSE(w.faded_out());
+    CHECK(w.status().state == be::ProcessingState::Running);
+  }
+  // a fade out right after a resume still ends
+  w.resume();
+  w.fade_out();
+  for (int k = 0; k < 500 && !w.faded_out(); ++k) feed(w, input, 480);
+  CHECK(w.faded_out());
+}
+
 TEST_CASE("processing: a new preset is loaded into the running instance, aligned, with crossfades") {
   UseFake use;
   TempDir dir("reload");
