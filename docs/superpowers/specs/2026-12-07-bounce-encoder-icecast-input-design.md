@@ -125,3 +125,32 @@ Ustalenie po rozmowie: dekoder MP3 to wbudowany dekoder biblioteki LAME (`hip_de
 - `ENCODER-INSTALL.md`: nowe rozdziały „Źródło stacji i wejście Icecast” (po „Wejścia AES67”) i „Eksport i import konfiguracji” (przy Ustawieniach); processing — wybór źródeł; numery dalszych rozdziałów i odwołania poprawione wszędzie (w tym instalator i CZYTAJ); „Co nowego w 1.4.0”.
 - `ENCODER-TESTING.md`: nowe testy ręczne.
 - Wersja 1.4.0 wszędzie tam, gdzie jest dziś 1.3.0.
+
+## 10. Ustalenia z wdrożenia
+
+Ta część zapisuje, co wdrożenie rozstrzygnęło inaczej albo dokładniej niż §1–9. Gdy tekst różni się od wcześniejszych części, obowiązuje ten rozdział.
+
+### Wejście Icecast
+- **FLAC w Ogg** (zamiast `FLAC__stream_decoder_init_ogg_stream` z §5): strumień Ogg jest dzielony na pakiety przez libogg, a pakiety dekoduje natywny dekoder libFLAC. Obie biblioteki są te same co wcześniej (bez nowej zależności). Dekoder jest dzięki temu dekoderem „pchanym”: nie wywołuje zwrotnie czytania z gniazda. Ramka FLAC, której rozmiar bloku albo częstotliwość próbkowania nie zgadza się z nagłówkiem STREAMINFO, jest odrzucana.
+- **Limit wyjścia dekodera**: jedno wywołanie `feed()` oddaje najwyżej 65 536 ramek (około 1,4 s przy 48 kHz). Niedekodowane dane zostają w kolejce, a `pending()` mówi, że można dekodować dalej bez nowych bajtów; czytnik woła `feed({})`, póki `pending()` jest prawdą. Limitu błędu zamiast tego nie ma: ucięłby poprawny FLAC z długą ciszą (podramki stałe).
+- **Zegar**: dopasowanie robi ten sam `RateController` z rdzenia co dla innych strumieni, ale za 30-sekundowym wygładzeniem poziomu bufora (filtr dolnoprzepustowy w `IcecastInputBuffer`, bez zmian w rdzeniu), żeby bloki serwera po 250–500 ms nie modulowały wysokości dźwięku. Korekta jest ≤ ±500 ppm (około 0,9 centa, nie do usłyszenia), a ustala się w ciągu **kilkudziesięciu minut** (okres własny pętli około 8 min); „stała czasowa rzędu minut” z §5 była celem, nie wymaganiem.
+- **Bufor**: czytnik wstrzymuje czytanie z gniazda, gdy bufor ma więcej niż około 1,05 s (cel 1 s plus 50 ms). Odtwarzanie rusza, gdy bufor ma 1 s; nadmiar jest obcinany przy starcie tylko powyżej 1,5 s. Przepełnienie (> 3 s) działa jak w §5.
+- **Stan**: błąd i czas do następnej próby to osobne pola (`error` i `retry_in_s` w `/api/live`); panel składa je w jeden tekst („brak strumienia: serwer odpowiedział 404, ponowne łączenie za 5 s”).
+- **Użytkownik wejścia Icecast** włączonego wejścia nie może zawierać „:” ani znaków sterujących (inaczej Basic auth się psuje; tę samą regułę mają użytkownicy strumieni).
+
+### Źródło stacji i przełączanie awaryjne
+- **Sygnał AES67 dla automatu** to pakiet z ostatnich **250 ms** (przeciążenie `RxStream::has_signal(now, within_ns)` w rdzeniu, dodane bez zmiany starego zachowania). „Brak pakietów przez 2 s” z §6 liczy się więc od ostatniego pakietu (po 250 ms okna sygnał znika, po kolejnych 2 s i kroku części porządkowej co ~100 ms stacja przełącza): przełączenie następuje po około **2,4 s** od utraty pakietów. Gdyby użyć okna 1 s z `has_signal`, trwałoby to o prawie sekundę dłużej.
+- **Oba źródła złe**: przyczyna „brak sygnału na obu źródłach”, stacja zostaje przy głównym.
+- **Przyczyna przy źródle** (np. „brak sygnału AES67”) jest pokazywana tylko, gdy stacja gra z zapasowego źródła. Przy głównym jej nie ma.
+- **Powody processingu**: `source_bypassed` (grające źródło nie jest wybrane do processingu; Stereo Tool czeka) i `no_source` (processing skonfigurowany, ale nie wybrano żadnego źródła). W panelu: „źródło bez processingu” i „nie wybrano źródła processingu”.
+- Część porządkowa silnika wykonuje przełączanie w dwóch fazach: wybór trasy pod blokadą silnika, a wszelkie czekanie (np. na ponowne połączenie) poza nią.
+
+### Import
+- Stacja z processingiem bez klucza licencji (po łączeniu haseł i kluczy) jest importowana z processingiem **wyłączonym** i ostrzeżeniem; wyszczuplony eksport (bez kluczy) da się więc zawsze zaimportować.
+- To samo dotyczy presetu, którego nie ma na tym komputerze: processing tej stacji jest importowany wyłączony, z ostrzeżeniem „brak presetu … na tym komputerze — wgraj go i włącz processing”.
+- Włączone wejście Icecast z użytkownikiem, ale bez hasła: ostrzeżenie „wpisz je po imporcie” (wejście jest importowane tak, jak jest).
+- Plik bez listy stacji `stations` (nie plik Bounce Encoder) jest odrzucany: „to nie jest plik konfiguracji Bounce Encoder”.
+- Kopia `config.json.bak-…` zawiera **pełną** konfigurację, także hasła i klucze, i nie jest usuwana automatycznie.
+
+### Panel
+- Znaczek wyjścia AES67 nazywa się „Wyjście AES67” (nie samo „AES67”), a znaczek źródła „Źródło: AES67” / „Źródło: Icecast”, żeby ich nie mylić.

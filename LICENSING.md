@@ -50,6 +50,8 @@ przy budowaniu do folderu `encoder-licenses/` obok programów, a instalator kopi
 | libFLAC | 1.4.3 | BSD-3-Clause | wkompilowana statycznie |
 | libsamplerate | 0.2.2 | BSD-2-Clause | wkompilowana statycznie (`third_party/libsamplerate`) |
 
+Od wersji 1.4 LAME (dekoder `hip_decode`), fdk-aac (dekoder) i libFLAC służą też do **dekodowania** strumienia na wejściu Icecast Bounce Encodera. To te same biblioteki, w ten sam sposób dołączone: bez nowej biblioteki i bez zmiany licencji.
+
 Źródła kodeków (te same archiwa dla każdego buildu; sumy z `cmake/codecs.cmake`):
 
 | Biblioteka | Archiwum źródłowe | SHA-256 |
@@ -85,7 +87,7 @@ Processing stacji w Bounce Encoder 1.1 używa biblioteki **Stereo Tool** (`libSt
   potrzebuje własnego klucza licencji od Thimeo.
 - Biblioteka jest dołączona do **pełnego** instalatora Bounce Encoder **dla Bounce** (BOUNCE SP.
   Z O.O. jest licencjobiorcą Stereo Tool), budowanego lokalnie (`makensis /DWITH_STEREOTOOL=…`,
-  ENCODER-INSTALL.md, rozdział 18). **Przekazanie instalatora albo pliku `libStereoTool_64.dll`
+  ENCODER-INSTALL.md, rozdział 19). **Przekazanie instalatora albo pliku `libStereoTool_64.dll`
   poza Bounce wymaga zgody Thimeo**, a odbiorca potrzebuje własnych licencji Stereo Tool. Bez tego
   pliku Bounce Encoder działa jak wersja 1.0: processing jest niedostępny, stacje nadają sygnał bez
   processingu.
@@ -142,7 +144,7 @@ uprawnienie zachować albo usunąć ze swojej wersji.
 
 To opis przyjętych zasad, nie porada prawna.
 
-Bez tego pliku Bounce Encoder działa z MP3 i FLAC, a strumienie AAC są wyłączone z wyjaśnieniem w
+Bez tego pliku Bounce Encoder działa z MP3 i FLAC, a strumienie AAC (także odbiór AAC na wejściu Icecast) są wyłączone z wyjaśnieniem w
 panelu.
 
 Osobna licencja dla Ricochetu (wyżej) nie obejmuje kodeków ani Stereo Tool: mają one własne licencje (Stereo Tool: licencja Thimeo). Ricochet, który chce używać AAC, korzysta z fdk-aac na licencji Fraunhofera (z jej warunkami i bez licencji patentowej) albo z innego kodera AAC.
