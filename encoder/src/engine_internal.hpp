@@ -239,6 +239,10 @@ class StreamWorker {
 inline constexpr const char* kPreviousCrashReason =
     "awaria przy poprzednim uruchomieniu — processing wyłączony, uruchom ponownie ręcznie (Uruchom ponownie processing)";
 
+// The reason of a station whose playing source is not processed (ProcessingReason::SourceBypassed).
+inline constexpr const char* kSourceBypassedReason =
+    "źródło bez processingu — grające źródło stacji nie jest wybrane do processingu (Stereo Tool czeka)";
+
 // What a ProcessingWorker runs with, fixed for its lifetime.
 struct ProcessingSettings {
   std::string license_key;  // the effective key (the station's, else the default); a secret: never logged
@@ -398,6 +402,18 @@ class ProcessingWorker {
   // worker: the station's new path fades in once faded_out() (the engine waits for it, bounded).
   void fade_out() { fade_wanted_.store(true, std::memory_order_relaxed); }
   bool faded_out() const { return faded_out_.load(std::memory_order_acquire); }
+  // Any thread: undoes fade_out() (a fade under way turns back, a faded-out worker comes back), for
+  // a station whose playing source enters its processing again, or a fade out that did not finish.
+  // The instance stays; what Stereo Tool still holds from before is not used: the output goes on
+  // at the next input frame, unprocessed, and crossfades into processing like a new session (the
+  // licence is not checked again). The station's streams and AES67 output are set, and the station
+  // pushes again, after this call. resume_pending() is true until the output thread did it (within
+  // its 20 ms look at the flags, or at the first block that arrives, whichever is first).
+  void resume() {
+    fade_wanted_.store(false, std::memory_order_relaxed);
+    resume_.store(true, std::memory_order_release);
+  }
+  bool resume_pending() const { return resume_.load(std::memory_order_acquire); }
   ProcessingStatus status() const;
   // Any thread: whether the station output is on the meter wall. Only then does the output thread
   // look at the samples it delivers (spec §5: no extra work for a station without the meter).
@@ -439,6 +455,7 @@ class ProcessingWorker {
   void run();
   void take_outputs();
   void sync_aes67_delay();  // output thread: the AES67 output's delay = base + delay_frames()
+  void resume_output();     // output thread: resume()
   void begin_restart();
   void resume_session();
   bool preset_pending() const;
@@ -487,6 +504,7 @@ class ProcessingWorker {
   bool resume_after_save_ = false;  // in the bypass for a save: back into processing once it is over
   GainRamp fade_{1.0};          // fade_out(): the output level
   bool fading_ = false;
+  bool fade_up_ = false;  // resume() turned a fade out back: fading_ ends when the level is 1 again
   bool faded_ = false;
   int64_t job_posted_ns_ = 0;  // when the block at the Stereo Tool thread was handed over
   int64_t window_ns_ = 0;      // start of the backlog window (0: backlog under kBehindFrames)
@@ -507,6 +525,7 @@ class ProcessingWorker {
   std::atomic<bool> preset_change_{false};
   std::atomic<bool> fade_wanted_{false};
   std::atomic<bool> faded_out_{false};
+  std::atomic<bool> resume_{false};
   std::atomic<bool> running_{true};
   std::atomic<bool> stopped_{false};
   std::thread out_thread_;

@@ -441,6 +441,8 @@
         }
         case "crash": return err("awaria: uruchom ponownie usługę");
         case "previous_crash": return err("wyłączony po awarii usługi · uruchom ponownie processing");
+        // processing is configured, the playing source is not one of its sources: Stereo Tool waits, nothing is wrong
+        case "source_bypassed": return { kind: "", text: "źródło bez processingu", title: title || "źródło bez processingu" };
         case "process": return err("błąd Stereo Tool");
         case "setup": return err(p.reason || "błąd uruchomienia Stereo Tool");
         default: return err(p.reason || "bez processingu");

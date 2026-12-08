@@ -588,6 +588,7 @@ std::string ProcessingWorker::reason_text(Reason why, uint64_t failure_id) const
       return "zapis presetu Stereo Tool (do jego końca sygnał bez processingu)";
     }
     case Reason::PreviousCrash: return kPreviousCrashReason;  // the engine's (a held station has no worker)
+    case Reason::SourceBypassed: return kSourceBypassedReason;  // the engine's (the worker itself waits for blocks)
   }
   return {};
 }
@@ -915,9 +916,14 @@ void ProcessingWorker::emit() {
         const double g = fade_.next();
         o[k * 2] = static_cast<float>(g * double(o[k * 2]));
         o[k * 2 + 1] = static_cast<float>(g * double(o[k * 2 + 1]));
-        if (!fade_.ramping()) {  // silent from here: the rest of the block is not handed over
-          out_n = k + 1;
-          break;
+        if (!fade_.ramping()) {
+          if (fade_up_) {  // resume(): back at full level
+            fading_ = false;
+            fade_up_ = false;
+          } else {  // silent from here: the rest of the block is not handed over
+            out_n = k + 1;
+            break;
+          }
         }
       }
     }
@@ -939,8 +945,37 @@ void ProcessingWorker::emit() {
   }
 }
 
+// resume(): a fade out under way turns back; a faded-out worker (its station sent it nothing since)
+// starts a new session at the next input frame, like resume_session(): unprocessed first (the
+// processed ring holds nothing before it), then a crossfade into processing once the licence
+// (already checked in this instance) allows. Nothing of the old tail is emitted: emitted_ moves
+// to the next input frame, and what Stereo Tool still held from before falls before session_start_.
+void ProcessingWorker::resume_output() {
+  if (faded_) {
+    faded_ = false;
+    fading_ = false;
+    fade_up_ = false;
+    fade_ = GainRamp(1.0);
+    emitted_ = written_;
+    if (mode_ != Mode::Dry) {
+      mix_ = GainRamp(0.0);
+      session_start_ = written_;
+      proc_end_ = written_;
+      mode_ = Mode::Probation;
+      licence_ok_ = core_->licence.load() == 1;
+      if (!licence_ok_) set_state(ProcessingState::Bypass, Reason::LicenceCheck);
+    }
+    faded_out_.store(false, std::memory_order_release);
+  } else if (fading_ && !fade_up_) {
+    fade_up_ = true;
+    fade_.set_target(1.0);
+  }
+  resume_.store(false, std::memory_order_release);  // last: resume_pending() false means all of it is done
+}
+
 void ProcessingWorker::run() {
   while (running_.load(std::memory_order_relaxed)) {
+    if (resume_.load(std::memory_order_acquire)) resume_output();
     take_outputs();
     if (restart_.exchange(false)) restart_wanted_ = true;
     if (preset_change_.exchange(false)) reload_wanted_ = true;
@@ -962,6 +997,7 @@ void ProcessingWorker::run() {
     uint64_t pos = 0;
     const size_t n = in_.pop(block_.data(), kBlockFrames, kPopWaitMs, &pos);
     if (n == 0) continue;
+    if (resume_.load(std::memory_order_acquire)) resume_output();  // set before this block was pushed
     take_outputs();  // outputs set while it waited go with this block already
     for (size_t k = 0; k < n; ++k) {
       const size_t f = size_t((written_ + int64_t(k)) & kRingMask);

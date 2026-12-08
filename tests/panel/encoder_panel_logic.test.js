@@ -386,6 +386,11 @@ test("processing states in Polish", () => {
   assert.equal(held.kind, "err");
   assert.equal(held.text, "wyłączony po awarii usługi · uruchom ponownie processing");
   assert.match(held.title, /awaria przy poprzednim uruchomieniu/);
+  // configured, but the playing source is not one the processing is applied to: neutral, not an error
+  const bypassed = L.processingState(p({ state: "bypass", reason_code: "source_bypassed", reason: "źródło bez processingu — grające źródło stacji nie jest wybrane do processingu (Stereo Tool czeka)" }), true);
+  assert.equal(bypassed.kind, "");
+  assert.equal(bypassed.text, "źródło bez processingu");
+  assert.match(bypassed.title, /nie jest wybrane do processingu/);
   assert.equal(L.processingState(p({ state: "off", web_port: 0 }), true).kind, "err");
   assert.equal(L.fmtPct(12.34), "12,3 %");
   assert.equal(L.fmtMs(7.66), "7,7 ms");

@@ -97,6 +97,7 @@ void stop_workers(std::vector<std::shared_ptr<Worker>> workers) {
 // ---- processing ----
 
 constexpr int64_t kFadeOutWaitNs = 500'000'000;  // an old processing worker's 5 ms fade out, at most
+constexpr int64_t kRouteRetryNs = 1'000'000'000;   // a fade out that did not finish: tried again after this
 // Ruling S1: a Stereo Tool that fell behind is retried after these waits (the last one repeats),
 // and the count starts again after kRetryResetNs of processing.
 constexpr std::array<int64_t, 4> kRetryWaitsNs = {30'000'000'000LL, 120'000'000'000LL, 300'000'000'000LL, 600'000'000'000LL};
@@ -185,9 +186,21 @@ struct InputEntry {
   std::shared_ptr<const StationPlan::Input> plan_input;
 };
 
+// Stereo Tool runs for the station while processing is configured and has a source to run on.
+static bool processing_runs(const ProcessingConfig& p) { return p.enabled && (p.sources.aes67 || p.sources.icecast); }
+// The playing source `source` is one the processing is applied to (spec §6).
+static bool source_processed(const ProcessingConfig& p, StationSource source) {
+  return source == StationSource::Icecast ? p.sources.icecast : p.sources.aes67;
+}
+
 // The Stereo Tool processing of a running station (none: worker null).
 struct ProcessingRuntime {
   std::shared_ptr<ProcessingWorker> worker;
+  // The station's mix goes through the worker (plan->processing). False while the playing source is
+  // not one of the processing's sources: the worker stays up, unfed and faded out, and the station
+  // feeds the streams and the AES67 output itself. Only the engine thread changes it (set_route).
+  bool routed = false;
+  int64_t route_retry_ns = 0;  // a route change that did not finish is tried again after this
   std::string key;          // as built (a secret: compared, never logged)
   int web_port = 0;         // as built
   std::string preset;       // the configured name it runs with
@@ -296,6 +309,8 @@ struct EncoderEngine::Impl {
   ProcessingWanted processing_wanted(const EncoderConfig& next, size_t index) const;
   static bool replaces(const ProcessingRuntime& p, const ProcessingWanted& w);
   void fade_out_leaving_workers(const EncoderConfig& next);
+  bool set_route(StationRuntime& rt, bool route);
+  void route_housekeeping(StationRuntime& rt, int64_t now);
   void update_processing(StationRuntime& rt, const EncoderConfig& next, size_t index,
                          std::vector<std::shared_ptr<ProcessingWorker>>& finished);
   std::vector<std::shared_ptr<const std::atomic<bool>>> port_holders(int port, const StationRuntime& rt,
@@ -364,7 +379,7 @@ void EncoderEngine::Impl::hold_after_unclean_end(const EncoderConfig& cfg) {
     if (previous.find("processing=1") != std::string::npos) {
       std::string names;
       for (const StationConfig& sc : cfg.stations) {
-        if (!sc.enabled || !sc.processing.enabled) continue;
+        if (!sc.enabled || !processing_runs(sc.processing)) continue;
         held.insert(sc.id);
         names += (names.empty() ? "„" : ", „") + sc.name + "”";
       }
@@ -400,7 +415,7 @@ void EncoderEngine::Impl::release_changed_holds(const EncoderConfig& next) {
       ++it;
       continue;
     }
-    if (now < next.stations.size() && next.stations[now].processing.enabled && next.stations[now].enabled)
+    if (now < next.stations.size() && processing_runs(next.stations[now].processing) && next.stations[now].enabled)
       log_info(processing_who(next.stations[now].name) + "zmiana ustawień processingu: processing wraca po awarii przy poprzednim uruchomieniu");
     it = held.erase(it);
   }
@@ -580,7 +595,7 @@ static std::vector<std::shared_ptr<StreamWorker>> active_streams(const StationRu
 EncoderEngine::Impl::ProcessingWanted EncoderEngine::Impl::processing_wanted(const EncoderConfig& next, size_t index) const {
   const StationConfig& sc = next.stations[index];
   ProcessingWanted w;
-  w.want = sc.processing.enabled;
+  w.want = processing_runs(sc.processing);
   if (w.want) {
     w.key = effective_stereotool_key(next, sc);
     // the station's own slot (ruling S3: never renumbered, so other stations' edits never move
@@ -612,9 +627,11 @@ void EncoderEngine::Impl::update_processing(StationRuntime& rt, const EncoderCon
   const int port = w.port;
   std::shared_ptr<const std::atomic<bool>> old_instance;  // a replaced worker's: the same home folder
   if (replaces(p, w)) {
-    p.worker->fade_out();  // apply() asked for it already and waited for every station at once
-    if (rt.aes67) rt.aes67->expect_hole();
-    if (!p.worker->faded_out()) {
+    const bool was_routed = p.routed;
+    // a worker the station sends nothing has faded out already (and never would: it emits when a block comes)
+    if (was_routed) p.worker->fade_out();  // apply() asked for it already and waited for every station at once
+    if (was_routed && rt.aes67) rt.aes67->expect_hole();
+    if (was_routed && !p.worker->faded_out()) {
       // its output thread must be done before the station's new path hands anything to the streams
       log_warning(who + "wyjście processingu nie wyciszyło się w " + wait_text(kFadeOutWaitNs) + ", zatrzymane");
       p.worker->stop();
@@ -623,7 +640,7 @@ void EncoderEngine::Impl::update_processing(StationRuntime& rt, const EncoderCon
     old_instance = p.worker->instance_gone();
     finished.push_back(std::move(p.worker));
     p = ProcessingRuntime{};
-    ++rt.fade_in;
+    if (was_routed) ++rt.fade_in;
   }
   if (!want) return;
   if (held.count(sc.id)) return;  // the crash-loop guard: no worker until a restart by hand (station_status says so)
@@ -655,6 +672,9 @@ void EncoderEngine::Impl::update_processing(StationRuntime& rt, const EncoderCon
     p.web_port = port;
     p.preset = sc.processing.preset;
     p.preset_path = path;
+    // a new worker is fed from its first block: seamless (its Stereo Tool is not ready yet, the
+    // signal passes unprocessed and no delay); one for a source that is not processed waits unfed
+    p.routed = source_processed(sc.processing, rt.selector.playing());
     log_info(who + "włączony, preset „" + sc.processing.preset + "”, interfejs WWW Stereo Tool: http://127.0.0.1:" +
              std::to_string(port) + "/ (tylko na tym komputerze)");
   } else if (path != p.preset_path || !same_preset_name(p.preset, sc.processing.preset)) {
@@ -663,6 +683,53 @@ void EncoderEngine::Impl::update_processing(StationRuntime& rt, const EncoderCon
     p.preset_path = path;
     log_info(who + "nowy preset „" + sc.processing.preset + "”");
   }
+  set_route(rt, source_processed(sc.processing, rt.selector.playing()));
+}
+
+// The station's mix goes through the worker (true) or past it (false): the playing source entered
+// or left the processing's sources. The worker stays up. Out of processing: the worker fades out
+// over 5 ms and the station fades its own output in (the two ramps of a worker switched off);
+// into processing: the worker takes the signal up again on its next block, unprocessed first and
+// crossfading into processing (ProcessingWorker::resume), like a worker just built. false: a fade
+// out that did not finish (a Stereo Tool call that holds the output thread): the worker keeps the
+// signal, the next housekeeping tries again. The caller publishes the plan.
+bool EncoderEngine::Impl::set_route(StationRuntime& rt, bool route) {
+  ProcessingRuntime& p = rt.proc;
+  if (!p.worker || p.routed == route) return true;
+  const std::string who = processing_who(rt.cfg.name);
+  const std::string source = source_label(rt.selector.playing());
+  if (route) {
+    p.worker->resume();
+    p.routed = true;
+    log_info(who + "źródło " + source + " przetwarzane");
+    return true;
+  }
+  p.worker->fade_out();
+  if (rt.aes67) rt.aes67->expect_hole();
+  const int64_t until = platform::monotonic_ns() + kFadeOutWaitNs;
+  while ((!p.worker->faded_out() || p.worker->resume_pending()) && platform::monotonic_ns() < until)
+    platform::sleep_ns(1'000'000);
+  if (!p.worker->faded_out() || p.worker->resume_pending()) {
+    p.worker->resume();  // keeps the signal: no fade out half done, no second writer
+    p.route_retry_ns = platform::monotonic_ns() + kRouteRetryNs;
+    log_warning(who + "wyjście processingu nie wyciszyło się w " + wait_text(kFadeOutWaitNs) + ", źródło " + source +
+                " zostaje w processingu do następnej próby");
+    return false;
+  }
+  p.routed = false;
+  ++rt.fade_in;
+  log_info(who + "źródło " + source + " bez processingu (Stereo Tool czeka)");
+  return true;
+}
+
+// After a change of the playing source (and again while a route change keeps failing).
+void EncoderEngine::Impl::route_housekeeping(StationRuntime& rt, int64_t now) {
+  const ProcessingRuntime& p = rt.proc;
+  if (!p.worker || now < p.route_retry_ns) return;
+  const bool route = source_processed(rt.cfg.processing, rt.selector.playing());
+  if (p.routed == route) return;
+  set_route(rt, route);
+  publish(rt);
 }
 
 // The old workers on web interface port `port` that a new worker of `rt` must let go first: the
@@ -687,7 +754,9 @@ void EncoderEngine::Impl::fade_out_leaving_workers(const EncoderConfig& next) {
   for (size_t index = 0; index < next.stations.size(); ++index) {
     const StationConfig& sc = next.stations[index];
     auto it = stations.find(sc.id);
-    if (!sc.enabled || it == stations.end() || !replaces(it->second->proc, processing_wanted(next, index))) continue;
+    if (!sc.enabled || it == stations.end() || !it->second->proc.routed ||
+        !replaces(it->second->proc, processing_wanted(next, index)))
+      continue;
     it->second->proc.worker->fade_out();
     if (it->second->aes67) it->second->aes67->expect_hole();  // the hole until publish() is no gap
     leaving.push_back(it->second->proc.worker.get());
@@ -710,14 +779,18 @@ void EncoderEngine::Impl::publish(StationRuntime& rt) {
   plan->latency_frames = latency ? latency : kDefaultLatencyFrames;
   rt.latency_frames = plan->latency_frames;
   std::vector<std::shared_ptr<StreamWorker>> streams = active_streams(rt);
-  if (rt.proc.worker) {
-    rt.proc.worker->set_meter_wanted(rt.cfg.meter_output);  // measured only while on the meter wall
+  if (rt.proc.worker) rt.proc.worker->set_meter_wanted(rt.cfg.meter_output);  // measured only while on the meter wall
+  if (rt.proc.routed) {
     // the worker feeds the streams and the AES67 output (taken at its next block, before the
     // station's first push); a worker that went has faded out before this (update_processing)
     rt.proc.worker->set_streams(std::move(streams));
     rt.proc.worker->set_aes67(rt.aes67, aes67_base(rt));
     plan->processing = rt.proc.worker;
   } else {
+    if (rt.proc.worker) {  // up but not on the signal path: it holds no stream nor the AES67 output
+      rt.proc.worker->set_streams({});
+      rt.proc.worker->set_aes67(nullptr);
+    }
     plan->streams = std::move(streams);
     plan->aes67 = rt.aes67;
   }
@@ -734,11 +807,11 @@ void EncoderEngine::Impl::publish(StationRuntime& rt) {
 
 uint32_t EncoderEngine::Impl::aes67_base(const StationRuntime& rt) {
   // a station with processing gets one more block: the worker's output thread runs a block behind
-  return rt.latency_frames + kAes67TickFrames + kAes67MarginFrames + (rt.proc.worker ? kAes67MarginFrames : 0);
+  return rt.latency_frames + kAes67TickFrames + kAes67MarginFrames + (rt.proc.routed ? kAes67MarginFrames : 0);
 }
 
 uint32_t EncoderEngine::Impl::aes67_delay(const StationRuntime& rt) {
-  return aes67_base(rt) + (rt.proc.worker ? rt.proc.worker->delay_frames() : 0);
+  return aes67_base(rt) + (rt.proc.routed ? rt.proc.worker->delay_frames() : 0);
 }
 
 // The station's AES67 output from rt.cfg: built when switched on, rebuilt for another packet time,
@@ -1029,9 +1102,10 @@ void EncoderEngine::Impl::housekeeping() {
     }
     rt->station->collect();
     source_housekeeping(*rt, now);
+    route_housekeeping(*rt, now);
     processing_housekeeping(*rt, now);
     // a station without a worker: D follows the input latency (the worker syncs its own D)
-    if (rt->aes67 && !rt->proc.worker && rt->aes67->delay() != aes67_base(*rt)) rt->aes67->set_delay(aes67_base(*rt));
+    if (rt->aes67 && !rt->proc.routed && rt->aes67->delay() != aes67_base(*rt)) rt->aes67->set_delay(aes67_base(*rt));
   }
   if (rx_changed) update_rx_set();
   release_rx_sets();
@@ -1350,7 +1424,7 @@ StationStatus EncoderEngine::Impl::station_status(const StationConfig& sc) const
     ss.codec_library = codec_library_path(s.codec);
     st.streams.push_back(std::move(ss));
   }
-  if (rt && !rt->proc.worker && sc.processing.enabled && held.count(sc.id)) {
+  if (rt && !rt->proc.worker && processing_runs(sc.processing) && held.count(sc.id)) {
     st.processing.state = ProcessingState::Error;  // the crash-loop guard: the streams get the unprocessed mix
     st.processing.reason_code = ProcessingReason::PreviousCrash;
     st.processing.reason = detail::kPreviousCrashReason;
@@ -1360,6 +1434,16 @@ StationStatus EncoderEngine::Impl::station_status(const StationConfig& sc) const
     st.processing = p.worker->status();
     st.processing.retries = p.retries;
     if (p.retry_at_ns != 0) st.processing.retry_in_s = std::max<int64_t>(0, (p.retry_at_ns - now + 999'999'999) / 1'000'000'000);
+  }
+  // configured, but nothing of the station's signal goes through Stereo Tool now (no source
+  // selected, or the playing one is not): says so, unless Stereo Tool has an error to show
+  if (rt && sc.processing.enabled && st.processing.state != ProcessingState::Error &&
+      (!processing_runs(sc.processing) || (rt->proc.worker && !rt->proc.routed))) {
+    st.processing.state = ProcessingState::Bypass;
+    st.processing.reason_code = ProcessingReason::SourceBypassed;
+    st.processing.reason = detail::kSourceBypassedReason;
+    st.processing.cpu_pct = 0;
+    st.processing.latency_ms = 0;
   }
   st.processing.enabled = sc.processing.enabled;
   st.processing.preset = sc.processing.preset;
@@ -1436,7 +1520,7 @@ MeterLevels EncoderEngine::meter_levels() const {
         lv.signal = true;
         // the worker's output while it delivers; otherwise (no worker, or one fading out or not
         // delivering) the mix is what the streams get
-        if (rt->proc.worker) peak = rt->proc.worker->output_meter();
+        if (rt->proc.routed) peak = rt->proc.worker->output_meter();
         if (!peak) peak = rt->station->mix_meter();
       } else if (rt && kind == 'c') {
         if (rt->ice) {  // a disabled Icecast input stays on the wall and reads no signal
