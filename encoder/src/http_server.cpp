@@ -797,6 +797,7 @@ json stations_diff(const EncoderConfig& prev, const EncoderConfig& next) {
 // file that is not there is written from `current` instead.
 std::string write_backup(const std::string& config_path, const EncoderConfig& current, std::string* error) {
   namespace fs = std::filesystem;
+  if (config_path.empty()) return {};  // nothing is saved without a file: no copy of the secrets anywhere else either
   const std::string base = config_path + ".bak-" + format_time(local_time(now_time()), "%Y%m%d-%H%M%S");
   std::string target = base;
   std::error_code ec;
@@ -981,8 +982,9 @@ struct EncoderHttpServer::Impl {
   // uploaded: refused, as Stereo Tool could not load it (the station would run unprocessed). A
   // station that already ran with it keeps it (a preset removed from the folder by hand does not
   // block other changes); a disabled station may name one still to be uploaded.
-  std::vector<EncoderConfigIssue> missing_presets(const EncoderConfig& next, const EncoderConfig& prev) const {
-    std::vector<EncoderConfigIssue> issues;
+  // The stations (indexes in `next`) whose processing would run with a preset that is not uploaded.
+  std::vector<size_t> stations_missing_preset(const EncoderConfig& next, const EncoderConfig& prev) const {
+    std::vector<size_t> out;
     std::vector<PresetInfo> stored;
     bool listed = false;
     for (size_t i = 0; i < next.stations.size(); ++i) {
@@ -998,7 +1000,16 @@ struct EncoderHttpServer::Impl {
         listed = true;
       }
       if (std::any_of(stored.begin(), stored.end(), [&](const PresetInfo& s) { return same_preset_name(s.name, p.preset); })) continue;
-      issues.push_back({station_path(i) + ".processing.preset", "Stacja " + station_name(st, i) + ": preset Stereo Tool „" + p.preset +
+      out.push_back(i);
+    }
+    return out;
+  }
+
+  std::vector<EncoderConfigIssue> missing_presets(const EncoderConfig& next, const EncoderConfig& prev) const {
+    std::vector<EncoderConfigIssue> issues;
+    for (const size_t i : stations_missing_preset(next, prev)) {
+      const StationConfig& st = next.stations[i];
+      issues.push_back({station_path(i) + ".processing.preset", "Stacja " + station_name(st, i) + ": preset Stereo Tool „" + st.processing.preset +
                                                                      "” nie jest wgrany: wgraj go w oknie presetów albo wybierz inny"});
     }
     return issues;
@@ -1024,6 +1035,12 @@ struct EncoderHttpServer::Impl {
                     {"stations", {{"added", json::array()}, {"changed", json::array()}, {"removed", json::array()}}},
                     {"streams_disabled", json::array()},
                     {"settings_changed", json::array()}};
+    // a file that is not a configuration (no list of stations) is no import
+    if (!file.contains("stations") || !file["stations"].is_array()) {
+      plan.preview["errors"] = json::array(
+          {{{"field", "stations"}, {"message", "to nie jest plik konfiguracji Bounce Encoder (brak listy stacji „stations”)"}}});
+      return plan;
+    }
     file.erase("export");
     file.erase("password_hash");
     file.erase("next_station_number");
@@ -1036,23 +1053,39 @@ struct EncoderHttpServer::Impl {
     retire_reused_ids(*next, prev);
     merge_passwords(*next, prev);
 
-    json warnings = json::array(), disabled = json::array();
+    json warnings = json::array();
+    std::vector<std::pair<size_t, std::string>> disabled_streams;  // station index, mount (the label needs the id normalize_config gives)
     for (size_t i = 0; i < next->stations.size(); ++i) {
       StationConfig& st = next->stations[i];
       for (StreamConfig& str : st.streams) {
         if (!str.enabled || !str.password.empty()) continue;
         str.enabled = false;
-        disabled.push_back({{"station", st.name}, {"mount", str.mount}});
+        disabled_streams.emplace_back(i, str.mount);
       }
       if (st.processing.enabled && effective_stereotool_key(*next, st).empty()) {
         st.processing.enabled = false;
         warnings.push_back({{"field", station_path(i) + ".processing.enabled"},
                             {"message", "Stacja " + station_name(st, i) + ": processing Stereo Tool zaimportowano jako wyłączony, bo brakuje klucza licencji (wpisz go i włącz processing)"}});
       }
+      // an Icecast input with a user but no password (a lean export): imported as it is, the user fills it in
+      if (st.icecast_input.enabled && !st.icecast_input.user.empty() && st.icecast_input.password.empty())
+        warnings.push_back({{"field", station_path(i) + ".icecast_input.password"},
+                            {"message", "Stacja " + station_name(st, i) + ": wejście Icecast ma użytkownika, ale nie ma hasła — wpisz je po imporcie"}});
     }
     std::vector<std::string> notices = normalize_config(*next);
     std::vector<EncoderConfigIssue> issues = validate_config(*next);
-    if (issues.empty()) issues = missing_presets(*next, prev);
+    // a preset that is not on this computer does not stop an import (R13): processing comes in off
+    if (issues.empty())
+      for (const size_t i : stations_missing_preset(*next, prev)) {
+        StationConfig& st = next->stations[i];
+        warnings.push_back({{"field", station_path(i) + ".processing.preset"},
+                            {"message", "Stacja " + station_name(st, i) + ": brak presetu „" + st.processing.preset +
+                                            "” na tym komputerze — wgraj go i włącz processing"}});
+        st.processing.enabled = false;
+      }
+    json disabled = json::array();
+    for (const auto& [i, mount] : disabled_streams)
+      disabled.push_back({{"station", station_label(next->stations[i].name, next->stations[i].id)}, {"mount", mount}});
     if (issues.empty())
       for (const EncoderConfigIssue& w : config_warnings(*next)) warnings.push_back({{"field", w.field}, {"message", w.message}});
     else

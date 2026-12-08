@@ -3341,4 +3341,111 @@ TEST_CASE("encoder HTTP: a preset that is not uploaded blocks processing only wh
   CHECK(json::parse(r->body)["issues"][0]["field"] == "stations[0].processing.preset");
 }
 
+TEST_CASE("encoder HTTP: a preset missing on this computer comes in with processing switched off (import), PUT still refuses it") {
+  Fixture f;  // no presets folder: nothing is uploaded
+  f.setup_and_login();
+  json st = station_json("Radio", true, "haslo-strumienia");
+  st["processing"] = {{"enabled", true}, {"preset", "Brak.sts"}, {"license_key", "<klucz-stereo-tool>"}, {"sources", {{"aes67", true}, {"icecast", false}}}};
+  CHECK(f.post("/api/stations", st)->status == 400);  // PUT/POST: refused as before
+  const json file = {{"version", 1}, {"stations", json::array({st})}};
+
+  const std::string expected = "Stacja „Radio”: brak presetu „Brak.sts” na tym komputerze — wgraj go i włącz processing";
+  for (const char* path : {"/api/config/import?dry_run=1", "/api/config/import"}) {
+    auto r = f.client->Post(path, f.auth, file.dump(), "application/json");
+    REQUIRE_MESSAGE(r, path);
+    REQUIRE_MESSAGE(r->status == 200, path << ": " << r->body);
+    const json p = json::parse(r->body);
+    CHECK(p["ok"] == true);
+    CHECK(p["errors"].empty());
+    REQUIRE_MESSAGE(p["warnings"].size() == 1, path);
+    CHECK(p["warnings"][0]["message"] == expected);
+    CHECK(p["warnings"][0]["field"] == "stations[0].processing.preset");
+  }
+  const json stored = f.file()["stations"][0]["processing"];
+  CHECK(stored["enabled"] == false);
+  CHECK(stored["preset"] == "Brak.sts");
+  CHECK(stored["license_key"] == "<klucz-stereo-tool>");
+  CHECK(stored["sources"]["aes67"] == true);
+}
+
+TEST_CASE("encoder HTTP: a file that is not a configuration is refused") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", station_json("Stara", false, "haslo-strumienia"))->status == 200);
+  const std::string before = read_file(f.config_path);
+  for (const char* text : {"{}", "{\"foo\":1}", "{\"version\":1}", "{\"stations\":\"x\"}", "{\"stations\":{}}"}) {
+    for (const char* path : {"/api/config/import?dry_run=1", "/api/config/import"}) {
+      auto r = f.client->Post(path, f.auth, text, "application/json");
+      REQUIRE_MESSAGE(r, text);
+      CHECK_MESSAGE(r->status == 400, path << " " << text << ": " << r->body);
+      const json p = json::parse(r->body);
+      CHECK(p["ok"] == false);
+      REQUIRE(p["errors"].size() == 1);
+      CHECK(p["errors"][0]["message"].get<std::string>().find("to nie jest plik konfiguracji") == 0);
+    }
+  }
+  CHECK(read_file(f.config_path) == before);
+  CHECK(f.engine.config().stations.size() == 1);
+}
+
+TEST_CASE("encoder HTTP: import lists a disabled stream by the station name, or its id when it has no name; warns about an Icecast user without password") {
+  Fixture f;
+  f.setup_and_login();
+  json named = station_json("Nazwana", true, "", "/a.mp3");
+  json unnamed = station_json("", true, "", "/b.mp3");
+  unnamed["inputs"][0]["sdp"] = loopback_sdp("Wejscie", "239.69.230.2", 15231);
+  json ic = station_json("Z wejściem", true, "haslo", "/c.mp3");
+  ic["inputs"][0]["sdp"] = loopback_sdp("Wejscie", "239.69.230.3", 15232);
+  ic["icecast_input"] = {{"enabled", true}, {"url", "http://127.0.0.1:1/x.mp3"}, {"user", "uzytkownik"}, {"password", ""}};
+  const json file = {{"version", 1}, {"stations", json::array({named, unnamed, ic})}};
+
+  auto r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const json p = json::parse(r->body);
+  CHECK(p["ok"] == true);
+  REQUIRE(p["streams_disabled"].size() == 2);
+  CHECK(p["streams_disabled"][0]["station"] == "Nazwana");
+  const std::string label = p["streams_disabled"][1]["station"];
+  CHECK_FALSE(label.empty());
+  CHECK(std::regex_match(label, std::regex("s[0-9]+")));
+  CHECK(p["stations"]["added"][1] == label);  // the same label in every list
+  REQUIRE(p["warnings"].size() == 1);
+  CHECK(p["warnings"][0]["field"] == "stations[2].icecast_input.password");
+  CHECK(p["warnings"][0]["message"] == "Stacja „Z wejściem”: wejście Icecast ma użytkownika, ale nie ma hasła — wpisz je po imporcie");
+
+  r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");  // still succeeds
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  CHECK(f.file()["stations"][2]["icecast_input"]["enabled"] == true);
+}
+
+TEST_CASE("encoder HTTP: an import with no configuration file path writes no backup anywhere") {
+  be::EncoderEngine engine(http_engine_options(""));
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  cfg.http_bind = kLoopback;
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  be::EncoderHttpServer server(engine, "");
+  REQUIRE_MESSAGE(server.start(kLoopback, 0, &err), err);
+  httplib::Client client(kLoopback, server.port());
+  client.set_read_timeout(10, 0);
+  auto setup = client.Post("/api/setup", json{{"password", kPassword}}.dump(), "application/json");
+  REQUIRE(setup);
+  REQUIRE(setup->status == 200);
+  const std::string cookie = setup->get_header_value("Set-Cookie");
+  const httplib::Headers auth{{"Cookie", cookie.substr(0, cookie.find(';'))}};
+
+  const json file = {{"version", 1}, {"stations", json::array({station_json("Radio", false, "haslo-strumienia")})}};
+  auto r = client.Post("/api/config/import", auth, file.dump(), "application/json");
+  REQUIRE(r);
+  CHECK_MESSAGE(r->status == 200, r->body);
+  CHECK(json::parse(r->body)["backup"] == "");
+  for (const auto& e : std::filesystem::directory_iterator("."))
+    CHECK_MESSAGE(e.path().filename().string().rfind(".bak-", 0) != 0, e.path().string());
+  server.stop();
+  engine.stop();
+}
+
 #endif  // BAM_WITH_CODECS
