@@ -4897,4 +4897,22 @@ TEST_CASE("encoder engine: processing in and out at a source switch never repeat
 
 #endif  // BAM_FAKE_STEREOTOOL_PATH
 
+TEST_CASE("encoder engine: a repeating warning is logged first, then at most every 10 minutes, and its end once") {
+  constexpr int64_t kEvery = 600'000'000'000LL;
+  constexpr int64_t kSecond = 1'000'000'000LL;
+  bam::encoder::detail::RepeatedWarning w;
+  CHECK_FALSE(w.recovered());  // nothing was logged: no end to report
+  CHECK(w.due(0, kEvery));      // the first one
+  int64_t logged = 1;
+  // a hang of 25 minutes, tried again every 1.5 s
+  for (int64_t t = 1500 * 1'000'000LL; t < 25 * 60 * kSecond; t += 1500 * 1'000'000LL)
+    if (w.due(t, kEvery)) ++logged;
+  CHECK(logged == 3);  // at 0, 10 and 20 minutes
+  CHECK(w.recovered());
+  CHECK_FALSE(w.recovered());  // once
+  CHECK(w.due(26 * 60 * kSecond, kEvery));  // a new fault is logged at once
+  w.reset();
+  CHECK_FALSE(w.recovered());  // gone by itself: no recovery line
+}
+
 #endif  // BAM_WITH_CODECS

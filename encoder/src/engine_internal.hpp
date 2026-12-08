@@ -33,6 +33,30 @@ float level_db(float linear);
 
 class Aes67Output;  // aes67_output.hpp
 
+// A warning that repeats while a fault lasts (a Stereo Tool that hangs is tried again every
+// second): the first occurrence is logged, the next ones at most once per `every_ns`, and the end
+// of the fault once (recovered() is true only if something was logged). The in-memory log keeps
+// 500 lines, so a long fault must not fill it. One thread only.
+class RepeatedWarning {
+ public:
+  bool due(int64_t now_ns, int64_t every_ns) {
+    if (open_ && now_ns - last_ns_ < every_ns) return false;
+    open_ = true;
+    last_ns_ = now_ns;
+    return true;
+  }
+  bool recovered() {
+    const bool was = open_;
+    open_ = false;
+    return was;
+  }
+  void reset() { open_ = false; }  // the fault went away by itself: nothing to report
+
+ private:
+  bool open_ = false;
+  int64_t last_ns_ = 0;
+};
+
 // ---- inputs (inputs.cpp) ----
 
 // One received AES67 input: its socket (joined to the SDP group, with the source filter when

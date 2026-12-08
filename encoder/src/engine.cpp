@@ -98,6 +98,7 @@ void stop_workers(std::vector<std::shared_ptr<Worker>> workers) {
 
 constexpr int64_t kFadeOutWaitNs = 500'000'000;  // an old processing worker's 5 ms fade out, at most
 constexpr int64_t kRouteRetryNs = 1'000'000'000;   // a fade out that did not finish: tried again after this
+constexpr int64_t kRouteWarnEveryNs = 600'000'000'000LL;  // a fade out that keeps failing is logged this often at most
 constexpr int64_t kRoutePollNs = 10'000'000;       // housekeeping looks this often while a fade out is under way
 // Ruling S1: a Stereo Tool that fell behind is retried after these waits (the last one repeats),
 // and the count starts again after kRetryResetNs of processing.
@@ -205,6 +206,7 @@ struct ProcessingRuntime {
   // A fade out of the worker was asked for by route_housekeeping(): the worker still has the signal
   // (routed) until faded_out(); the switch is given up at this time (0: none under way).
   int64_t leaving_until_ns = 0;
+  detail::RepeatedWarning route_warning;  // "did not fade out": logged at most every kRouteWarnEveryNs
   std::string key;          // as built (a secret: compared, never logged)
   int web_port = 0;         // as built
   std::string preset;       // the configured name it runs with
@@ -705,6 +707,7 @@ bool EncoderEngine::Impl::set_route(StationRuntime& rt, bool route) {
   if (!p.worker) return true;
   if (p.routed == route) {
     if (route && p.leaving_until_ns != 0) {  // a fade out under way turns back
+      p.route_warning.reset();
       p.worker->resume();
       p.leaving_until_ns = 0;
     }
@@ -715,6 +718,7 @@ bool EncoderEngine::Impl::set_route(StationRuntime& rt, bool route) {
   if (route) {
     p.worker->resume();
     p.routed = true;
+    p.route_warning.reset();
     log_info(who + "źródło " + source + " przetwarzane");
     return true;
   }
@@ -726,12 +730,14 @@ bool EncoderEngine::Impl::set_route(StationRuntime& rt, bool route) {
   if (!p.worker->faded_out()) {
     p.worker->resume();  // keeps the signal: no fade out half done, no second writer
     p.route_retry_ns = platform::monotonic_ns() + kRouteRetryNs;
-    log_warning(who + "wyjście processingu nie wyciszyło się w " + wait_text(kFadeOutWaitNs) + ", źródło " + source +
-                " zostaje w processingu do następnej próby");
+    if (p.route_warning.due(platform::monotonic_ns(), kRouteWarnEveryNs))
+      log_warning(who + "wyjście processingu nie wyciszyło się w " + wait_text(kFadeOutWaitNs) + ", źródło " + source +
+                  " zostaje w processingu do następnej próby (to ostrzeżenie wraca najwyżej co 10 minut)");
     return false;
   }
   p.routed = false;
   ++rt.fade_in;
+  if (p.route_warning.recovered()) log_info(who + "wyjście processingu wyciszyło się");
   log_info(who + "źródło " + source + " bez processingu (Stereo Tool czeka)");
   return true;
 }
@@ -752,6 +758,7 @@ void EncoderEngine::Impl::route_housekeeping(StationRuntime& rt, int64_t now) {
       p.leaving_until_ns = 0;
       p.routed = false;
       ++rt.fade_in;
+      if (p.route_warning.recovered()) log_info(processing_who(rt.cfg.name) + "wyjście processingu wyciszyło się");
       log_info(processing_who(rt.cfg.name) + "źródło " + source_label(rt.selector.playing()) +
                " bez processingu (Stereo Tool czeka)");
       publish(rt);
@@ -759,12 +766,17 @@ void EncoderEngine::Impl::route_housekeeping(StationRuntime& rt, int64_t now) {
       p.worker->resume();
       p.leaving_until_ns = 0;
       p.route_retry_ns = now + kRouteRetryNs;
-      log_warning(processing_who(rt.cfg.name) + "wyjście processingu nie wyciszyło się w " + wait_text(kFadeOutWaitNs) +
-                  ", źródło " + source_label(rt.selector.playing()) + " zostaje w processingu do następnej próby");
+      if (p.route_warning.due(now, kRouteWarnEveryNs))
+        log_warning(processing_who(rt.cfg.name) + "wyjście processingu nie wyciszyło się w " + wait_text(kFadeOutWaitNs) +
+                    ", źródło " + source_label(rt.selector.playing()) +
+                    " zostaje w processingu do następnej próby (to ostrzeżenie wraca najwyżej co 10 minut)");
     }
     return;
   }
-  if (p.routed == route) return;
+  if (p.routed == route) {
+    p.route_warning.reset();  // the source went back to a processed one: the fault is moot
+    return;
+  }
   if (route) {
     set_route(rt, true);
     publish(rt);
