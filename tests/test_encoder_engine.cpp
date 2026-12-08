@@ -4470,6 +4470,19 @@ size_t longest_run_of(const std::string& map, char c) {
 // What the processing-per-source tests share: the fake Stereo Tool with a fixed-gain preset, the
 // Icecast tone server (1200 Hz), the AES67 input (500 Hz, or `sig`) and a recording receiver of
 // the station's AES67 output.
+// A test process on a developer machine is not alone: a second terminal or another tool may run
+// bam_tests at the same time. The AES67 addresses of these tests are fixed, and a receiver on the
+// one RTP port hears every process that sends to its group (the station's default output address
+// is the same in every process): a foreign stream in the recording is heard as clicks and pauses
+// in the middle of a steady stretch. The rig therefore takes its input group and its output
+// address from the process id (about 6000 combinations), and runs of the same test side by side
+// stay apart.
+std::string group_of_process(const std::string& group, int third_octet_offset) {
+  const uint32_t pid = bp::current_pid();
+  const std::string last = group.substr(group.rfind('.') + 1);
+  return "239." + std::to_string(100 + pid % 100) + "." + std::to_string(191 + third_octet_offset + (pid / 100) % 30 * 2) + "." + last;
+}
+
 struct SourceProcessingRig {
   UseFake use;
   StDir dir;
@@ -4485,14 +4498,15 @@ struct SourceProcessingRig {
       : dir(tag), engine(aes67_options(st_options(dir))) {
     cfg = be::default_encoder_config();
     cfg.interface_ip = kLoopback;
-    be::StationConfig st = processed_station(group, port, server.url(), aes67, icecast);
+    be::StationConfig st = processed_station(group_of_process(group, 0), port, server.url(), aes67, icecast);
+    st.aes67_output.address = group_of_process(group, 1);  // not the slot's default: see group_of_process
     if (tweak) tweak(st);
     cfg.stations = {st};
     cfg = ready(cfg);
     REQUIRE(engine.put_preset("Gain.sts", fake_preset(gain, kStLatency)).ok());
     std::string err;
     REQUIRE_MESSAGE(engine.start(cfg, &err), err);
-    in = std::make_unique<AesSender>(engine, group, port, sig);
+    in = std::make_unique<AesSender>(engine, group_of_process(group, 0), port, sig);
     REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
     REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 5000));
     out = std::make_unique<AesReceiver>(engine, aes67_of(engine, "s1").address, 24000, 26400);
@@ -4514,6 +4528,20 @@ struct SourceProcessingRig {
     return p.state == be::ProcessingState::Bypass && p.reason_code == be::ProcessingReason::SourceBypassed;
   }
   bool running() const { return proc().state == be::ProcessingState::Running; }
+  // What the encoder side and the recording receiver counted, for a failure message: a click or a
+  // pause in the recording is told apart as the encoder's (AES67 gaps, skipped frames, Icecast
+  // under/overflows, a worker that lost frames) or the harness' (receiver under/overruns, RTP jumps).
+  std::string counters() const {
+    const auto st = status_of(engine, "s1");
+    const auto rx = out->rx->stats();
+    std::ostringstream o;
+    o << "encoder: aes67 gaps " << st.aes67.gaps << ", skipped_frames " << st.skipped_frames << ", ice underruns "
+      << st.icecast_input.buffer.underruns << ", ice overflows " << st.icecast_input.buffer.overflows << ", ice fill "
+      << st.icecast_input.buffer.fill_ms << " ms, worker " << be::processing_state_name(st.processing.state)
+      << " queue_dropped " << st.processing.queue_dropped_frames << "; receiver: underruns " << rx.underruns
+      << ", overruns " << rx.overruns << ", seq_errors " << rx.seq_errors << ", jitter " << rx.jitter_ms << " ms";
+    return o.str();
+  }
 };
 
 }  // namespace
@@ -4617,6 +4645,7 @@ TEST_CASE("encoder engine: processing on both sources: every playing source is p
   REQUIRE(rec.size() > 5 * 48000);
   const std::string map = level_map(rec);
   MESSAGE("heard: " << map);
+  MESSAGE(rig.counters());
   CHECK(runs_of(map) == "AIAIA");
   CHECK(map.find('.') == std::string::npos);  // no pause: the path and the output delay stay
   CHECK(longest_run_of(map, 'x') <= 2);  // the 5 ms crossfade only: no fade out of the worker
@@ -4867,6 +4896,5 @@ TEST_CASE("encoder engine: processing in and out at a source switch never repeat
 }
 
 #endif  // BAM_FAKE_STEREOTOOL_PATH
-
 
 #endif  // BAM_WITH_CODECS
