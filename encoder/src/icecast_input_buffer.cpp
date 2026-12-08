@@ -12,8 +12,8 @@ constexpr size_t kChunkFrames = 4096;       // input frames per resampler call
 // The rate controller (core) is tuned for a smooth fill: a fill error of about 2 ms already
 // saturates its 500 ppm limit. A server delivers in blocks of 250 to 500 ms, so the fill the
 // consumer sees jumps by hundreds of ms. The controller therefore gets the fill smoothed with a
-// 10 s time constant, and its error and time are both scaled by kLoopScale: P x g, I x g^2 is
-// the same loop run slower by 1/g (same damping, natural period about 8 minutes). The block
+// 30 s time constant, and its error and time are both scaled by kLoopScale: P x g, I x g^2 is
+// the same loop run slower by 1/g (same damping; the core's 50 s period becomes about 28 minutes). The block
 // ripple that is left over moves the ratio by a few tens of ppm, slowly. Starvation, the start
 // trim and the overflow work on the raw fill.
 constexpr size_t kStartSlackFrames = IcecastInputBuffer::kRate / 2;  // 0.5 s
