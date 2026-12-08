@@ -69,8 +69,8 @@ table.lines td.empty { color: var(--muted); font-size: 12.5px; }
 .block.off .block-body { opacity: 0.6; }
 .block-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; min-height: var(--ctl); }
 .block-head .c-num { width: auto; min-width: 28px; color: var(--ink); font-size: 15px; font-weight: 600; }
-.block-head .block-title { color: var(--ink); font-weight: 600; margin-right: auto; display: flex; align-items: baseline; gap: 10px; }
-.block-head .block-title small { color: var(--muted); font-weight: 400; font-family: var(--mono); font-size: 11.5px; }
+.block-head .block-title { color: var(--ink); font-weight: 600; margin-right: auto; display: flex; align-items: baseline; gap: 0 10px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.block-head .block-title small { color: var(--muted); font-weight: 400; font-family: var(--mono); font-size: 11.5px; overflow-wrap: anywhere; min-width: 0; }
 .block-head .meter.stereo { --meter-w: 128px; }
 .block-body { display: grid; gap: 14px 24px; padding-left: 42px; }
 .input-body { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }

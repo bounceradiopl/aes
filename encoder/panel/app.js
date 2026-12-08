@@ -1882,7 +1882,7 @@ $("#export-form").addEventListener("submit", async (e) => {
     document.body.append(link);
     link.click();
     link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
     $("#dlg-export").close();
     toast(secrets ? `Pobrano „${name}” z hasłami i kluczami: chroń plik jak hasło` : `Pobrano „${name}” (bez haseł i kluczy)`, secrets ? "warn" : "ok");
   } catch {
@@ -1978,6 +1978,7 @@ $("#import-form").addEventListener("submit", async (e) => {
   }
   const lines = L.importPreviewLines(r.data, { done: true });
   if (r.data.backup) lines.unshift({ kind: "info", text: `Kopia poprzedniej konfiguracji: ${r.data.backup} (obok pliku konfiguracji na komputerze z usługą).` });
+  state.importText = "";  // applied: the file text (it may hold passwords) is not kept
   showImport({ mode: "done", intro: "Konfiguracja została zaimportowana i zastosowana.", lines });
   $("#dlg-settings").close();
   toast(r.data.backup ? `Zaimportowano konfigurację; kopia poprzedniej: ${r.data.backup}` : "Zaimportowano konfigurację");

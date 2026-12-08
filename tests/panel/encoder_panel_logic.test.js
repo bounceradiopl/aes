@@ -657,6 +657,10 @@ test("1.4 the stored Icecast password follows the server (host without case, and
   assert.equal(L.icecastPasswordDropped(saved, { url: "http://stream.example:8000/z", password: "" }), false);
   assert.equal(L.icecastPasswordDropped({ ...saved, password_set: false }, { url: "http://other:8000/a", password: "" }), false);
   assert.equal(L.icecastPasswordDropped(null, { url: "http://other:8000/a", password: "" }), false);
+  // no hint while the new address is still half typed (it does not parse yet)
+  for (const half of ["", "h", "http://", "http://other:", "http://other:80x/a"])
+    assert.equal(L.icecastPasswordDropped(saved, { url: half, password: "" }), false, half);
+  assert.equal(L.icecastPasswordDropped(saved, { url: "http://oth", password: "" }), true);  // parses, names another server
 });
 
 test("1.4 the state of the station source in Polish", () => {

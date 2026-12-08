@@ -348,8 +348,10 @@
     return !(!a.error && !b.error && a.port === b.port && a.host.toLowerCase() === b.host.toLowerCase());
   };
 
-  // A stored Icecast password that will not be carried over: the user has to type it again.
-  L.icecastPasswordDropped = (saved, ic) => !!saved?.password_set && !ic.password && L.icecastServerChanged(saved.url, ic.url);
+  // A stored Icecast password that will not be carried over: the user has to type it again. Only an
+  // address that parses and names another server counts (a half-typed address is not judged yet).
+  L.icecastPasswordDropped = (saved, ic) => !!saved?.password_set && !ic.password && !L.parseIcecastUrl(ic.url).error &&
+    L.icecastServerChanged(saved.url, ic.url);
 
 
   // ---------------------------------------------------------------- AES67 output (Bounce Encoder 1.2)
