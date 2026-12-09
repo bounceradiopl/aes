@@ -24,6 +24,7 @@
 #include "bam/ptp_slave.hpp"
 #include "bam/rx_stream.hpp"
 #include "bam/timeline.hpp"
+#include "icecast_input.hpp"
 
 namespace bam::encoder::detail {
 
@@ -31,6 +32,30 @@ namespace bam::encoder::detail {
 float level_db(float linear);
 
 class Aes67Output;  // aes67_output.hpp
+
+// A warning that repeats while a fault lasts (a Stereo Tool that hangs is tried again every
+// second): the first occurrence is logged, the next ones at most once per `every_ns`, and the end
+// of the fault once (recovered() is true only if something was logged). The in-memory log keeps
+// 500 lines, so a long fault must not fill it. One thread only.
+class RepeatedWarning {
+ public:
+  bool due(int64_t now_ns, int64_t every_ns) {
+    if (open_ && now_ns - last_ns_ < every_ns) return false;
+    open_ = true;
+    last_ns_ = now_ns;
+    return true;
+  }
+  bool recovered() {
+    const bool was = open_;
+    open_ = false;
+    return was;
+  }
+  void reset() { open_ = false; }  // the fault went away by itself: nothing to report
+
+ private:
+  bool open_ = false;
+  int64_t last_ns_ = 0;
+};
 
 // ---- inputs (inputs.cpp) ----
 
@@ -238,6 +263,13 @@ class StreamWorker {
 inline constexpr const char* kPreviousCrashReason =
     "awaria przy poprzednim uruchomieniu — processing wyłączony, uruchom ponownie ręcznie (Uruchom ponownie processing)";
 
+// The reason of a station whose playing source is not processed (ProcessingReason::SourceBypassed).
+inline constexpr const char* kSourceBypassedReason =
+    "źródło bez processingu — grające źródło stacji nie jest wybrane do processingu (Stereo Tool czeka)";
+// Processing is configured but no source is selected: there is no Stereo Tool at all (ProcessingReason::NoSource).
+inline constexpr const char* kNoSourceReason =
+    "processing skonfigurowany, ale nie wybrano żadnego źródła — sygnał stacji idzie bez processingu";
+
 // What a ProcessingWorker runs with, fixed for its lifetime.
 struct ProcessingSettings {
   std::string license_key;  // the effective key (the station's, else the default); a secret: never logged
@@ -396,7 +428,23 @@ class ProcessingWorker {
   // nothing more to the streams nor the AES67 output (faded_out()). For a switch away from this
   // worker: the station's new path fades in once faded_out() (the engine waits for it, bounded).
   void fade_out() { fade_wanted_.store(true, std::memory_order_relaxed); }
-  bool faded_out() const { return faded_out_.load(std::memory_order_acquire); }
+  // Not while a resume() is pending: the output thread clears its flag when it handles the resume
+  // (up to ~20 ms later), and until then the worker may still deliver, so "faded out" must not be true.
+  bool faded_out() const {
+    return faded_out_.load(std::memory_order_acquire) && !resume_.load(std::memory_order_acquire);
+  }
+  // Any thread: undoes fade_out() (a fade under way turns back, a faded-out worker comes back), for
+  // a station whose playing source enters its processing again, or a fade out that did not finish.
+  // The instance stays; what Stereo Tool still holds from before is not used: the output goes on
+  // at the next input frame, unprocessed, and crossfades into processing like a new session (the
+  // licence is not checked again). The station's streams and AES67 output are set, and the station
+  // pushes again, after this call. resume_pending() is true until the output thread did it (within
+  // its 20 ms look at the flags, or at the first block that arrives, whichever is first).
+  void resume() {
+    fade_wanted_.store(false, std::memory_order_relaxed);
+    resume_.store(true, std::memory_order_release);
+  }
+  bool resume_pending() const { return resume_.load(std::memory_order_acquire); }
   ProcessingStatus status() const;
   // Any thread: whether the station output is on the meter wall. Only then does the output thread
   // look at the samples it delivers (spec §5: no extra work for a station without the meter).
@@ -438,6 +486,7 @@ class ProcessingWorker {
   void run();
   void take_outputs();
   void sync_aes67_delay();  // output thread: the AES67 output's delay = base + delay_frames()
+  void resume_output();     // output thread: resume()
   void begin_restart();
   void resume_session();
   bool preset_pending() const;
@@ -486,6 +535,7 @@ class ProcessingWorker {
   bool resume_after_save_ = false;  // in the bypass for a save: back into processing once it is over
   GainRamp fade_{1.0};          // fade_out(): the output level
   bool fading_ = false;
+  bool fade_up_ = false;  // resume() turned a fade out back: fading_ ends when the level is 1 again
   bool faded_ = false;
   int64_t job_posted_ns_ = 0;  // when the block at the Stereo Tool thread was handed over
   int64_t window_ns_ = 0;      // start of the backlog window (0: backlog under kBehindFrames)
@@ -506,6 +556,7 @@ class ProcessingWorker {
   std::atomic<bool> preset_change_{false};
   std::atomic<bool> fade_wanted_{false};
   std::atomic<bool> faded_out_{false};
+  std::atomic<bool> resume_{false};
   std::atomic<bool> running_{true};
   std::atomic<bool> stopped_{false};
   std::thread out_thread_;
@@ -524,6 +575,15 @@ struct StationPlan {
   };
   // The enabled inputs in any order; an input's identity is its delay line (see Station).
   std::array<std::shared_ptr<const Input>, kStationInputs> inputs;
+  // The station's Icecast input (spec §6): pulled every block while it is in the plan, whether or
+  // not it is the playing source. Its identity is `input`; gain and delay change in place.
+  struct Icecast {
+    std::shared_ptr<IcecastInput> input;
+    std::shared_ptr<DelayLine> delay;  // its own, 23 MB, kept while the same input stays
+    double gain = 1.0;                 // linear
+    double delay_s = 0;
+  };
+  std::shared_ptr<const Icecast> icecast;  // null: no Icecast input
   // Where the mix goes: the processing worker when there is one (it feeds the streams), else
   // straight to the streams (the 1.0 path, bit for bit).
   std::shared_ptr<ProcessingWorker> processing;
@@ -539,13 +599,24 @@ struct StationPlan {
 
 // The station thread: every 10 ms reads each input ring up to "now - latency", feeds the delay
 // lines, mixes and hands the mix to every stream worker (or to the processing worker).
+//
+// With an Icecast input in the plan (Bounce Encoder 1.4) it also pulls that input every block,
+// whichever source plays (the input stays drained and fresh for a failover), and the signal it
+// hands on is a 5 ms crossfade of "the AES67 mix" and "the Icecast signal" that follows the source
+// the engine set (set_source): two complementary ramps, so a switch makes no step and repeats and
+// skips nothing. The Icecast signal has its own delay line, gain ramp and meter (before the gain,
+// like an AES67 input). Its path runs 5 ms (kRampFrames) behind the pull, so that a signal that
+// ends suddenly (a lost connection) is faded out from its last 5 ms instead of cut. A station
+// without an Icecast input runs exactly as before.
 class Station {
  public:
   static constexpr int64_t kTickNs = 10'000'000;
   static constexpr uint32_t kPassFrames = DelayLine::kHeadroomFrames;  // 0.5 s per write/read pass
   static constexpr uint64_t kMaxCatchUpFrames = kStationRate;          // a longer backlog is skipped
 
-  Station(const ClockSource& clock, std::shared_ptr<const StationPlan> plan);
+  // `source`: the source that plays from the first block on (no crossfade from the other).
+  Station(const ClockSource& clock, std::shared_ptr<const StationPlan> plan,
+          StationSource source = StationSource::Aes67);
   ~Station();  // stop()
   // Hands a new plan to the thread (taken at its next tick); objects the thread let go of
   // since the last call are released here, on the caller's thread.
@@ -563,6 +634,20 @@ class Station {
   std::array<float, 2> mix_meter() const;
   uint64_t skipped_frames() const { return skipped_.load(std::memory_order_relaxed); }
 
+  // Any thread: the source that plays; the thread crossfades to it over kRampFrames at its next block.
+  void set_source(StationSource source) { source_target_.store(int(source), std::memory_order_relaxed); }
+  // Whether the Icecast input had a signal in the last block (pull() returned true).
+  bool icecast_signal() const { return ice_signal_.load(std::memory_order_relaxed); }
+  // The Icecast input's peaks, like input_peak()/input_meter() (before its gain); zero without one.
+  std::array<float, 2> icecast_peak() const;
+  std::array<float, 2> icecast_meter() const;
+  // For the failover: the highest sample of every AES67 input (before its gain) and of the Icecast
+  // signal since the last call (linear); clears them.
+  struct SourcePeaks {
+    float aes67 = 0, icecast = 0;
+  };
+  SourcePeaks take_source_peaks();
+
  private:
   struct Active {  // station thread only
     std::shared_ptr<const StationPlan::Input> input;
@@ -577,6 +662,19 @@ class Station {
   void retire(std::shared_ptr<const void> p);
   void process(uint64_t from, size_t frames);
   void publish_meters();
+  // The Icecast input and the source crossfade (station thread)
+  struct IceActive {
+    std::shared_ptr<const StationPlan::Icecast> plan;
+    double gain = -1;
+    double delay_s = -1;
+    bool leaving = false;  // gone from the plan: fading out, then released
+  };
+  void take_icecast(const StationPlan& next);
+  void place_icecast_join();
+  void apply_icecast_settings(const StationPlan::Icecast& w);
+  bool source_stage_idle() const;
+  const float* pull_icecast(size_t frames);  // the signal for the crossfade, gain applied
+  void mix_source(size_t frames);
 
   const ClockSource& clock_;
   const int64_t started_ns_;
@@ -600,6 +698,19 @@ class Station {
   uint64_t step_generation_ = 0;
   uint64_t frames_since_peaks_ = 0;
 
+  // Icecast input and source crossfade (station thread unless atomic)
+  std::atomic<int> source_target_;  // StationSource, set by the engine
+  IceActive ice_;
+  GainRamp src_aes_{1.0}, src_ice_{0.0};  // the crossfade pair
+  GainRamp ice_edge_{0.0};  // 1 while the Icecast input has a signal: the fade of its edges
+  GainRamp ice_gain_{0.0};  // the input's gain (0 while leaving)
+  std::vector<float> ice_work_;  // kRampFrames + kPassFrames stereo: the held tail, then a pull
+  std::array<float, size_t(kRampFrames) * 2> ice_tail_{};  // the last kRampFrames of the pull before
+  std::array<float, 2> ice_acc_{};     // the 50 ms window's peaks (before gain)
+  std::array<float, 2> mix_acc_{};     // the final mix's peaks, while the stage is not idle
+  bool mix_acc_used_ = false;
+  std::atomic<bool> ice_signal_{false};
+
   uint32_t meter_windows_ = 0;  // 50 ms windows folded into the status accumulators
   std::array<float, kStationInputs * 2> status_input_{};  // station thread only
   std::array<float, 2> status_mix_{};
@@ -612,6 +723,9 @@ class Station {
   std::array<std::atomic<float>, kStationInputs * 2> input_peak_{};  // the last ~100 ms (status)
   std::array<std::atomic<const DelayLine*>, kStationInputs> owner_{};  // whose peaks a slot holds
   std::array<std::atomic<float>, 2> mix_peak_{};
+  std::array<float, 2> status_ice_{}, prev_ice_{};  // station thread only
+  std::array<std::atomic<float>, 2> ice_meter_{}, ice_peak_{};
+  std::atomic<float> obs_aes67_{0.0f}, obs_icecast_{0.0f};  // peaks since take_source_peaks()
   std::atomic<uint64_t> skipped_{0};
   std::atomic<bool> running_{true};
   std::thread thread_;

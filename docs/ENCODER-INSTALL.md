@@ -1,20 +1,21 @@
 # Bounce Encoder: instalacja i konfiguracja
 
-Bounce Encoder to osobny program Windows, który odbiera strumienie **AES67**, sumuje je w sygnał stacji i wysyła do serwerów **Icecast** w wybranych kodekach (MP3, AAC-LC, HE-AAC, HE-AACv2, FLAC). Obsługuje do 16 stacji naraz. Od wersji 1.1 każda stacja może mieć własny **processing Stereo Tool** (Thimeo): kompresję, limiter, AGC i resztę toru z presetu Stereo Tool (rozdział 10). Bez processingu stacja wysyła swój miks bez zmian. Od wersji 1.2 stacja może też nadawać swój gotowy sygnał jako strumień **AES67** do sieci AoIP, np. do nadajnika FM albo kodeka linku (rozdział 11). Od wersji 1.3 panel ma też publiczny **ekran mierników** wybranych wejść i wyjść stacji, np. na monitor w studiu (rozdział 12). Bounce Encoder nie wysyła metadanych ani RDS.
+Bounce Encoder to osobny program Windows, który odbiera strumienie **AES67**, sumuje je w sygnał stacji i wysyła do serwerów **Icecast** w wybranych kodekach (MP3, AAC-LC, HE-AAC, HE-AACv2, FLAC). Obsługuje do 16 stacji naraz. Od wersji 1.1 każda stacja może mieć własny **processing Stereo Tool** (Thimeo): kompresję, limiter, AGC i resztę toru z presetu Stereo Tool (rozdział 11). Bez processingu stacja wysyła swój miks bez zmian. Od wersji 1.2 stacja może też nadawać swój gotowy sygnał jako strumień **AES67** do sieci AoIP, np. do nadajnika FM albo kodeka linku (rozdział 12). Od wersji 1.3 panel ma też publiczny **ekran mierników** wybranych wejść i wyjść stacji, np. na monitor w studiu (rozdział 13). Od wersji 1.4 stacja może odbierać strumień **Icecast** jako drugie źródło (główne albo zapasowe, z automatycznym przełączaniem; rozdział 7), processing wybiera, które źródło przetwarza (rozdział 11), a całą konfigurację można **wyeksportować i zaimportować** (rozdział 4). Bounce Encoder nie wysyła metadanych ani RDS.
 
 ```
 AES67 ─► wejście 1 (gain, opóźnienie) ─┐
-AES67 ─► wejście 2 (gain, opóźnienie) ─┼─► miks stacji 48 kHz ─► [Stereo Tool]
-AES67 ─► wejście 3 (gain, opóźnienie) ─┘                            (opcjonalnie)
+AES67 ─► wejście 2 (gain, opóźnienie) ─┼─► miks AES67 ─┐
+AES67 ─► wejście 3 (gain, opóźnienie) ─┘               ├─► źródło stacji ─► [Stereo Tool]
+Icecast ─► wejście Icecast (rozdział 7) ───────────────┘   (główne/zapasowe)  (opcjonalnie)
                                                                        │
    ┌───────────────────────────────────────────────────────────────────┘
    ├─► strumień 1: gain → resampler → kodek → Icecast
    ├─► strumień 2: …
    ├─► … (do 8 strumieni)
-   └─► wyjście AES67 (opcjonalne): L24 48 kHz stereo → multicast (rozdział 11)
+   └─► wyjście AES67 (opcjonalne): L24 48 kHz stereo → multicast (rozdział 12)
 ```
 
-Strumienie i wyjście AES67 dostają ten sam sygnał: przetworzony tylko wtedy, gdy stacja ma processing Stereo Tool.
+Strumienie i wyjście AES67 dostają ten sam sygnał: przetworzony tylko wtedy, gdy stacja ma processing Stereo Tool, a grające źródło jest wybrane do processingu.
 
 BounceAES Master (sterownik ASIO) i Bounce Encoder to dwa niezależne programy. Mogą działać na jednym komputerze: panel BounceAES Master ma port 8067, panel Bounce Encoder port 8070.
 
@@ -22,19 +23,20 @@ BounceAES Master (sterownik ASIO) i Bounce Encoder to dwa niezależne programy. 
 
 - Windows 10 lub 11, **64-bit**.
 - Karta sieciowa podłączona do sieci AoIP (najlepiej osobna, w VLAN-ie AoIP), a na przełączniku IGMP snooping z querierem.
-- Zegar PTPv2 w sieci (Orban, Omnia, konsola albo BounceAES Master w roli mastera), w tej samej domenie co źródła. Bez zsynchronizowanego PTP Bounce Encoder odbiera tylko źródła, które liczą czas tym samym zegarem co on, w praktyce prawie żadne (rozdział 14).
+- Zegar PTPv2 w sieci (Orban, Omnia, konsola albo BounceAES Master w roli mastera), w tej samej domenie co źródła. Bez zsynchronizowanego PTP Bounce Encoder odbiera tylko źródła, które liczą czas tym samym zegarem co on, w praktyce prawie żadne (rozdział 15).
 - Dostęp do serwera Icecast 2.4 (albo nowszego) z hasłem źródła.
-- Dla wyjścia AES67 stacji (rozdział 11): zegar PTP zsynchronizowany co najmniej raz od startu usługi i przełącznik przenoszący multicast (IGMP snooping z querierem); odbiornik (nadajnik, kodek linku, Axia, Orban) z opóźnieniem linku co najmniej 3 × czas pakietu.
-- Dla stacji z processingiem Stereo Tool: klucz licencji Stereo Tool na każdą taką stację, około jednego rdzenia procesora i 600 MB pamięci na stację (rozdział 10).
+- Dla wejścia Icecast stacji (rozdział 7): adres `http://` strumienia (MP3, AAC albo FLAC w Ogg) dostępny z komputera enkodera; HTTPS nie jest obsługiwane.
+- Dla wyjścia AES67 stacji (rozdział 12): zegar PTP zsynchronizowany co najmniej raz od startu usługi i przełącznik przenoszący multicast (IGMP snooping z querierem); odbiornik (nadajnik, kodek linku, Axia, Orban) z opóźnieniem linku co najmniej 3 × czas pakietu.
+- Dla stacji z processingiem Stereo Tool: klucz licencji Stereo Tool na każdą taką stację, około jednego rdzenia procesora i 600 MB pamięci na stację (rozdział 11).
 
 ## 2. Instalacja
 
 1. Uruchom `BounceEncoder-setup.exe` i potwierdź uprawnienia administratora.
 2. Instalator:
-   - kopiuje pliki do `C:\Program Files\Bounce Encoder`, razem z bibliotekami kodeków `libmp3lame.dll` (MP3) i `libfdk-aac-2.dll` (AAC) oraz (pełny instalator) biblioteką Stereo Tool `libStereoTool_64.dll` (processing, około 117 MB). Instalator zbudowany automatycznie na GitHubie nie zawiera biblioteki Stereo Tool (rozdział 10, „Instalator bez Stereo Tool”). Program ładuje te biblioteki **tylko ze swojego folderu**. Folder spoza `Program Files` (nowy, pusty albo z poprzednią instalacją) dostaje takie same uprawnienia jak `Program Files`: administratorzy i SYSTEM pełna kontrola, Użytkownicy tylko odczyt i uruchamianie, bez dziedziczenia, bo usługa działa jako SYSTEM i nikt inny nie może podmienić jej plików. Uprawnień istniejącego folderu, w którym są już inne pliki (a nie ma Bounce Encodera), instalator nie zmienia (ostrzega). Jeśli ustawienie uprawnień się nie uda, instalator też ostrzega. Katalog główny dysku nie może być folderem programu;
+   - kopiuje pliki do `C:\Program Files\Bounce Encoder`, razem z bibliotekami kodeków `libmp3lame.dll` (MP3) i `libfdk-aac-2.dll` (AAC) oraz (pełny instalator) biblioteką Stereo Tool `libStereoTool_64.dll` (processing, około 117 MB). Instalator zbudowany automatycznie na GitHubie nie zawiera biblioteki Stereo Tool (rozdział 11, „Instalator bez Stereo Tool”). Program ładuje te biblioteki **tylko ze swojego folderu**. Folder spoza `Program Files` (nowy, pusty albo z poprzednią instalacją) dostaje takie same uprawnienia jak `Program Files`: administratorzy i SYSTEM pełna kontrola, Użytkownicy tylko odczyt i uruchamianie, bez dziedziczenia, bo usługa działa jako SYSTEM i nikt inny nie może podmienić jej plików. Uprawnień istniejącego folderu, w którym są już inne pliki (a nie ma Bounce Encodera), instalator nie zmienia (ostrzega). Jeśli ustawienie uprawnień się nie uda, instalator też ostrzega. Katalog główny dysku nie może być folderem programu;
    - instaluje usługę **Bounce Encoder** (`BounceEncoder`): start automatyczny razem z Windows, restart po awarii po 5 s;
    - rejestruje źródło **Bounce Encoder** w Dzienniku zdarzeń Windows;
-   - dodaje regułę zapory dla programu `BounceEncoder.exe`: odbiór AES67 (RTP), PTP 319/320 i panel 8070. Wyjście AES67 (rozdział 11) potrzebuje tylko ruchu wychodzącego multicast (UDP 5004 na adres grupy i SAP 9875), więc nie dokłada żadnych portów przychodzących. Reguła dotyczy tylko tego programu, nie otwiera portów dla innych, ale obowiązuje we **wszystkich profilach sieci** (także „Publiczna”: sieci AoIP Windows zwykle tak klasyfikuje, a bez tego odbiór AES67 by nie działał). Panel jest więc osiągalny z każdej sieci, w której nasłuchuje: ustaw jego adres na kartę sieci administracyjnej (rozdział 4);
+   - dodaje regułę zapory dla programu `BounceEncoder.exe`: odbiór AES67 (RTP), PTP 319/320 i panel 8070. Wyjście AES67 (rozdział 12) potrzebuje tylko ruchu wychodzącego multicast (UDP 5004 na adres grupy i SAP 9875), więc nie dokłada żadnych portów przychodzących. Reguła dotyczy tylko tego programu, nie otwiera portów dla innych, ale obowiązuje we **wszystkich profilach sieci** (także „Publiczna”: sieci AoIP Windows zwykle tak klasyfikuje, a bez tego odbiór AES67 by nie działał). Panel jest więc osiągalny z każdej sieci, w której nasłuchuje: ustaw jego adres na kartę sieci administracyjnej (rozdział 4);
    - zakłada folder `C:\ProgramData\Bounce Encoder` z uprawnieniami **tylko dla administratorów i usługi** (SYSTEM), bo `config.json` zawiera hasła strumieni i skrót hasła panelu. Podfolder `public` mogą czytać wszyscy użytkownicy: jest w nim tylko `panel.json` (adres i port panelu dla ikony w zasobniku);
    - dodaje ikonę w zasobniku do autostartu (przy każdym logowaniu);
    - tworzy skrót **Bounce Encoder** na pulpicie i w menu Start (uruchamia ikonę w zasobniku i otwiera panel) oraz w menu Start *Panel Bounce Encoder* (otwiera tylko panel), *Instrukcja* i *Odinstaluj Bounce Encoder*.
@@ -44,13 +46,14 @@ Pliki w `C:\ProgramData\Bounce Encoder\`:
 
 | Plik | Zawartość |
 |---|---|
-| `config.json` | stacje, wejścia, strumienie z hasłami Icecast, ustawienia wspólne, skrót hasła panelu |
+| `config.json` | stacje, wejścia, wejście Icecast, strumienie z hasłami Icecast, ustawienia wspólne, skrót hasła panelu |
 | `logs\bounce-encoder.log` | log usługi (5 plików po 10 MB, najstarszy jest usuwany) |
 | `public\panel.json` | adres i port panelu dla ikony w zasobniku (bez danych poufnych), zapisywany przy każdym starcie usługi |
-| `stereotool\presets\*.sts` | presety Stereo Tool wgrane w panelu albo zapisane przyciskiem „Zapisz jako preset…” (rozdział 10) |
+| `stereotool\presets\*.sts` | presety Stereo Tool wgrane w panelu albo zapisane przyciskiem „Zapisz jako preset…” (rozdział 11) |
 | `stereotool\station-<id>\` | pliki Stereo Tool jednej stacji z processingiem (`<id>` to identyfikator stacji, np. `s3`); usuwane razem ze stacją |
-| `config.json.bad` | kopia pliku, którego nie dało się w całości wczytać (rozdział 15) |
-| `running.marker` | znacznik pracy usługi: jest, dopóki usługa działa; usuwa go już początek zatrzymania usługi (także gdy Windows przy restarcie nie czeka na koniec zatrzymania). Zostaje po awarii albo zabiciu procesu; wtedy następny start uruchamia stacje bez processingu (rozdział 10, „Po awarii usługi”) |
+| `config.json.bak-RRRRMMDD-GGMMSS` | kopia poprzedniej konfiguracji, którą usługa robi przy każdym imporcie (rozdział 4, „Eksport i import konfiguracji”). **Zawiera pełną konfigurację, także hasła i klucze**, i nie jest usuwana automatycznie: usuń ją ręcznie, gdy już niepotrzebna |
+| `config.json.bad` | kopia pliku, którego nie dało się w całości wczytać (rozdział 16) |
+| `running.marker` | znacznik pracy usługi: jest, dopóki usługa działa; usuwa go już początek zatrzymania usługi (także gdy Windows przy restarcie nie czeka na koniec zatrzymania). Zostaje po awarii albo zabiciu procesu; wtedy następny start uruchamia stacje bez processingu (rozdział 11, „Po awarii usługi”) |
 
 Ostrzeżenia i błędy trafiają też do Dziennika zdarzeń Windows (Aplikacja, źródło „Bounce Encoder”).
 
@@ -113,32 +116,65 @@ Podpowiedź ikony pokazuje liczbę nadających strumieni, wejść z sygnałem i 
 | Domena PTP | taka jak w grandmasterze (w SDP z Orbana: `a=clock-domain:PTPv2 0`). Zmiana działa od razu |
 | Adres panelu | `0.0.0.0`: panel dostępny ze wszystkich kart sieciowych; `127.0.0.1`: tylko z tego komputera; adres jednej karty: tylko z tej sieci |
 | Port panelu | domyślnie 8070 |
-| Domyślny klucz licencji Stereo Tool | klucz używany przez stacje z processingiem, które nie mają własnego klucza (rozdział 10). Pole jak hasło: zapisany klucz nigdy nie jest wyświetlany, puste pole oznacza „bez zmian”, **Usuń klucz** go kasuje |
+| Domyślny klucz licencji Stereo Tool | klucz używany przez stacje z processingiem, które nie mają własnego klucza (rozdział 11). Pole jak hasło: zapisany klucz nigdy nie jest wyświetlany, puste pole oznacza „bez zmian”, **Usuń klucz** go kasuje |
 | Port bazowy interfejsu WWW Stereo Tool | domyślnie 8100. Stacja z processingiem dostaje port bazowy + swój numer (0–15), więc porty 8100–8115. Interfejs nasłuchuje zawsze tylko na `127.0.0.1`. Zmiana uruchamia od nowa Stereo Tool stacji, których port się zmienia (kilka sekund bez processingu) |
-| Poziom odniesienia mierników (0 na skali) | poziom w dBFS, który na ekranie mierników jest zerem skali: od −24 do 0, domyślnie −9 (rozdział 12) |
+| Poziom odniesienia mierników (0 na skali) | poziom w dBFS, który na ekranie mierników jest zerem skali: od −24 do 0, domyślnie −9 (rozdział 13) |
+| Konfiguracja | przyciski **Eksportuj konfigurację…** i **Importuj konfigurację…** (niżej) |
 
 Adres i port panelu zmieniają się po ponownym uruchomieniu usługi (`services.msc` → Bounce Encoder → Uruchom ponownie). Ikona w zasobniku i skrót *Panel Bounce Encoder* w menu Start same odczytają nowy adres (z `public\panel.json`). Link na ostatniej stronie instalatora prowadzi zawsze do `http://127.0.0.1:8070`.
 
-**Zalecenie:** ustaw adres panelu na kartę sieci administracyjnej (biurowej), a nie na kartę AoIP ani `0.0.0.0`. Panel ma logowanie, ale powinien być dostępny tylko z zaufanej sieci (rozdział 16).
+**Zalecenie:** ustaw adres panelu na kartę sieci administracyjnej (biurowej), a nie na kartę AoIP ani `0.0.0.0`. Panel ma logowanie, ale powinien być dostępny tylko z zaufanej sieci (rozdział 17).
+
+### Eksport i import konfiguracji
+
+Cała konfiguracja (wszystkie stacje i ustawienia wspólne) może trafić do jednego pliku JSON i wrócić z niego, np. żeby przenieść ustawienia na drugi komputer z Bounce Encoderem albo mieć kopię przed większą zmianą. Przyciski są w oknie **Ustawienia…**, w polu **Konfiguracja**.
+
+**Eksport.** **Eksportuj konfigurację…** otwiera okno z opcją **Razem z hasłami i kluczami** (domyślnie wyłączoną) i przyciskiem **Pobierz plik**. Przeglądarka zapisuje plik `bounce-encoder-<nazwa komputera>-<RRRR-MM-DD>.json`.
+- **Bez tej opcji** plik nie zawiera haseł strumieni Icecast, hasła wejścia Icecast ani kluczy licencji Stereo Tool (kluczy stacji i domyślnego). Taki plik jest bezpieczniejszy do przesłania, a po imporcie hasła i klucze trzeba wpisać na nowym komputerze (niżej).
+- **Adres wejścia Icecast bez zapytania.** Adres po znaku `?` (np. `?token=…`) często jest tokenem dostępu, więc eksport bez tej opcji zapisuje adres tylko do tego znaku (`http://serwer:8000/live` zamiast `http://serwer:8000/live?token=…`). Po imporcie takiego pliku dopisz zapytanie w adresie wejścia. Eksport z opcją **Razem z hasłami i kluczami** zostawia adres bez zmian. Nazwę użytkownika i hasło wpisuj w osobne pola wejścia, a nie w adres.
+- **Z tą opcją** plik zawiera te hasła i klucze. Panel ostrzega: „Plik będzie zawierał hasła do serwerów Icecast i klucze licencji Stereo Tool. Chroń go jak hasło.” Nie wysyłaj go e-mailem ani nie zostawiaj w ogólnodostępnym folderze.
+- **Hasło do panelu nigdy nie trafia do pliku** (ani jego skrót), tak samo jak wewnętrzny licznik numerów stacji.
+
+**Import.** **Importuj konfigurację…** pyta o plik (do 1 MB) i najpierw tylko go **sprawdza**: nic nie zostaje zapisane. Okno podglądu pokazuje:
+- stacje dodane, zmienione i usunięte (po identyfikatorach stacji) albo „Stacje bez zmian.”;
+- zmienione ustawienia wspólne. Gdy zmienia się adres lub port panelu, panel ostrzega, że nowy adres zadziała po ponownym uruchomieniu usługi, a stary przestanie działać. Gdy zmienia się karta sieciowa AoIP, ostrzega, że wejścia i PTP przejdą na nią od razu;
+- strumienie, które zostaną wyłączone z braku hasła;
+- ostrzeżenia (niżej) i błędy pliku. Błąd (np. plik nie jest plikiem konfiguracji Bounce Encoder, albo stacja ma niepoprawne ustawienia) uniemożliwia import (przycisk **Importuj** znika).
+
+**Importuj** zastępuje **całą** konfigurację tego komputera (nie ma importu pojedynczych stacji) i od razu ją stosuje, a **Anuluj** zamyka okno bez zmian. Po imporcie panel wczytuje konfigurację od nowa i podaje nazwę kopii.
+
+**Kopia zapasowa.** Przed zapisem usługa kopiuje bieżący plik do `config.json.bak-<RRRRMMDD-GGMMSS>` w `C:\ProgramData\Bounce Encoder` (folderze tylko dla administratorów). **Kopia zawiera pełną konfigurację, także hasła i klucze, i usługa nigdy jej nie usuwa:** po sprawdzeniu, że import się udał, usuń kopię ręcznie. Żeby cofnąć import, zatrzymaj usługę, podmień `config.json` kopią i uruchom usługę.
+
+**Hasła i klucze po imporcie:**
+- hasło strumienia albo hasło wejścia Icecast, którego nie ma w pliku, jest uzupełniane z bieżącej konfiguracji, ale tylko dla tej samej stacji i strumienia (po identyfikatorach), gdy serwer (nazwa i port) się nie zmienił. Klucz Stereo Tool jest uzupełniany dla tej samej stacji (albo jako domyślny) bez względu na serwer;
+- **włączony strumień nadal bez hasła jest importowany jako wyłączony**, a podgląd go wymienia. Wpisz hasło w edycji stacji i włącz strumień;
+- stacja z processingiem, której po imporcie brakuje klucza licencji, jest importowana z processingiem **wyłączonym** i ostrzeżeniem (wpisz klucz i włącz processing);
+- stacja, której preset Stereo Tool nie ma na tym komputerze, jest importowana z processingiem **wyłączonym** i ostrzeżeniem „brak presetu … na tym komputerze — wgraj go i włącz processing” (presety nie są w pliku eksportu; wgraj je w oknie **Presety Stereo Tool…**);
+- wejście Icecast z użytkownikiem, ale bez hasła, jest importowane tak, jak jest, z ostrzeżeniem „wpisz je po imporcie”;
+- **hasło do panelu zostaje bieżące**, bez względu na zawartość pliku.
+
+Plik z wcześniejszej wersji (1.2, 1.3) wczyta się z domyślnymi wartościami nowych pól. Plik, który nie jest plikiem konfiguracji Bounce Encoder (nie ma listy stacji), jest odrzucany.
 
 ## 5. Stacje (zakładka Stacje)
 
 ![Lista stacji z miernikami wejść i strumieni](images/encoder/stacje.png)
 
-Stacja to jeden sygnał (np. jeden program radiowy): do 3 wejść AES67, które są sumowane, i do 8 strumieni Icecast z tym samym dźwiękiem w różnych kodekach albo na różnych serwerach. Bounce Encoder obsługuje do **16 stacji**.
+Stacja to jeden sygnał (np. jeden program radiowy): do 3 wejść AES67, które są sumowane, opcjonalnie jedno wejście Icecast jako drugie źródło (rozdział 7) i do 8 strumieni Icecast z tym samym dźwiękiem w różnych kodekach albo na różnych serwerach. Bounce Encoder obsługuje do **16 stacji**.
 
 Lista pokazuje dla każdej stacji:
 - przełącznik włączenia: działa od razu, bez zapisywania. Wyłączona stacja rozłącza wszystkie swoje strumienie;
 - stan („działa” i czas działania), miernik sygnału stacji i szczyt w dBFS;
+- znaczek źródła: **Źródło: AES67** albo **Źródło: Icecast** (źródło, które gra) i, gdy stacja gra z zapasowego źródła, żółty znaczek **ZAPAS** (rozdział 7);
 - wejścia: nazwa, adres strumienia AES67, gain i opóźnienie, miernik, stan („sygnał”, „brak sygnału” albo błąd);
-- strumienie: kodek, bitrate i częstotliwość, serwer i mountpoint, gain, miernik, stan (lampka **NA ANTENIE** z bitrate'em, „łączenie…”, komunikat błędu z rozdziału 9);
-- processing (stacja z processingiem): stan Stereo Tool i zużycie procesora, np. „działa · CPU 12,3 %”, albo przyczyna, dla której stacja nadaje bez processingu (rozdział 10);
-- wyjście AES67 (stacja z włączonym wyjściem): znaczek **AES67** z kropką stanu: zielona (nadaje), żółta (czeka na zegar PTP, zegar podtrzymany, konflikt adresu), czerwona (błąd) (rozdział 11).
+- wejście Icecast (gdy włączone): adres, gain i opóźnienie, miernik i stan („łączy się…”, „gra: MP3 128 kb/s 44,1 kHz stereo”, „brak strumienia: …”; rozdział 7);
+- strumienie: kodek, bitrate i częstotliwość, serwer i mountpoint, gain, miernik, stan (lampka **NA ANTENIE** z bitrate'em, „łączenie…”, komunikat błędu z rozdziału 10);
+- processing (stacja z processingiem): stan Stereo Tool i zużycie procesora, np. „działa · CPU 12,3 %”, albo przyczyna, dla której stacja nadaje bez processingu (rozdział 11);
+- wyjście AES67 (stacja z włączonym wyjściem): znaczek **Wyjście AES67** z kropką stanu: zielona (nadaje), żółta (czeka na zegar PTP, zegar podtrzymany, konflikt adresu), czerwona (błąd) (rozdział 12).
 
-Przycisk **Presety Stereo Tool…** nad listą otwiera okno presetów (rozdział 10). **Dodaj stację** otwiera edytor nowej stacji. **Edytuj** otwiera edytor istniejącej, **Usuń** usuwa stację od razu (po potwierdzeniu) i rozłącza jej strumienie.
+Przycisk **Presety Stereo Tool…** nad listą otwiera okno presetów (rozdział 11). **Dodaj stację** otwiera edytor nowej stacji. **Edytuj** otwiera edytor istniejącej, **Usuń** usuwa stację od razu (po potwierdzeniu) i rozłącza jej strumienie.
 
 ### Edycja stacji
-Zakładka **Edycja stacji** ma pole wyboru stacji, nazwę, przełącznik „stacja włączona”, wejścia, processing (rozdział 10), wyjście AES67 (rozdział 11) i strumienie. Zmiany wysyła przycisk **Zapisz stację** na dole ekranu (**Odrzuć** je cofa). Zapis dotyczy tylko edytowanej stacji, inne stacje grają dalej bez przerwy. W edytowanej stacji od nowa łączą się tylko strumienie, które się zmieniły. Wyjątek: **zmiana nazwy stacji** łączy od nowa wszystkie jej włączone strumienie (nazwa stacji jest nazwą strumienia `Ice-Name` na serwerze), więc słuchacze usłyszą krótką przerwę; panel ostrzega o tym na pasku zapisu. Błędy (np. mountpoint bez „/”) panel pokazuje czerwonym kolorem przy polu i nic nie zapisuje, dopóki ich nie poprawisz.
+Zakładka **Edycja stacji** ma pole wyboru stacji, nazwę, przełącznik „stacja włączona”, wejścia, wejście Icecast i źródło stacji (rozdział 7), processing (rozdział 11), wyjście AES67 (rozdział 12) i strumienie. Zmiany wysyła przycisk **Zapisz stację** na dole ekranu (**Odrzuć** je cofa). Zapis dotyczy tylko edytowanej stacji, inne stacje grają dalej bez przerwy. W edytowanej stacji od nowa łączą się tylko strumienie, które się zmieniły. Wyjątek: **zmiana nazwy stacji** łączy od nowa wszystkie jej włączone strumienie (nazwa stacji jest nazwą strumienia `Ice-Name` na serwerze), więc słuchacze usłyszą krótką przerwę; panel ostrzega o tym na pasku zapisu. Błędy (np. mountpoint bez „/”) panel pokazuje czerwonym kolorem przy polu i nic nie zapisuje, dopóki ich nie poprawisz.
 
 Jeśli ktoś w tym czasie zmieni tę samą stację w innym panelu, panel zapyta przed zapisem, czy zastąpić tamte zmiany.
 
@@ -156,7 +192,7 @@ Każde wejście to jeden odbierany strumień AES67: L16 albo L24, 48 kHz, mono l
 | Gain wejścia | −60…+12 dB, co 0,5 dB. Zmiana jest płynna (rampa 5 ms) |
 | Opóźnienie | 0–60 s, co 0,1 s: przesuń suwak albo wpisz wartość w pole obok |
 | Opóźnienie odbioru | bufor na jitter sieci, w ms. Co najmniej ptime źródła + 1 ms (dla Orbana z ptime 1,333 ms: 2,334 ms), najwyżej 1000 ms. Domyślnie 5 ms |
-| Na ekranie mierników | pokazuje poziom wejścia (przed gainem) na publicznym ekranie mierników, bez logowania (rozdział 12) |
+| Na ekranie mierników | pokazuje poziom wejścia (przed gainem) na publicznym ekranie mierników, bez logowania (rozdział 13) |
 
 Skąd wziąć SDP:
 - **Orban Optimod**: w ustawieniach wyjścia AES67 (przycisk pobrania SDP). Przykład jest w folderze programu: `przyklad-orban.sdp`.
@@ -171,7 +207,80 @@ Zmiana samego opóźnienia odbioru nie kasuje opóźnienia wejścia. Zmiana SDP 
 
 Brak pakietów na wejściu oznacza ciszę, a nie przerwę w strumieniach: słuchacze słyszą ciszę, połączenia z Icecastem trwają. Stacja bez wejść też nadaje ciszę.
 
-## 7. Strumienie Icecast
+## 7. Źródło stacji i wejście Icecast
+
+Od wersji 1.4 stacja ma dwa możliwe **źródła** sygnału:
+
+- **Wejścia AES67**: miks wejść stacji (rozdział 6), jak w wersjach 1.0–1.3;
+- **Wejście Icecast**: jeden strumień z serwera Icecast, który Bounce Encoder odbiera i dekoduje sam (bez zewnętrznych programów). Przydaje się jako zapas na wypadek awarii studia albo jako źródło programu z innego miejsca.
+
+Źródło, które gra, trafia na **wszystkie wyjścia stacji**: strumienie Icecast (rozdział 8) i wyjście AES67 (rozdział 12). Stacja ma zawsze jedno główne źródło. Opcjonalnie stacja sama przechodzi na drugie źródło, gdy główne milknie (przełączanie awaryjne). Wejście Icecast jest domyślnie wyłączone, a stacje bez niego działają jak w 1.3.
+
+### Wejście Icecast (Edycja stacji → Wejście Icecast)
+
+Jedna stacja ma najwyżej jedno wejście Icecast. Nie jest ono miksowane z wejściami AES67: to osobne źródło, które zastępuje je na wyjściu albo je zastępuje przy awarii.
+
+| Pole | Opis |
+|---|---|
+| włączone | wyłączone wejście nie łączy się z serwerem |
+| Adres strumienia | `http://serwer:8000/radio.mp3`: serwer (nazwa albo adres IPv4), opcjonalny port (domyślnie 80), ścieżka (mountpoint), do 1024 bajtów. **Tylko `http://`**: adres `https://` panel odrzuca komunikatem „HTTPS nie jest obsługiwane”. Login i hasło wpisz w osobnych polach, nie w adresie |
+| Użytkownik | opcjonalny; nie może zawierać znaku „:” |
+| Hasło | opcjonalne; działa jak hasła strumieni (rozdział 8): panel go nie pokazuje, puste pole oznacza „bez zmian”, a po zmianie serwera albo portu trzeba je wpisać ponownie („po zmianie serwera wpisz hasło ponownie”) |
+| Gain wejścia | −60…+12 dB, co 0,5 dB; zmiana płynna (rampa 5 ms) |
+| Opóźnienie | 0–60 s, co 0,1 s, jak przy wejściu AES67 |
+| Na ekranie mierników | pokazuje poziom wejścia Icecast (przed gainem) na ekranie mierników z podpisem „Icecast” (rozdział 13) |
+
+Zapisz stację, żeby wejście zaczęło działać. Panel pokazuje jego **stan** w edycji stacji, na liście stacji i w Statystykach (rozdział 14):
+
+| Stan | Znaczenie |
+|---|---|
+| łączy się… | trwa łączenie z serwerem |
+| buforowanie… | połączenie działa, ale bufor (cel: 1 s dźwięku) jeszcze się napełnia albo opróżnił się po przerwie w strumieniu; nic jeszcze nie gra i wejście nie ma sygnału |
+| gra: MP3 128 kb/s 44,1 kHz stereo | strumień gra; panel podaje kodek, bitrate (jeśli serwer go podał), częstotliwość i liczbę kanałów |
+| brak strumienia: *przyczyna*, ponowne łączenie za *N* s | połączenie się nie udało albo się zerwało. Przyczyna to np. „serwer odpowiedział 404”, „błędny login (401)” (także 403), „nie znaleziono serwera …”, „serwer zamknął połączenie”, „brak danych od serwera przez 10 s”, „nieobsługiwany format: Ogg (nieobsługiwany kodek)” (Vorbis, Opus), „nieobsługiwany format: nieznany format” (np. AAC w MP4), „brak biblioteki MP3 (libmp3lame)…” albo „brak biblioteki AAC (libfdk-aac)…” |
+| wyłączone, stacja wyłączona | wejście albo stacja jest wyłączona |
+
+Sygnał wejścia Icecast to połączenie, które działa, i bufor, który nie jest pusty.
+
+**Obsługiwane formaty:**
+- **MP3** (`audio/mpeg`),
+- **AAC-LC, HE-AAC, HE-AACv2** w ADTS (`audio/aac`, `audio/aacp`),
+- **FLAC w Ogg** (`audio/ogg`, `application/ogg`).
+
+Mono jest powielane na oba kanały, a przy więcej niż dwóch kanałach używane są dwa pierwsze. Program rozpoznaje format po nagłówku odpowiedzi i po pierwszych bajtach strumienia. Inne formaty dają stan błędu: Ogg Vorbis i Opus „nieobsługiwany format: Ogg (nieobsługiwany kodek)”, a np. AAC w MP4 „nieobsługiwany format: nieznany format”. Metadane ICY (tytuły utworów) są pomijane. Częstotliwości od 8000 do 192000 Hz są przeliczane na 48 kHz.
+
+**Dekodowanie nie wymaga nowych bibliotek.** MP3 dekoduje ta sama biblioteka LAME (`libmp3lame.dll`), co koduje, a AAC ta sama `libfdk-aac-2.dll`; FLAC jest wkompilowany w program. Gdy brakuje jednej z bibliotek kodeków, tylko ten format jest niedostępny, a stan podaje przyczynę.
+
+**Łączenie i ponawianie.** Bounce Encoder łączy się z serwerem protokołem HTTP (`GET`, z loginem Basic, gdy jest użytkownik). Po zerwaniu próbuje po 1, 2 i 5 s, potem co 10 s. Jeśli serwer przez 10 s nie przysyła danych, połączenie jest zrywane i ponawiane. Każde zerwanie działającego strumienia i powrót są w logu; to samo niepowodzenie łączenia jest wpisywane najwyżej co 10 min.
+
+**Bufor i zegar.** Strumień z Internetu płynie we własnym tempie, a stacja według zegara PTP. Dlatego wejście Icecast ma bufor około **1 s** i stale, bardzo powoli dopasowuje tempo do zegara stacji (najwyżej ±500 ppm, czyli niesłyszalnie; ustala się w ciągu kilkudziesięciu minut od połączenia). Dźwięk z wejścia Icecast ma więc zwykle kilka sekund opóźnienia względem AES67 (opóźnienie serwera i bufory odtwarzacza). Gdy bufor się opróżni (np. awaria sieci), wejście milknie, a gdy bufor znowu ma 1 s, wraca płynnie. Gdy zrobi się większy niż 3 s, nadmiar jest odrzucany. Licznik **Przepełnienia** i **Niedobory** w Statystykach pokazuje, ile razy to się zdarzyło. Opóźnienia obu źródeł nie są wyrównywane, więc przełączenie to przejście między dwoma różnymi programami.
+
+### Źródło stacji (Edycja stacji → Źródło stacji)
+
+| Pole | Opis |
+|---|---|
+| Główne źródło | **Wejścia AES67** (domyślnie) albo **Wejście Icecast**. Drugie jest dostępne dopiero po włączeniu wejścia Icecast stacji |
+| Przełączanie awaryjne | przełącznik, domyślnie wyłączony. Wymaga włączonego wejścia Icecast i co najmniej jednego włączonego wejścia AES67 |
+| Próg ciszy | −80…−20 dBFS, domyślnie −50. Źródło o szczycie poniżej tego poziomu jest ciche |
+| Czas ciszy | 2…120 s, domyślnie 10. Tak długa cisza głównego źródła przełącza stację na zapasowe |
+| Czas powrotu | 2…600 s, domyślnie 10. Tak długo główne źródło musi działać bez przerwy, by stacja do niego wróciła |
+
+**Jak działa przełączanie awaryjne.** Bounce Encoder sprawdza oba źródła co około 100 ms. Źródło ma „sygnał”, gdy wejścia AES67 dostają pakiety (liczy się pakiet z ostatnich 250 ms), a wejście Icecast ma połączenie i niepusty bufor. Źródło jest „dobre”, gdy ma sygnał i w czasie ciszy jego szczyt był powyżej progu. Gdy przełączanie jest włączone, stacja gra z głównego źródła, a to:
+- **straci sygnał**: stacja przechodzi na zapasowe po około **2,4 s** (2 s bez sygnału, do tego okno 250 ms przy AES67 i krok sprawdzania co około 100 ms);
+- **ma sygnał, ale jest ciche** (szczyt poniżej progu): stacja przechodzi po **czasie ciszy**;
+- stacja przechodzi tylko wtedy, gdy zapasowe źródło jest dobre. Gdy oba źródła są złe, stacja gra z głównego; jeśli była już na zapasowym, wraca do głównego z przyczyną „brak sygnału na obu źródłach”.
+
+Gdy stacja gra z zapasowego, a główne działa nieprzerwanie przez **czas powrotu**, wraca do głównego. Każda zmiana źródła jest w logu z przyczyną. Zmiana źródła wycisza stare i płynnie włącza nowe (rampa 5 ms): bez trzasku i bez powtórzonych próbek na żadnym wyjściu.
+
+**Przyczyny na zapasie** (pokazywane tylko wtedy, gdy stacja gra z zapasowego źródła): „brak sygnału AES67”, „cisza na wejściach AES67”, „brak strumienia Icecast”, „cisza w strumieniu Icecast”.
+
+**W panelu** lista stacji pokazuje znaczek **Źródło: AES67** albo **Źródło: Icecast** (źródło, które gra), a gdy stacja gra z zapasowego, dodatkowo żółty znaczek **ZAPAS** (w podpowiedzi przyczyna). Znaczek **Wyjście AES67** to osobny znaczek wyjścia AES67 stacji (rozdział 12). W edycji stacji pole stanu pod „Główne źródło” mówi, które źródło gra, np. „gra: wejście Icecast · na zapasie: brak sygnału AES67”.
+
+### Processing a źródło
+
+Stereo Tool stacji (rozdział 11) przetwarza tylko wybrane źródła. W sekcji Processing pole **Przetwarzaj** ma dwa przełączniki: **wejścia AES67** i **wejście Icecast**. Processing działa, gdy jest włączony i grające źródło jest zaznaczone. Zmiana źródła, która włącza albo wyłącza processing, działa tak jak jego włączenie albo wyłączenie (rozdział 12, „Włączenie i wyłączenie processingu”): strumienie Icecast dostają je płynnie, a wyjście AES67 ma jedną krótką przerwę (około 40–90 ms, bez trzasku i bez powtórzonego dźwięku); Stereo Tool zostaje uruchomiony, póki zaznaczono którekolwiek źródło. Stacje z wcześniejszych wersji mają zaznaczone tylko wejścia AES67, więc działają bez zmian. Strumienie i wyjście AES67 dostają to samo: sygnał grającego źródła, przetworzony tylko wtedy, gdy to źródło jest zaznaczone.
+
+## 8. Strumienie Icecast
 
 ![Strumienie: kodek, częstotliwość, bitrate z odpowiednikiem MP3, serwer, mountpoint, użytkownik, hasło](images/encoder/strumienie-bitrate.png)
 
@@ -180,7 +289,7 @@ Każdy strumień wysyła sygnał stacji do jednego mountpointu na serwerze Iceca
 | Pole | Opis |
 |---|---|
 | włączony | wyłączony strumień rozłącza się z serwerem |
-| Kodek | MP3, AAC-LC, HE-AAC, HE-AACv2 albo FLAC (rozdział 8). Niedostępny kodek jest wyszarzony z opisem przyczyny |
+| Kodek | MP3, AAC-LC, HE-AAC, HE-AACv2 albo FLAC (rozdział 9). Niedostępny kodek jest wyszarzony z opisem przyczyny |
 | Częstotliwość | 48 / 44,1 / 32 / 24 / 22,05 kHz, zależnie od kodeka |
 | Bitrate | lista zawiera tylko wartości dozwolone dla kodeka i częstotliwości. Przy AAC pod polem jest odpowiednik MP3 i podpowiedź profilu. FLAC nie ma bitrate'u |
 | Gain strumienia | −60…+12 dB, co 0,5 dB, tylko dla tego strumienia. Sygnał powyżej 0 dBFS jest przycinany, nie zawija się |
@@ -198,7 +307,7 @@ Każdy strumień ma własny wątek i dwie kolejki, więc wolny serwer albo sieć
 - **dźwięk przed kodekiem** (5 s): gdy kodek nie nadąża (przeciążony procesor), najstarsze ramki są odrzucane i liczone w Statystykach („Ramki: kolejka”);
 - **dane do serwera** (5 s przy ustawionym bitrate, ale co najmniej 64 KB, więc przy niskich bitrate'ach dłużej: np. 64 KB to około 16 s przy 32 kb/s; FLAC: 5 s dźwięku przed kompresją): gdy serwer albo łącze nie nadąża, cała zaległa kolejka jest odrzucana (liczona w „Odrzucone”), a kodek zaczyna strumień od nowa od nowej ramki (FLAC: od nowego nagłówka). Słuchacze słyszą krótką przerwę, ale strumień zostaje poprawny i połączenie trwa.
 
-## 8. Kodeki i bitrate
+## 9. Kodeki i bitrate
 
 | Kodek | Biblioteka | Bitrate (kb/s) | Częstotliwości | Content-Type |
 |---|---|---|---|---|
@@ -231,7 +340,7 @@ Wskazówki:
 
 **Kodek niedostępny.** Bez pliku `libfdk-aac-2.dll` obok programu AAC, HE-AAC i HE-AACv2 są w panelu wyszarzone („kodek … niedostępny: brak biblioteki libfdk-aac obok programu”), a takie strumienie mają stan „kodek niedostępny”. MP3 (`libmp3lame.dll`) i FLAC działają dalej. Zainstaluj program ponownie, żeby przywrócić pliki.
 
-## 9. Serwer Icecast i komunikaty błędów
+## 10. Serwer Icecast i komunikaty błędów
 
 ### Ustawienia po stronie Icecasta (`icecast.xml`)
 - **Hasło źródła**: `<authentication><source-password>` dla wszystkich mountpointów albo `<mount>` z własnym `<username>` i `<password>` dla jednego mountpointu. Te same dane wpisz w polach Użytkownik i Hasło.
@@ -259,14 +368,14 @@ Po błędzie strumień próbuje ponownie po 1, 2, 5 i 10 s, potem co 10 s, bez k
 | serwer odrzucił połączenie (HTTP N) | inny kod błędu HTTP | logi Icecasta |
 | połączenie przerwane | połączenie zerwane w trakcie nadawania | sieć, restart Icecasta; strumień wraca sam |
 | serwer nie odbiera danych | przez 10 s serwer nie przyjął żadnych danych | sieć, przeciążony serwer |
-| kodek niedostępny | brak biblioteki kodeka | rozdział 8 |
+| kodek niedostępny | brak biblioteki kodeka | rozdział 9 |
 | błąd kodera: … | kodek nie przyjął ustawień albo danych | logi; zgłoś błąd z treścią komunikatu |
 
-## 10. Processing (Stereo Tool)
+## 11. Processing (Stereo Tool)
 
 ![Edycja stacji: sekcja Processing z presetem, kluczem licencji, stanem i przyciskami Stereo Tool](images/encoder/processing.png)
 
-Processing to Stereo Tool firmy Thimeo (wersja 11.08) wbudowany w Bounce Encoder: biblioteka `libStereoTool_64.dll` w folderze programu. Każda stacja może mieć własny Stereo Tool z własnym presetem. Stereo Tool przetwarza miks stacji (sumę wejść), zanim trafi on do strumieni, więc wszystkie strumienie stacji dostają ten sam przetworzony dźwięk. Stacje bez processingu działają jak w wersji 1.0.
+Processing to Stereo Tool firmy Thimeo (wersja 11.08) wbudowany w Bounce Encoder: biblioteka `libStereoTool_64.dll` w folderze programu. Każda stacja może mieć własny Stereo Tool z własnym presetem. Stereo Tool przetwarza sygnał stacji (grające źródło: sumę wejść AES67 albo wejście Icecast; rozdział 7), zanim trafi on do strumieni, więc wszystkie strumienie stacji dostają ten sam przetworzony dźwięk. Stacje bez processingu działają jak w wersji 1.0.
 
 **Nigdy cisza z powodu processingu.** Gdy Stereo Tool się uruchamia, nie nadąża, zgłosi błąd, ulegnie awarii albo jego licencja nie obejmuje użytych funkcji, stacja płynnie (przenikanie 5 ms, bez trzasku) przechodzi na sygnał bez processingu, a panel pokazuje przyczynę. Strumienie nadają dalej.
 
@@ -285,7 +394,7 @@ Preset to plik `.sts` z ustawieniami Stereo Tool. Presety są wspólne dla wszys
 - Preset może pochodzić z innego Stereo Tool (plik `.sts` zapisany w Stereo Tool na innym komputerze) albo z Bounce Encodera: przycisk **Zapisz jako preset…** zapisuje bieżące ustawienia stacji (niżej).
 
 ### Włączenie processingu na stacji
-1. W **Edycja stacji** → sekcja **Processing** włącz przełącznik, wybierz preset z listy (albo **Wgraj preset…**) i wpisz klucz licencji (albo zostaw puste pole, gdy jest klucz domyślny).
+1. W **Edycja stacji** → sekcja **Processing** włącz przełącznik, zaznacz w polu **Przetwarzaj**, które źródła ma przetwarzać (**wejścia AES67**, **wejście Icecast**; patrz niżej), wybierz preset z listy (albo **Wgraj preset…**) i wpisz klucz licencji (albo zostaw puste pole, gdy jest klucz domyślny).
 2. **Zapisz stację.** Strumienie stacji nadają dalej bez przerwy: najpierw bez processingu, a po około 1–2 s (uruchomienie Stereo Tool i sprawdzenie licencji) z processingiem, z płynnym przejściem.
 3. Uruchomienie Stereo Tool trwa około 1 s na stację, a stacje uruchamiają go jedna po drugiej. Po starcie usługi z wieloma stacjami z processingiem ostatnia dostaje processing po kilkunastu sekundach (np. przy 16 stacjach po około 16 s); do tego czasu każda nadaje bez processingu.
 4. Przy starcie processingu wysyłanie do strumieni zatrzymuje się jednorazowo na czas opóźnienia Stereo Tool (około 90 ms): nic nie jest wycinane ani wstawiane, dźwięk dociera do serwera o tyle później. Słuchacze tego nie słyszą (odtwarzacze mają własny bufor). Odtąd cała stacja ma to opóźnienie (pole **Opóźnienie**, zwykle około 90 ms).
@@ -293,6 +402,9 @@ Preset to plik `.sts` z ustawieniami Stereo Tool. Presety są wspólne dla wszys
 Zmiana presetu w działającej stacji: płynne przejście na sygnał bez processingu, wczytanie presetu, sprawdzenie licencji i płynny powrót (około 1 s). Zmiana klucza albo portu interfejsu WWW uruchamia Stereo Tool stacji od nowa (kilka sekund bez processingu). Wyłączenie processingu: płynne przejście na sygnał bez processingu.
 
 Gdy stacja ma preset, którego nie ma w folderze presetów (np. po ręcznej zmianie `config.json`), lista pokazuje go z dopiskiem „nie ma go w folderze presetów”, a stacja nadaje bez processingu. Processing ruszy sam po wgraniu presetu o tej nazwie.
+
+### Które źródła przetwarza processing
+Stacja ma jeden Stereo Tool, a pole **Przetwarzaj** mówi, dla którego źródła stacji ma on działać: **wejścia AES67**, **wejście Icecast**, oba albo żadne (rozdział 7). Processing działa, gdy jest włączony i **grające** źródło jest zaznaczone. Gdy źródło się zmienia (ręcznie albo przez przełączanie awaryjne) na takie, które nie jest zaznaczone, processing wychodzi (stacja nadaje sygnał źródła bez processingu), a po powrocie do zaznaczonego wchodzi, tak jak przy włączaniu i wyłączaniu processingu. Strumienie Icecast przechodzą płynnie (przenikanie 5 ms), a **wyjście AES67 ma przy każdej takiej zmianie jedną krótką przerwę** (około 40–90 ms, bez trzasku i bez powtórzonego dźwięku, niepoliczoną jako luka), bo ma stałe opóźnienie, które zmienia się razem z processingiem (rozdział 12). Odbiornik AES67 słyszy więc przerwę przy przełączeniu awaryjnym, które zmienia processing. Stereo Tool nie jest przy tym uruchamiany od nowa: zostaje uruchomiony, póki zaznaczono którekolwiek źródło. Stacje z wcześniejszych wersji mają zaznaczone tylko wejścia AES67 i działają bez zmian. Gdy nie zaznaczono żadnego źródła, panel ostrzega, a stacja nadaje bez processingu.
 
 ### Strojenie: interfejs WWW Stereo Tool
 Każda stacja z processingiem ma interfejs WWW swojego Stereo Tool (pełne ustawienia, mierniki), pod adresem `http://127.0.0.1:<port>/`, gdzie port to port bazowy (domyślnie 8100) + numer stacji (0–15). Numer stacja dostaje przy dodaniu i zachowuje go na stałe, także gdy inne stacje są usuwane albo przestawiane (pole **Interfejs WWW** pokazuje adres, gdy processing działa).
@@ -310,7 +422,7 @@ Stereo Tool ma własne funkcje sieciowe: wyjście strumieniowe (Icecast/Shoutcas
 Żeby awaria wewnątrz Stereo Tool nie powtarzała się w kółko (usługa po awarii uruchamia się ponownie po 5 s), Bounce Encoder zapisuje przy starcie znacznik `C:\ProgramData\Bounce Encoder\running.marker`, który usuwa już początek zatrzymania usługi, więc zatrzymanie przerwane przez Windows przy restarcie (np. po aktualizacji) nie wyłącza processingu przy następnym starcie. Jeśli usługa przy starcie znajdzie znacznik z poprzedniego uruchomienia (awaria, zabicie procesu, wyłączenie zasilania), a wtedy działał processing, **każda stacja z processingiem startuje bez niego**: nadaje sygnał bez processingu, stan „wyłączony po awarii usługi · uruchom ponownie processing” (pełna przyczyna: „awaria przy poprzednim uruchomieniu — processing wyłączony, uruchom ponownie ręcznie”), a log ma ostrzeżenie z nazwami stacji. Processing stacji wraca po **Uruchom ponownie processing**, po zapisaniu tej stacji w panelu albo po zmianie jej ustawień processingu (preset, klucz). Przed ponownym włączeniem sprawdź log z poprzedniego uruchomienia; jeśli awaria wraca przy tym samym presecie, zgłoś go z logiem.
 
 ### Instalator bez Stereo Tool
-Repozytorium Bounce Encodera i pliki budowane na GitHubie (artefakty `BounceEncoder-setup` i `BounceEncoder-binaries`) są publiczne, więc nie zawierają niczego od Thimeo: ani `libStereoTool_64.dll`, ani noty `StereoTool-NOTICE.txt`. Z takim instalatorem processing pokazuje „brak biblioteki Stereo Tool …”, a reszta programu działa normalnie (stacje bez processingu). Instalacja takiego instalatora na miejscu wcześniejszej pełnej zostawia bibliotekę i notę na miejscu. Pełny instalator buduje się lokalnie z tych samych plików i biblioteki z SDK Thimeo (rozdział 18, „Budowanie ze źródeł”); tylko ten trafia do stacji.
+Repozytorium Bounce Encodera i pliki budowane na GitHubie (artefakty `BounceEncoder-setup` i `BounceEncoder-binaries`) są publiczne, więc nie zawierają niczego od Thimeo: ani `libStereoTool_64.dll`, ani noty `StereoTool-NOTICE.txt`. Z takim instalatorem processing pokazuje „brak biblioteki Stereo Tool …”, a reszta programu działa normalnie (stacje bez processingu). Instalacja takiego instalatora na miejscu wcześniejszej pełnej zostawia bibliotekę i notę na miejscu. Pełny instalator buduje się lokalnie z tych samych plików i biblioteki z SDK Thimeo (rozdział 19, „Budowanie ze źródeł”); tylko ten trafia do stacji.
 
 ### Stan processingu
 Stan widać w edycji stacji (pola **Stan**, **Procesor**, **Opóźnienie**, **Interfejs WWW**) i w skrócie na liście stacji. Pełna przyczyna jest w podpowiedzi i w logu.
@@ -319,6 +431,8 @@ Stan widać w edycji stacji (pola **Stan**, **Procesor**, **Opóźnienie**, **In
 |---|---|---|
 | działa · CPU N % | Stereo Tool przetwarza sygnał stacji. CPU to czas pracy Stereo Tool w stosunku do czasu dźwięku (100 % = jeden rdzeń) | — |
 | działa · CPU N % (ponad 80 %) | Stereo Tool zajmuje ponad 80 % czasu jednego rdzenia (kolor ostrzeżenia na liście i w edycji stacji): przy chwilowym obciążeniu komputera może zacząć nie nadążać | lżejszy preset, mniej stacji z processingiem na tym komputerze albo szybszy procesor (niżej) |
+| źródło bez processingu | processing jest włączony, ale grające źródło stacji nie jest zaznaczone w polu **Przetwarzaj** (Stereo Tool czeka); stacja nadaje sygnał tego źródła bez processingu | zaznacz to źródło w polu **Przetwarzaj**, jeśli ma być przetwarzane; w przeciwnym razie nic |
+| nie wybrano źródła processingu | processing jest skonfigurowany, ale w polu **Przetwarzaj** nie zaznaczono żadnego źródła; stacja nadaje bez processingu | zaznacz co najmniej jedno źródło |
 | uruchamianie… | Stereo Tool się uruchamia (około 1 s; po starcie usługi stacje po kolei, więc ostatnia może czekać kilkanaście sekund), stacja nadaje bez processingu | — |
 | sprawdzanie licencji… | pierwsze 0,5 s dźwięku przez Stereo Tool, na antenie jeszcze bez processingu | — |
 | zapis presetu… | trwa **Zapisz jako preset…** | — |
@@ -345,21 +459,21 @@ Szacunek (1 rdzeń i około 600 MB na instancję Stereo Tool, 1 rdzeń na wejśc
 | 8 | około 18–20 rdzeni | 32 GB |
 | 16 | około 34–36 rdzeni | 32–64 GB, albo dwa komputery po 8 stacji |
 
-Jedna instancja Stereo Tool pracuje na jednym rdzeniu, więc **szybkość pojedynczego rdzenia jest ważniejsza niż liczba rdzeni**: lepiej sprawdzają się procesory z wysokim taktowaniem (np. stacjonarne). To szacunek: zużycie zależy od presetu. Przed pracą na antenie zmierz obciążenie na docelowym komputerze z docelowymi presetami i liczbą stacji (panel pokazuje CPU każdej stacji, TESTY.md) i plan zasilania ustaw na „Wysoka wydajność” (rozdział 14).
+Jedna instancja Stereo Tool pracuje na jednym rdzeniu, więc **szybkość pojedynczego rdzenia jest ważniejsza niż liczba rdzeni**: lepiej sprawdzają się procesory z wysokim taktowaniem (np. stacjonarne). To szacunek: zużycie zależy od presetu. Przed pracą na antenie zmierz obciążenie na docelowym komputerze z docelowymi presetami i liczbą stacji (panel pokazuje CPU każdej stacji, TESTY.md) i plan zasilania ustaw na „Wysoka wydajność” (rozdział 15).
 
 ### Identyfikatory stacji i porty
 - Nowa stacja zawsze dostaje nowy identyfikator (`s1`, `s2`, …), nigdy identyfikator usuniętej stacji, więc nie przejmie jej plików Stereo Tool (`stereotool\station-<id>\`, usuwane razem ze stacją).
 - Porty interfejsów WWW: port bazowy + numer stacji (0–15), domyślnie 8100–8115. Nie mogą obejmować portu panelu. Reguła zapory instalatora dotyczy całego programu `BounceEncoder.exe`, więc nie ogranicza tych portów; interfejsy są osiągalne tylko z tego komputera, bo nasłuchują wyłącznie na `127.0.0.1`, i pytają o hasło (wyżej). Innych portów Stereo Tool nie otwiera (funkcje sieciowe są wyłączone, wyżej).
 
-## 11. Wyjście AES67
+## 12. Wyjście AES67
 
 ![Edycja stacji: sekcja Wyjście AES67 z nazwą, adresem multicast, czasem pakietu, stanem i przyciskami SDP](images/encoder/aes67-edycja.png)
 
 Stacja może oprócz strumieni Icecast nadawać swój gotowy sygnał jako strumień **AES67** do sieci AoIP, np. do nadajnika FM albo kodeka linku. Wyjście jest opcjonalne i domyślnie wyłączone (także po aktualizacji z 1.1). Stacje bez wyjścia AES67 działają jak w 1.1.
 
 ### Co wyjście nadaje
-- **Ten sam sygnał co strumienie Icecast.** Bez processingu stacji to jej miks (wejścia po gainie i opóźnieniu); przy 0 dB tor wejście → wyjście jest bit w bit. **Stacja z włączonym processingiem Stereo Tool wysyła sygnał przetworzony, stacja bez processingu nie przechodzi przez Stereo Tool wcale.** Wyjście niczego w Stereo Tool nie zmienia i go nie wymaga.
-- Format jest stały: L24, 48 kHz, 2 kanały (stereo), payload type 98, UDP 5004. Bez resamplingu i kodeka. Gdy stacja nadaje sygnał bez processingu, bo Stereo Tool nie działa (rozdział 10), wyjście też niesie sygnał bez processingu: nigdy ciszę z tego powodu.
+- **Ten sam sygnał co strumienie Icecast.** Bez processingu stacji to sygnał grającego źródła: miks wejść AES67 (wejścia po gainie i opóźnieniu) albo wejście Icecast (rozdział 7); przy 0 dB tor wejście → wyjście jest bit w bit. **Stacja z włączonym processingiem Stereo Tool wysyła sygnał przetworzony, stacja bez processingu nie przechodzi przez Stereo Tool wcale.** Wyjście niczego w Stereo Tool nie zmienia i go nie wymaga.
+- Format jest stały: L24, 48 kHz, 2 kanały (stereo), payload type 98, UDP 5004. Bez resamplingu i kodeka. Gdy stacja nadaje sygnał bez processingu, bo Stereo Tool nie działa (rozdział 11), wyjście też niesie sygnał bez processingu: nigdy ciszę z tego powodu.
 - Wyjście nie ma własnego gainu. Poziom ustawia się w Stereo Tool albo w odbiorniku.
 - Jedno wyjście na stację. Kilka urządzeń może odbierać ten sam multicast.
 
@@ -371,7 +485,7 @@ Stacja może oprócz strumieni Icecast nadawać swój gotowy sygnał jako strumi
 | **Adres multicast** | adres IPv4 z zakresu `239.x.x.x`, unikalny wśród stacji; pusty: adres domyślny |
 | **Czas pakietu** | 1 ms (standard), 1,333 ms albo 4 ms (mniejsze obciążenie sieci i procesora); odbiornik musi obsługiwać wybrany czas |
 
-**Adres domyślny** to `239.69.110.N`, gdzie N = stały numer stacji + 1 (ten sam numer, od którego liczy się port interfejsu WWW Stereo Tool, rozdział 10): stacja o numerze 0 dostaje `239.69.110.1`, o numerze 15 `239.69.110.16`. Adres zależy od numeru stacji, a nie od jej miejsca na liście, więc nie zmienia się po przestawieniu ani usunięciu innych stacji. BounceAES Master używa adresów `239.69.100.x`, więc oba programy na jednym komputerze się nie zderzają. Pole stanu pokazuje adres, na którym wyjście faktycznie nadaje.
+**Adres domyślny** to `239.69.110.N`, gdzie N = stały numer stacji + 1 (ten sam numer, od którego liczy się port interfejsu WWW Stereo Tool, rozdział 11): stacja o numerze 0 dostaje `239.69.110.1`, o numerze 15 `239.69.110.16`. Adres zależy od numeru stacji, a nie od jej miejsca na liście, więc nie zmienia się po przestawieniu ani usunięciu innych stacji. BounceAES Master używa adresów `239.69.100.x`, więc oba programy na jednym komputerze się nie zderzają. Pole stanu pokazuje adres, na którym wyjście faktycznie nadaje.
 
 Panel odrzuca przy zapisie: adres spoza `239.x.x.x`, ten sam adres wyjścia na dwóch stacjach, czas pakietu spoza listy oraz **pętlę**: wejście stacji, którego SDP ma adres multicast równy adresowi wyjścia którejkolwiek stacji tego enkodera („to wyjście AES67 tego enkodera (…): pętla”).
 
@@ -391,7 +505,7 @@ Wyjście niesie dźwięk ze stałym opóźnieniem względem miksu stacji: opóź
 **Zalecane opóźnienie linku odbiornika (link offset): co najmniej 3 × czas pakietu**, czyli 3 ms przy 1 ms, 4 ms przy 1,333 ms i 12 ms przy 4 ms. Enkoder pracuje w Windows, a jego wątek wysyłający ma jitter większy niż sprzęt AoIP; zbyt małe opóźnienie linku w odbiorniku daje trzaski albo „spóźnione pakiety” po stronie odbiornika.
 
 ### Zegar PTP
-- Enkoder jest zawsze **slave'em PTP** (rozdział 14); wyjście używa tego samego zegara co wejścia. Nie zostaje masterem.
+- Enkoder jest zawsze **slave'em PTP** (rozdział 15); wyjście używa tego samego zegara co wejścia. Nie zostaje masterem.
 - **Zanim zegar PTP zsynchronizuje się po raz pierwszy od startu usługi, wyjście nie nadaje i nie ogłasza się** (stan „czeka na zegar PTP”). Zwykle trwa to kilka sekund po starcie.
 - **Po pierwszej synchronizacji wyjście nadaje dalej, także gdy master zniknie** (np. Orban wyłączony albo przerwa w sieci): zegar jest podtrzymywany na ostatniej częstotliwości, stan to „zegar podtrzymany (brak mastera PTP)” w kolorze ostrzeżenia, a log ma wpis. Odbiornik zsynchronizowany z innym zegarem może po dłuższym czasie odpłynąć. Po powrocie mastera wyjście wraca na jego zegar (z jednym krótkim ponownym ustawieniem, niżej).
 - **PTP wyłączony** w Ustawieniach…: wyjście nie nadaje (stan „PTP wyłączony — wyjście AES67 wymaga zegara PTP”).
@@ -403,6 +517,7 @@ Wyjście ma stałe opóźnienie, więc zmiana opóźnienia ustawia je na nowo: d
 - **Ponowne uruchomienie Stereo Tool** zwykle nie wymaga ponownego ustawienia (opóźnienie Stereo Tool się nie zmienia); jeśli się zmieni, przerwa jest taka jak przy włączeniu.
 - **Skok zegara PTP** tylko wyłania dźwięk od nowa (narastanie 5 ms), bez przerwy o długości opóźnienia.
 - Zmiana opóźnienia odbioru stacji działa tak samo jak włączenie processingu.
+- **Zmiana źródła stacji**, która włącza albo wyłącza processing (np. przełączanie awaryjne na źródło niezaznaczone w polu **Przetwarzaj**, rozdział 11), działa na wyjściu AES67 jak włączenie albo wyłączenie processingu: jedna krótka przerwa (około 40–90 ms, bez trzasku). Zmiana źródła bez zmiany processingu jest bez przerwy.
 
 ### Konflikt adresu
 Enkoder słucha ogłoszeń SAP na karcie AoIP. Gdy **inne urządzenie ogłasza ten sam adres multicast** co włączone wyjście (także BounceAES Master na tym samym komputerze), stan wyjścia dostaje ostrzeżenie „Ten sam adres ogłasza …” (nazwa i adres nadawcy), kropka robi się żółta, a log ma wpis. To tylko ostrzeżenie: wyjście nadaje dalej, a **adresu nigdy nie zmienia samo**, bo nadajnik jest zapisany na ten adres. Zmianę (adresu tego wyjścia albo drugiego urządzenia) robi obsługa. Ostrzeżenie znika od razu, gdy drugie urządzenie wycofa swoje ogłoszenie (np. zostanie wyłączone w sposób zwykły), a w przeciwnym razie najpóźniej około 5 minut po jego ostatnim ogłoszeniu (ogłoszenie bez odświeżenia wygasa po 5 minutach, sprawdzane co 10 s). Po zmianie adresu własnego wyjścia ostrzeżenie przelicza się przy najbliższym sprawdzeniu (do 10 s). Konflikt wykrywa się tylko wtedy, gdy wyjście jest ogłaszane, czyli nie w stanie „czeka na zegar PTP” ani w stanie błędu.
@@ -418,26 +533,27 @@ Wyjście nadaje przez kartę AoIP wybraną w Ustawieniach…. **Przy włączonym
 ### Rozwiązywanie problemów
 | Objaw | Sprawdź |
 |---|---|
-| „czeka na zegar PTP”, brak pakietów | PTP musi zsynchronizować się choć raz od startu usługi: pasek stanu „PTP: zsynchronizowany”, domena PTP i karta AoIP (rozdział 14), master w sieci (Orban), zapora UDP 319/320 |
+| „czeka na zegar PTP”, brak pakietów | PTP musi zsynchronizować się choć raz od startu usługi: pasek stanu „PTP: zsynchronizowany”, domena PTP i karta AoIP (rozdział 15), master w sieci (Orban), zapora UDP 319/320 |
 | „PTP wyłączony — wyjście AES67 wymaga zegara PTP” | włącz PTP w Ustawieniach… |
 | „błąd: nie można nadawać multicastu przez kartę …” albo „nie można otworzyć gniazda nadawczego AES67” | karta AoIP w Ustawieniach… (rozłączona, zły adres); usługa ponawia sama; adres karty w Statystykach (Usługa → Karta sieciowa) |
 | Enkoder nadaje (rosną pakiety), odbiornik cichy | adres i port w SDP odbiornika (Kopiuj SDP / Pobierz SDP, albo **Dodaj źródło…** w BounceAES Master przez SAP); czas pakietu obsługiwany przez odbiornik (spróbuj 1 ms); IGMP snooping z querierem na przełączniku (multicast dociera tylko do portów, które go zażądały); zapora odbiornika; odbiornik na tej samej podsieci i karcie |
 | Odbiornik trzeszczy albo zgłasza spóźnione pakiety | opóźnienie linku odbiornika: co najmniej 3 × czas pakietu (wyżej); zegar PTP odbiornika w tej samej domenie; po utracie mastera zegar podtrzymany dryfuje względem odbiornika |
-| Rosną **Luki** | komputer nie nadąża: obciążenie procesora (najwyżej 50 %), plan zasilania „Wysoka wydajność”, ustawienia karty sieciowej (rozdział 14), liczba stacji z processingiem (rozdział 10); sprawdź też, czy stacja nie została zatrzymana |
+| Rosną **Luki** | komputer nie nadąża: obciążenie procesora (najwyżej 50 %), plan zasilania „Wysoka wydajność”, ustawienia karty sieciowej (rozdział 15), liczba stacji z processingiem (rozdział 11); sprawdź też, czy stacja nie została zatrzymana |
 | „Ten sam adres ogłasza …” | inne urządzenie (albo BounceAES Master) nadaje na tym samym adresie: zmień adres jednego z nich; enkoder sam adresu nie zmienia |
 | „zegar podtrzymany (brak mastera PTP)” | master PTP zniknął: sprawdź Orbana i sieć; wyjście nadaje dalej, wraca na zegar mastera samo |
 | Przy włączeniu processingu krótka przerwa na wyjściu | zamierzone: ponowne ustawienie (wyżej) |
 | Zapis stacji odrzucony: „pętla” albo „ten sam adres wyjścia AES67 co …” | wejście stacji odbiera wyjście tego enkodera: usuń je; dwie stacje na jednym adresie: zmień jeden adres |
 | Brak ogłoszenia SAP w odbiorniku, choć wyjście nadaje | SAP bywa niewidoczny przez przełącznik albo odbiornik go nie obsługuje: użyj SDP z przycisków; SAP idzie co 30 s |
 
-## 12. Ekran mierników
+## 13. Ekran mierników
 
 Od wersji 1.3 panel ma **ekran mierników**: pionowe mierniki stereo (L i P) wybranych sygnałów, z nazwą pod spodem, na całą wysokość ekranu, jak mierniki konsoli. Ekran nadaje się na monitor w studiu albo w reżyserce. Pokazuje się **bez logowania**. Jest domyślnie wyłączony: dopóki nie wybierzesz żadnego miernika, panel zachowuje się jak w 1.2.
 
 ### Które mierniki pokazać
 Wybór jest w edycji stacji (rozdział 5):
 - **Na ekranie mierników**: przełącznik przy każdym wejściu. Miernik pokazuje wejście przed jego gainem, czyli sygnał tak, jak przyszedł. Podpisem jest nazwa wejścia.
-- **Wyjście stacji na ekranie mierników**: przełącznik w sekcji stacji. Miernik pokazuje ten sam sygnał, który dostają strumienie Icecast i wyjście AES67 (rozdział 11), przed gainem strumienia. Gdy stacja ma processing i działa, jest to sygnał po Stereo Tool. Podpisem jest „wyjście”.
+- **Na ekranie mierników** przy wejściu Icecast (rozdział 7): miernik wejścia Icecast przed jego gainem, z podpisem „Icecast”.
+- **Wyjście stacji na ekranie mierników**: przełącznik w sekcji stacji. Miernik pokazuje sygnał grającego źródła, ten sam, który dostają strumienie Icecast i wyjście AES67 (rozdział 12), przed gainem strumienia. Gdy stacja ma processing i działa, jest to sygnał po Stereo Tool. Podpisem jest „wyjście”.
 
 Zapis stacji działa jak zwykle. Ekran pokazuje tylko włączone stacje, które mają co najmniej jeden wybrany miernik. Na ekranie stacje stoją w kolejności z panelu, a w stacji najpierw wejścia, na końcu wyjście. Stacja bez wybranych mierników nie dostaje żadnej dodatkowej pracy.
 
@@ -471,20 +587,21 @@ Usługa obsługuje **16 otwartych ekranów mierników naraz**. Serwer odmawia si
 Otwórz ekran pod **adresem IP** enkodera albo pod **nazwą tego komputera**, np. `http://192.168.1.20:8070` albo `http://ENKODER:8070` (także `http://localhost:8070` na samym enkoderze). Nazwa komputera to jego nazwa sieciowa, taka jak w Windows (Ustawienia → System → Informacje); dozwolone są też `ENKODER.local` i nazwa z domeną biura, np. `ENKODER.firma.local`, o ile komputer należy do tej domeny. Pod inną nazwą DNS (aliasem) panel pokazuje zwykłe logowanie zamiast mierników. To ochrona przed złośliwymi stronami WWW, które mogłyby podszyć się pod enkoder przez własną nazwę domeny.
 
 ### Bezpieczeństwo
-**Ekran mierników jest publiczny w sieci lokalnej. Każdy komputer, który otworzy adres panelu, widzi nazwy stacji, nazwy wybranych wejść i ich poziomy, bez hasła.** Ekran jest tylko do odczytu i nie pokazuje adresów, portów, SDP, haseł, kluczy, nazw strumieni ani serwerów. **Nie wybieraj wejść, których nazwy są poufne** (nazwa wejścia jest podpisem miernika, więc nadaj wejściu neutralną nazwę). Panel nadal należy ustawić tylko w zaufanej sieci (rozdział 16). Dla ochrony przed złośliwymi stronami WWW ekran odpowiada tylko na adres IP albo nazwę tego komputera (także z `.local` albo z domeną komputera; część „Jak otworzyć ekran”); żądanie z inną nazwą dostaje odmowę 403.
+**Ekran mierników jest publiczny w sieci lokalnej. Każdy komputer, który otworzy adres panelu, widzi nazwy stacji, nazwy wybranych wejść i ich poziomy, bez hasła.** Ekran jest tylko do odczytu i nie pokazuje adresów, portów, SDP, haseł, kluczy, nazw strumieni ani serwerów. **Nie wybieraj wejść, których nazwy są poufne** (nazwa wejścia jest podpisem miernika, więc nadaj wejściu neutralną nazwę). Panel nadal należy ustawić tylko w zaufanej sieci (rozdział 17). Dla ochrony przed złośliwymi stronami WWW ekran odpowiada tylko na adres IP albo nazwę tego komputera (także z `.local` albo z domeną komputera; część „Jak otworzyć ekran”); żądanie z inną nazwą dostaje odmowę 403.
 
-## 13. Statystyki i logi
+## 14. Statystyki i logi
 
 **Statystyki** (także z menu ikony w zasobniku):
 - **Zegar PTP**: stan, zegar (PTP albo własny), domena, grandmaster, odchyłka, opóźnienie ścieżki, korekta częstotliwości, utraty synchronizacji;
 - **Usługa**: wersja, czas działania, karta sieciowa, liczby stacji, wejść i strumieni;
 - **Stacje**: stan, czas działania, pominięte ramki (powinny zostać na 0);
-- **Wejścia**: pakiety, bajty, niedobory, przepełnienia (pakiety odrzucone, m.in. spoza okna czasu: bez synchronizacji PTP rosną stale, rozdział 14), błędy sekwencji, jitter, sygnał;
+- **Wejścia**: pakiety, bajty, niedobory, przepełnienia (pakiety odrzucone, m.in. spoza okna czasu: bez synchronizacji PTP rosną stale, rozdział 15), błędy sekwencji, jitter, sygnał;
+- **Wejście Icecast**: stan (jak w edycji stacji), format strumienia, **Bufor** w ms (cel 1000 ms), **Korekta** tempa w ppm (najwyżej ±500), **Ponowienia** (ponowne połączenia), **Przepełnienia** (dźwięk odrzucony, gdy bufor urósł ponad 3 s) i **Niedobory** (chwile, gdy bufor był pusty);
 - **Strumienie**: stan, wysłane bajty, kb/s, ponowienia, odrzucone dane, ramki odrzucone w kolejce kodera („Ramki: kolejka”) i przez resampler („Ramki: resampler”: błąd albo brak miejsca przy przeliczaniu częstotliwości, powinny zostać na 0), czas obecnego połączenia z serwerem („Połączony”: liczony od nowa po każdym ponownym połączeniu).
 
 **Logi**: ostatnie 500 wpisów usługi, najnowsze na górze. Pełny log jest w `C:\ProgramData\Bounce Encoder\logs\bounce-encoder.log` (tylko dla administratorów).
 
-## 14. PTP, sieć i strojenie Windows
+## 15. PTP, sieć i strojenie Windows
 
 - Bounce Encoder jest zawsze **PTP slave**: podąża za grandmasterem w wybranej domenie i nigdy nie nadaje zegara. Pasek stanu na dole panelu pokazuje „PTP: zsynchronizowany”, „synchronizacja…” albo „zegar własny”.
 - **Bez synchronizacji PTP odbiór zwykle nie działa.** Bez mastera (albo zanim zegar się zsynchronizuje) program liczy czas mediów z własnego zegara komputera (czas systemowy w skali TAI, „zegar własny”). Pakiety AES67 niosą znaczniki czasu na zegarze nadawcy, a wejście przyjmuje tylko pakiety, których czas wypada w oknie od „teraz − opóźnienie odbioru” do „teraz + 0,5 s”. Nadawca na innym zegarze (urządzenie zsynchronizowane z grandmasterem, którego Bounce Encoder nie widzi, albo z własnym zegarem) jest więc odrzucany w całości: w Statystykach rosną **Przepełnienia**, wejście ma stan „brak sygnału”, a stacja nadaje ciszę.
@@ -495,30 +612,33 @@ Otwórz ekran pod **adresem IP** enkodera albo pod **nazwą tego komputera**, np
 - Karta sieciowa AoIP (Menedżer urządzeń → Właściwości → Zaawansowane): *Interrupt Moderation*, *Energy Efficient Ethernet* i *Flow Control* wyłączone; w zarządzaniu energią odznacz „Zezwalaj komputerowi na wyłączanie tego urządzenia”. Plan zasilania: „Wysoka wydajność”.
 - Wyłącz Wi-Fi i inne karty w tej samej podsieci co AoIP.
 
-## 15. Diagnostyka
+## 16. Diagnostyka
 
 | Objaw | Sprawdź |
 |---|---|
 | Ikona czerwona, panel się nie otwiera | `services.msc` → Bounce Encoder → Uruchom; log `C:\ProgramData\Bounce Encoder\logs\bounce-encoder.log`; Dziennik zdarzeń (Aplikacja, źródło „Bounce Encoder”) |
 | Ikona żółta | panel → Stacje: który strumień nie nadaje albo które wejście nie ma sygnału |
-| Ekran mierników się nie pokazuje (jest logowanie) | hasło musi być ustawione i co najmniej jeden miernik wybrany: przełączniki „Na ekranie mierników” i „Wyjście stacji na ekranie mierników” w edycji stacji, stacja włączona; panel musi być otwarty pod adresem IP albo nazwą sieciową komputera enkodera (też z `.local` albo z domeną komputera), a nie pod aliasem DNS (rozdział 12) |
-| Ekran mierników pokazuje „Ponowne łączenie…” | usługa się zatrzymała albo zerwano połączenie z komputerem enkodera; może też być otwartych już 16 ekranów, a siedemnasty czeka (rozdział 12) |
-| Wejście „brak sygnału” | czy źródło nadaje; SDP (adres, port); wybrana karta sieciowa AoIP (Ustawienia…); IGMP na przełączniku; zapora. Jeśli w Statystykach rosną **Przepełnienia** (pakiety przychodzą, ale są odrzucane): PTP niezsynchronizowany, więc czas źródła i Bounce Encodera się nie zgadza (rozdział 14): domena PTP, karta AoIP, w32time zajmujący porty 319/320, zapora |
+| Ekran mierników się nie pokazuje (jest logowanie) | hasło musi być ustawione i co najmniej jeden miernik wybrany: przełączniki „Na ekranie mierników” i „Wyjście stacji na ekranie mierników” w edycji stacji, stacja włączona; panel musi być otwarty pod adresem IP albo nazwą sieciową komputera enkodera (też z `.local` albo z domeną komputera), a nie pod aliasem DNS (rozdział 13) |
+| Ekran mierników pokazuje „Ponowne łączenie…” | usługa się zatrzymała albo zerwano połączenie z komputerem enkodera; może też być otwartych już 16 ekranów, a siedemnasty czeka (rozdział 13) |
+| Wejście „brak sygnału” | czy źródło nadaje; SDP (adres, port); wybrana karta sieciowa AoIP (Ustawienia…); IGMP na przełączniku; zapora. Jeśli w Statystykach rosną **Przepełnienia** (pakiety przychodzą, ale są odrzucane): PTP niezsynchronizowany, więc czas źródła i Bounce Encodera się nie zgadza (rozdział 15): domena PTP, karta AoIP, w32time zajmujący porty 319/320, zapora |
 | Wejście z błędem „nieprawidłowy SDP” | SDP musi opisywać L16/L24, 48 kHz, 1–2 kanały, adres multicast; wklej cały plik |
 | Wejście z błędem „dołączenie do grupy …” albo „gniazdo odbiorcze: …” | karta sieciowa AoIP (Ustawienia…) jest rozłączona albo ma inny adres; usługa ponawia próbę sama |
-| Trzaski, rośnie licznik niedoborów | zwiększ opóźnienie odbioru wejścia; ustawienia karty sieciowej (rozdział 14) |
-| PTP „zegar własny”, choć master jest w sieci | domena PTP (ta sama co w grandmasterze), karta AoIP (Ustawienia…), w32time zajmujący porty 319/320 (rozdział 14), zapora (UDP 319/320) |
-| Strumień z komunikatem błędu | tabela w rozdziale 9 |
-| Wyjście AES67 nie nadaje, odbiornik cichy, rosną „Luki”, konflikt adresu | tabela „Rozwiązywanie problemów” w rozdziale 11 |
-| AAC niedostępny | brak `libfdk-aac-2.dll` w folderze programu: zainstaluj ponownie |
+| Trzaski, rośnie licznik niedoborów | zwiększ opóźnienie odbioru wejścia; ustawienia karty sieciowej (rozdział 15) |
+| PTP „zegar własny”, choć master jest w sieci | domena PTP (ta sama co w grandmasterze), karta AoIP (Ustawienia…), w32time zajmujący porty 319/320 (rozdział 15), zapora (UDP 319/320) |
+| Strumień z komunikatem błędu | tabela w rozdziale 10 |
+| Wyjście AES67 nie nadaje, odbiornik cichy, rosną „Luki”, konflikt adresu | tabela „Rozwiązywanie problemów” w rozdziale 12 |
+| Wejście Icecast „brak strumienia: …” | przyczyna jest w stanie wejścia (rozdział 7): „serwer odpowiedział 404” (zły mountpoint), „błędny login (401)”, „nie znaleziono serwera …”, „HTTPS nie jest obsługiwane” (użyj `http://`), „nieobsługiwany format: …” (tylko MP3, AAC w ADTS i FLAC w Ogg), „serwer nieosiągalny” (serwer wyłączony albo odrzuca połączenia); wpisy „Wejście Icecast (…)” w logu; ponowne łączenie samo po 1, 2, 5, potem co 10 s |
+| Stacja gra z zapasowego źródła (znaczek **ZAPAS**) | przyczyna w podpowiedzi znaczka i w stanie źródła („brak sygnału AES67”, „cisza na wejściach AES67”, „brak strumienia Icecast”, „cisza w strumieniu Icecast”); wpis „źródło stacji zmienione na …” w logu; stacja wróci sama po **czasie powrotu** (rozdział 7) |
+| W Statystykach rosną **Przepełnienia** albo **Niedobory** wejścia Icecast | serwer albo łącze nie dostarcza dźwięku równo (bufor ma urosnąć ponad 3 s albo się opróżnia); jakość łącza, obciążenie serwera Icecast |
+| AAC niedostępny | brak `libfdk-aac-2.dll` w folderze programu: zainstaluj ponownie (dotyczy też odbioru AAC na wejściu Icecast; odbiór MP3 potrzebuje `libmp3lame.dll`) |
 | Rosną „Odrzucone” w strumieniu | serwer albo łącze nie nadąża: przepustowość wysyłania, obciążenie serwera |
 | Rosną „Pominięte ramki” stacji | komputer nie nadąża: obciążenie CPU, liczba strumieni HE-AAC, plan zasilania |
 | Panel niedostępny z innego komputera | adres panelu (Ustawienia…, po zmianie restart usługi), zapora, czy to ten sam port (8070) |
-| Stacja nadaje bez processingu | stan processingu w edycji stacji i jego przyczyna (tabela w rozdziale 10); log (wpisy „Processing stacji „…”: …”) |
-| Processing „nie nadąża” | obciążenie procesora w Menedżerze zadań (poniżej 50 %), liczba stacji z processingiem (rozdział 10), plan zasilania, lżejszy preset |
+| Stacja nadaje bez processingu | stan processingu w edycji stacji i jego przyczyna (tabela w rozdziale 11); log (wpisy „Processing stacji „…”: …”) |
+| Processing „nie nadąża” | obciążenie procesora w Menedżerze zadań (poniżej 50 %), liczba stacji z processingiem (rozdział 11), plan zasilania, lżejszy preset |
 | „Otwórz Stereo Tool” nieaktywne | panel otwarty z innego komputera: otwórz go na komputerze enkodera (pulpit zdalny); processing tej stacji nie działa |
-| Interfejs WWW Stereo Tool pyta o hasło | to hasło Stereo Tool tej stacji: **Pokaż hasło** w edycji stacji (rozdział 10) |
-| Po starcie usługi processing „wyłączony po awarii usługi” | poprzednie uruchomienie skończyło się awarią albo zabiciem procesu, gdy działał processing (rozdział 10, „Po awarii usługi”): log z poprzedniego uruchomienia, potem **Uruchom ponownie processing** |
+| Interfejs WWW Stereo Tool pyta o hasło | to hasło Stereo Tool tej stacji: **Pokaż hasło** w edycji stacji (rozdział 11) |
+| Po starcie usługi processing „wyłączony po awarii usługi” | poprzednie uruchomienie skończyło się awarią albo zabiciem procesu, gdy działał processing (rozdział 11, „Po awarii usługi”): log z poprzedniego uruchomienia, potem **Uruchom ponownie processing** |
 | Po starcie część stacji jest wyłączona | plik `config.json` był zmieniany ręcznie i miał błędy: usługa wyłączyła błędne stacje (opis w logu), popraw je w panelu. Plik, którego nie dało się wczytać, ma kopię `config.json.bad` |
 
 Uruchomienie usługi w oknie konsoli (do diagnostyki, po zatrzymaniu usługi Windows, w wierszu poleceń jako administrator):
@@ -528,20 +648,22 @@ Windows czeka na zatrzymanie usługi do 10 s. Jeśli przy zatrzymaniu pojawia si
 
 Przy zatrzymaniu usługi ze stacjami z processingiem log ma wpis „Processing: instancje Stereo Tool (N) nie są usuwane przy zatrzymaniu usługi; pamięć zwalnia zakończenie procesu”. To zamierzone: usuwanie instancji Stereo Tool trwa około sekundy każda, a zakończenie procesu i tak zwalnia ich pamięć, więc usługa zatrzymuje się szybko. Wpis „Stereo Tool nie zakończył pracy w ciągu … s” znaczy, że Stereo Tool zawiesił się w wywołaniu (dołącz log do zgłoszenia) albo że stacja przy zatrzymaniu wciąż czekała na uruchomienie swojego Stereo Tool: uruchomienia idą jedno po drugim, około 1 s każde, więc zatrzymanie usługi zaraz po jej starcie z wieloma stacjami z processingiem też może go dać. Wtedy usługa kończy proces od razu, bez sprzątania pamięci (wpis „wątki Stereo Tool, które nie zakończyły pracy: N — proces kończy się natychmiast …”; pamięć zwalnia system), a zatrzymanie usługi jest zgłaszane normalnie.
 
-## 16. Znane ograniczenia
+## 17. Znane ograniczenia
 
 - **Panel tylko w zaufanej sieci.** Biblioteka HTTP panelu czyta bardzo długie pierwsze wiersze żądań w całości, zanim sprawdzi logowanie. Komputer z dostępem do portu panelu może w ten sposób zająć dużo pamięci usługi. Ustaw adres panelu na kartę sieci administracyjnej albo `127.0.0.1` (rozdział 4) i nie wystawiaj portu 8070 do internetu (z zewnątrz tylko przez odwrotne proxy z HTTPS i własnym uwierzytelnieniem). Poprawka przyjdzie z aktualizacją biblioteki, wspólną dla BounceAES Master i Bounce Encoder.
-- **Ekran mierników jest publiczny w sieci lokalnej** (rozdział 12): pokazuje nazwy stacji i wybranych wejść oraz poziomy każdemu, kto otworzy adres panelu. Naraz działa najwyżej 16 ekranów. Ekran otwiera się tylko pod adresem IP albo nazwą sieciową tego komputera (także z `.local` albo z domeną komputera); pod aliasem DNS jest zwykłe logowanie.
+- **Ekran mierników jest publiczny w sieci lokalnej** (rozdział 13): pokazuje nazwy stacji i wybranych wejść oraz poziomy każdemu, kto otworzy adres panelu. Naraz działa najwyżej 16 ekranów. Ekran otwiera się tylko pod adresem IP albo nazwą sieciową tego komputera (także z `.local` albo z domeną komputera); pod aliasem DNS jest zwykłe logowanie.
 - Panel obsługuje jedno żądanie na połączenie (zabezpieczenie przed przemycaniem żądań); dla panelu nie ma to odczuwalnego kosztu.
-- Brak TLS do Icecasta, brak metadanych ICY (tytułów) i RDS: to robią inne systemy.
-- Stereo Tool: tylko processing audio stacji (bez wyjścia FM/MPX, RDS, UECP i okna Stereo Tool), tylko wersja 11.08 dołączona do pełnego instalatora (rozdział 10), tylko na stacji (nie na pojedynczym strumieniu). Interfejs WWW Stereo Tool działa tylko na komputerze enkodera (rozdział 10). Po awarii Stereo Tool trzeba uruchomić ponownie usługę.
+- Brak TLS do Icecasta (także na wejściu Icecast: tylko `http://`), brak metadanych ICY (tytułów) i RDS: to robią inne systemy.
+- **Wejście Icecast:** jedno na stację; formaty MP3, AAC/HE-AAC w ADTS i FLAC w Ogg (bez Ogg Vorbis, Opus i AAC w MP4); nie jest miksowane z wejściami AES67; ma zwykle kilka sekund opóźnienia względem AES67, a opóźnienia źródeł nie są wyrównywane (rozdział 7). Przełączenie źródeł to przejście między dwoma różnymi programami.
+- **Import konfiguracji** zastępuje całą konfigurację (bez importu pojedynczych stacji), nie przenosi presetów Stereo Tool ani hasła do panelu, a kopie `config.json.bak-…` zawierają hasła i klucze i nie są usuwane automatycznie (rozdział 4).
+- Stereo Tool: tylko processing audio stacji (bez wyjścia FM/MPX, RDS, UECP i okna Stereo Tool), tylko wersja 11.08 dołączona do pełnego instalatora (rozdział 11), tylko na stacji (nie na pojedynczym strumieniu). Interfejs WWW Stereo Tool działa tylko na komputerze enkodera (rozdział 11). Po awarii Stereo Tool trzeba uruchomić ponownie usługę.
 - Serwer Icecast: nazwa albo adres IPv4 (bez IPv6).
 - Adres i port panelu zmieniają się dopiero po restarcie usługi.
-- Brak kodeka AAC (pliku `libfdk-aac-2.dll`) wyłącza tylko strumienie AAC (rozdział 8).
+- Brak kodeka AAC (pliku `libfdk-aac-2.dll`) wyłącza tylko strumienie AAC (rozdział 9) i odbiór AAC na wejściu Icecast.
 
-## 17. Licencje kodeków i Stereo Tool
+## 18. Licencje kodeków i Stereo Tool
 
-Bounce Encoder jest na licencji GPL-3.0-or-later. Kodeki MP3 i AAC oraz Stereo Tool to osobne biblioteki ładowane w czasie pracy; libogg, libFLAC i libsamplerate są wkompilowane w program:
+Bounce Encoder jest na licencji GPL-3.0-or-later. Kodeki MP3 i AAC oraz Stereo Tool to osobne biblioteki ładowane w czasie pracy; libogg, libFLAC i libsamplerate są wkompilowane w program. Od wersji 1.4 LAME, fdk-aac i libFLAC służą też do **dekodowania** strumienia na wejściu Icecast (nowej biblioteki ani zmiany licencji nie ma):
 
 | Biblioteka | Licencja | Plik |
 |---|---|---|
@@ -553,19 +675,21 @@ Bounce Encoder jest na licencji GPL-3.0-or-later. Kodeki MP3 i AAC oraz Stereo T
 
 Licencja FDK AAC nie jest zgodna z GPL, dlatego licencja Bounce Encoder ma dodatkowe uprawnienie (GPLv3, sekcja 7), które pozwala łączyć go z fdk-aac i przekazywać razem (LICENCJE.md). **W Bounce instalatora z AAC używasz bez ograniczeń.** Przed przekazaniem go poza firmę sprawdź licencję patentową AAC (licencja Fraunhofera nie obejmuje patentów) albo przekaż pakiet bez `libfdk-aac-2.dll`: MP3 i FLAC działają dalej. 
 
-**Stereo Tool** to biblioteka komercyjna: dołączona do pełnego instalatora dla Bounce (licencjobiorcy). Publiczne repozytorium i pliki budowane na GitHubie jej nie zawierają (rozdział 10, „Instalator bez Stereo Tool”). Każda stacja z processingiem potrzebuje własnej licencji Stereo Tool. Przekazanie instalatora z `libStereoTool_64.dll` poza Bounce wymaga zgody Thimeo, a odbiorca potrzebuje własnych licencji; bez tego pliku program działa jak 1.0, a processing jest niedostępny. Licencja Bounce Encoder ma dodatkowe uprawnienie (GPLv3, sekcja 7) także na połączenie ze Stereo Tool.
+**Stereo Tool** to biblioteka komercyjna: dołączona do pełnego instalatora dla Bounce (licencjobiorcy). Publiczne repozytorium i pliki budowane na GitHubie jej nie zawierają (rozdział 11, „Instalator bez Stereo Tool”). Każda stacja z processingiem potrzebuje własnej licencji Stereo Tool. Przekazanie instalatora z `libStereoTool_64.dll` poza Bounce wymaga zgody Thimeo, a odbiorca potrzebuje własnych licencji; bez tego pliku program działa jak 1.0, a processing jest niedostępny. Licencja Bounce Encoder ma dodatkowe uprawnienie (GPLv3, sekcja 7) także na połączenie ze Stereo Tool.
 
 Pełne teksty licencji i nota Stereo Tool (`StereoTool-NOTICE.txt`, tylko z pełnym instalatorem) są w folderze programu (`licencje\`), zasady w pliku `LICENCJE.md`.
 
-## 18. Aktualizacja, odinstalowanie, podpisywanie
+## 19. Aktualizacja, odinstalowanie, podpisywanie
 
 **Aktualizacja:** uruchom nowy instalator. Zatrzyma usługę i ikonę, wymieni pliki i uruchomi usługę ponownie. Konfiguracja zostaje.
 
-**Co nowego w 1.3.0:** **ekran mierników** (rozdział 12): pionowe mierniki stereo wybranych wejść i wyjść stacji na całą wysokość ekranu, widoczne bez logowania, np. na monitorze w studiu. Mierniki wybiera się przełącznikami w edycji stacji („Na ekranie mierników” przy wejściu, „Wyjście stacji na ekranie mierników” przy stacji). Zero skali to **poziom odniesienia** z Ustawień… (domyślnie −9 dBFS, od −24 do 0), czerwone segmenty są nad zerem, a szczyt cyfrowy jest na górze. Przycisk **Zaloguj** otwiera zwykłe logowanie nad miernikami. Ekran jest domyślnie wyłączony, a stacje i panel bez wybranych mierników działają jak w 1.2. Uwaga: ekran widzą wszystkie komputery w sieci lokalnej, więc nie wybieraj wejść o poufnych nazwach. Rozdziały od Statystyk w górę mają numery o jeden większe niż w 1.2. Processing używa **Stereo Tool 11.08** (biblioteka, którą Thimeo publikuje obecnie); pełny instalator zawiera właśnie tę wersję.
+**Co nowego w 1.4.0:** **wejście Icecast i źródło stacji** (rozdział 7): stacja może odbierać strumień Icecast (MP3, AAC-LC, HE-AAC, HE-AACv2 albo FLAC w Ogg, tylko `http://`) jako drugie źródło, dekodowany w programie, z buforem około 1 s i dopasowaniem do zegara stacji. Źródło główne wybiera się ręcznie, a **przełączanie awaryjne** (domyślnie wyłączone) samo przechodzi na drugie źródło po utracie sygnału (około 2,4 s) albo ciszy (próg −50 dBFS przez 10 s) i wraca, gdy główne gra przez 10 s; progi i czasy są do ustawienia. Wybrane źródło trafia na wszystkie strumienie i na wyjście AES67. **Processing według źródła** (rozdział 11): pole **Przetwarzaj** wybiera, które źródło przetwarza Stereo Tool stacji (AES67, Icecast, oba albo żadne), z płynnym przejściem na strumieniach Icecast przy zmianie źródła (wyjście AES67 ma wtedy jedną krótką przerwę, jak przy włączaniu i wyłączaniu processingu). **Eksport i import konfiguracji** (rozdział 4): cała konfiguracja do pliku JSON, domyślnie bez haseł i kluczy (opcja „Razem z hasłami i kluczami” z ostrzeżeniem), z podglądem przed importem i kopią `config.json.bak-…` (zawiera hasła i klucze, nie jest usuwana automatycznie); hasło do panelu nigdy nie jest eksportowane ani zmieniane. Wejście Icecast ma opcję pokazania na ekranie mierników (rozdział 13). Znaczek wyjścia AES67 na liście stacji nazywa się teraz **Wyjście AES67**, a źródło pokazuje znaczek **Źródło: …**. Stacje i pliki z 1.3 działają bez zmian (wejście Icecast jest wyłączone, processing przetwarza wejścia AES67). Rozdziały od „Strumieni Icecast” w górę mają numery o jeden większe niż w 1.3 (nowy rozdział 7).
 
-**Co nowego w 1.2.0:** **wyjście AES67 stacji** (rozdział 11): każda stacja może nadawać swój gotowy sygnał (ten sam co strumienie Icecast, po Stereo Tool tylko gdy stacja ma processing) jako strumień AES67 L24 48 kHz stereo na adres `239.69.110.N`, z ogłoszeniem SAP i SDP do skopiowania lub pobrania, do nadajnika FM albo kodeka linku. Enkoder zostaje slave'em PTP: czeka na pierwszą synchronizację, a po niej nadaje dalej na podtrzymanym zegarze. Konflikt adresu jest ostrzeżeniem, adres nigdy nie zmienia się sam. Wyjście jest domyślnie wyłączone, a stacje bez niego działają jak w 1.1. Rozdziały od Statystyk w górę mają numery o jeden większe niż w 1.1. Instalator pokazuje polskie litery poprawnie (wcześniej wersja zbudowana na Windows mogła wyświetlać „krzaczki”).
+**Co nowego w 1.3.0:** **ekran mierników** (rozdział 13): pionowe mierniki stereo wybranych wejść i wyjść stacji na całą wysokość ekranu, widoczne bez logowania, np. na monitorze w studiu. Mierniki wybiera się przełącznikami w edycji stacji („Na ekranie mierników” przy wejściu, „Wyjście stacji na ekranie mierników” przy stacji). Zero skali to **poziom odniesienia** z Ustawień… (domyślnie −9 dBFS, od −24 do 0), czerwone segmenty są nad zerem, a szczyt cyfrowy jest na górze. Przycisk **Zaloguj** otwiera zwykłe logowanie nad miernikami. Ekran jest domyślnie wyłączony, a stacje i panel bez wybranych mierników działają jak w 1.2. Uwaga: ekran widzą wszystkie komputery w sieci lokalnej, więc nie wybieraj wejść o poufnych nazwach. Rozdziały od Statystyk w górę mają numery o jeden większe niż w 1.2. Processing używa **Stereo Tool 11.08** (biblioteka, którą Thimeo publikuje obecnie); pełny instalator zawiera właśnie tę wersję.
 
-**Co nowego w 1.1.0:** processing **Stereo Tool** (Thimeo 11.07) na stacji (rozdział 10): każda stacja może mieć własny Stereo Tool z presetem `.sts` i własnym kluczem licencji (albo domyślnym z Ustawień…). Presety wgrywa się, pobiera i usuwa w oknie **Presety Stereo Tool…**; strojenie w interfejsie WWW Stereo Tool tej stacji (tylko na komputerze enkodera, `127.0.0.1`) i zapis jako nowy preset. Gdy Stereo Tool nie działa, nie nadąża albo licencja nie obejmuje ustawień, stacja nadaje sygnał bez processingu (nigdy ciszę), a panel pokazuje przyczynę. Interfejs WWW Stereo Tool pyta o własne, losowe hasło (przycisk **Pokaż hasło** w panelu). Funkcje sieciowe Stereo Tool z presetów (strumień, UECP, MicroMPX i inne) są zawsze wyłączone. Po awarii usługi z działającym processingiem stacje startują bez processingu, dopóki się go nie uruchomi ręcznie. Pełny instalator zawiera `libStereoTool_64.dll` (jest większy o około 30 MB, program o około 117 MB); instalator budowany na GitHubie jest bez niej (rozdział 10). Nowa stacja nigdy nie dostaje identyfikatora usuniętej. Stacje bez processingu działają jak w 1.0.4.
+**Co nowego w 1.2.0:** **wyjście AES67 stacji** (rozdział 12): każda stacja może nadawać swój gotowy sygnał (ten sam co strumienie Icecast, po Stereo Tool tylko gdy stacja ma processing) jako strumień AES67 L24 48 kHz stereo na adres `239.69.110.N`, z ogłoszeniem SAP i SDP do skopiowania lub pobrania, do nadajnika FM albo kodeka linku. Enkoder zostaje slave'em PTP: czeka na pierwszą synchronizację, a po niej nadaje dalej na podtrzymanym zegarze. Konflikt adresu jest ostrzeżeniem, adres nigdy nie zmienia się sam. Wyjście jest domyślnie wyłączone, a stacje bez niego działają jak w 1.1. Rozdziały od Statystyk w górę mają numery o jeden większe niż w 1.1. Instalator pokazuje polskie litery poprawnie (wcześniej wersja zbudowana na Windows mogła wyświetlać „krzaczki”).
+
+**Co nowego w 1.1.0:** processing **Stereo Tool** (Thimeo 11.07) na stacji (rozdział 11): każda stacja może mieć własny Stereo Tool z presetem `.sts` i własnym kluczem licencji (albo domyślnym z Ustawień…). Presety wgrywa się, pobiera i usuwa w oknie **Presety Stereo Tool…**; strojenie w interfejsie WWW Stereo Tool tej stacji (tylko na komputerze enkodera, `127.0.0.1`) i zapis jako nowy preset. Gdy Stereo Tool nie działa, nie nadąża albo licencja nie obejmuje ustawień, stacja nadaje sygnał bez processingu (nigdy ciszę), a panel pokazuje przyczynę. Interfejs WWW Stereo Tool pyta o własne, losowe hasło (przycisk **Pokaż hasło** w panelu). Funkcje sieciowe Stereo Tool z presetów (strumień, UECP, MicroMPX i inne) są zawsze wyłączone. Po awarii usługi z działającym processingiem stacje startują bez processingu, dopóki się go nie uruchomi ręcznie. Pełny instalator zawiera `libStereoTool_64.dll` (jest większy o około 30 MB, program o około 117 MB); instalator budowany na GitHubie jest bez niej (rozdział 11). Nowa stacja nigdy nie dostaje identyfikatora usuniętej. Stacje bez processingu działają jak w 1.0.4.
 
 **Co nowego w 1.0.4:** poprawki bezpieczeństwa panelu, wspólne z BounceAES Master 1.2.5. Panel odrzuca złośliwie zbudowane zapytania, zanim ktokolwiek się zaloguje: JSON zagnieżdżony głębiej niż 16 poziomów, z więcej niż 10 000 obiektów i tablic, 20 000 wartości albo 2 000 pól w jednym obiekcie dostaje od razu błąd 400 (wcześniej takie zapytanie przed zalogowaniem zajmowało procesor na kilka sekund i dużo pamięci, a po zalogowaniu mogło zatrzymać usługę). Bardzo długie hasła nie obciążają już procesora przy logowaniu. Zapisane hasło, stacje i strumienie zostają bez zmian.
 

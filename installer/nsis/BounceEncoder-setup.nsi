@@ -14,7 +14,7 @@
 ;                   (cmake/stereotool/StereoTool-NOTICE.txt). Bez niego instalator nie zawiera
 ;                   niczego od Thimeo (tak buduje go CI: artefakty repozytorium są publiczne):
 ;                   processing pokazuje „brak biblioteki Stereo Tool”, a instalacja na miejscu
-;                   wcześniejszej pełnej zostawia jej bibliotekę i notę (INSTRUKCJA.md, rozdz. 10).
+;                   wcześniejszej pełnej zostawia jej bibliotekę i notę (INSTRUKCJA.md, rozdz. 11).
 ;                   Polecenie dla pełnego instalatora: INSTRUKCJA.md, „Budowanie ze źródeł”.
 ;
 ; Kreator: Welcome -> Licencja (GPLv3) -> folder -> Instalacja -> Finish.
@@ -53,13 +53,13 @@ Unicode true
   !define STEREOTOOL_TEXT_PL "Processing: Stereo Tool (Thimeo, biblioteka komercyjna, osobna licencja na każdą stację z processingiem)."
   !define STEREOTOOL_TEXT_EN "Processing: Stereo Tool (Thimeo, a commercial library, a licence of its own for every station with processing)."
 !else
-  !define STEREOTOOL_TEXT_PL "Processing: ten instalator nie zawiera biblioteki Stereo Tool (Thimeo) — processing działa po umieszczeniu libStereoTool_64.dll 11.08 w folderze programu albo z pełnym instalatorem (INSTRUKCJA.md, rozdział 10)."
-  !define STEREOTOOL_TEXT_EN "Processing: this installer does not contain the Stereo Tool library (Thimeo) — processing works once libStereoTool_64.dll 11.08 is in the program folder, or with the full installer (INSTRUKCJA.md, chapter 10)."
+  !define STEREOTOOL_TEXT_PL "Processing: ten instalator nie zawiera biblioteki Stereo Tool (Thimeo) — processing działa po umieszczeniu libStereoTool_64.dll 11.08 w folderze programu albo z pełnym instalatorem (INSTRUKCJA.md, rozdział 11)."
+  !define STEREOTOOL_TEXT_EN "Processing: this installer does not contain the Stereo Tool library (Thimeo) — processing works once libStereoTool_64.dll 11.08 is in the program folder, or with the full installer (INSTRUKCJA.md, chapter 11)."
 !endif
 
 !define APP "Bounce Encoder"
 !define PUBLISHER "BOUNCE SP. Z O.O."
-!define VER "1.3.0"
+!define VER "1.4.0"
 !define SERVICE "BounceEncoder"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BounceEncoder"
 !define EVENTLOG_KEY "SYSTEM\CurrentControlSet\Services\EventLog\Application\Bounce Encoder"
@@ -82,7 +82,7 @@ RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 InstallColors F72868 050505
 
-VIProductVersion "1.3.0.0"
+VIProductVersion "1.4.0.0"
 VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "CompanyName" "${PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP} - instalator"
@@ -135,8 +135,8 @@ LangString FinishText ${LANG_POLISH} "Bounce Encoder został zainstalowany i dzi
 LangString FinishText ${LANG_ENGLISH} "Bounce Encoder has been installed and is running.$\r$\n$\r$\nAutostart: the service starts with Windows, the tray icon at every logon. A $\"Bounce Encoder$\" shortcut is on the desktop and in the Start menu.$\r$\n$\r$\nIn the panel select the AoIP network card (Ustawienia…) and add the first station."
 LangString Need64 ${LANG_POLISH} "Bounce Encoder wymaga 64-bitowego systemu Windows 10 lub 11."
 LangString Need64 ${LANG_ENGLISH} "Bounce Encoder requires 64-bit Windows 10 or 11."
-LangString PtpWarn ${LANG_POLISH} "Włączony jest klient PTP usługi czasu Windows (w32time). Zajmuje on porty 319/320 i uniemożliwi synchronizację Bounce Encoder z zegarem PTP.$\r$\n$\r$\nWyłącz go po instalacji (opis w INSTRUKCJA.md, rozdział 14)."
-LangString PtpWarn ${LANG_ENGLISH} "The Windows Time service PTP client (w32time) is enabled. It occupies ports 319/320 and prevents Bounce Encoder from synchronising to the PTP clock.$\r$\n$\r$\nDisable it after installation (see INSTRUKCJA.md, section 14)."
+LangString PtpWarn ${LANG_POLISH} "Włączony jest klient PTP usługi czasu Windows (w32time). Zajmuje on porty 319/320 i uniemożliwi synchronizację Bounce Encoder z zegarem PTP.$\r$\n$\r$\nWyłącz go po instalacji (opis w INSTRUKCJA.md, rozdział 15)."
+LangString PtpWarn ${LANG_ENGLISH} "The Windows Time service PTP client (w32time) is enabled. It occupies ports 319/320 and prevents Bounce Encoder from synchronising to the PTP clock.$\r$\n$\r$\nDisable it after installation (see INSTRUKCJA.md, section 15)."
 LangString AclWarn ${LANG_POLISH} "Nie udało się ustawić uprawnień folderu $APPDATA\Bounce Encoder (kod $1). Plik config.json z hasłami strumieni może być czytelny dla innych użytkowników tego komputera: ustaw uprawnienia ręcznie (INSTRUKCJA.md, rozdział 2)."
 LangString AclWarn ${LANG_ENGLISH} "Could not set the permissions of $APPDATA\Bounce Encoder (code $1). config.json with the stream passwords may be readable by other users of this computer: set the permissions by hand (INSTRUKCJA.md, section 2)."
 LangString InstAclWarn ${LANG_POLISH} "Nie udało się ustawić uprawnień folderu programu $INSTDIR (kod $1). Inni użytkownicy tego komputera mogą podmienić pliki usługi Bounce Encoder: zainstaluj program w Program Files albo ustaw uprawnienia ręcznie (administratorzy i SYSTEM: pełna kontrola, Użytkownicy: odczyt i wykonanie)."

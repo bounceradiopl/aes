@@ -16,6 +16,11 @@
     presetNameMaxChars: 64,     // kMaxPresetNameChars
     presetMaxBytes: 4 * 1024 * 1024,
     webPortBaseMin: 1024, webPortBaseMax: 65000,
+    silenceDbfsMin: -80, silenceDbfsMax: -20,   // source.silence_dbfs
+    silenceSMin: 2, silenceSMax: 120,           // source.silence_s
+    returnSMin: 2, returnSMax: 600,             // source.return_s
+    icecastUrlMaxBytes: 1024,                   // kMaxIcecastUrlBytes
+    importMaxBytes: 1024 * 1024,                // POST /api/config/import body limit
   };
 
   // ---------------------------------------------------------------- formatting (Polish)
@@ -255,12 +260,99 @@
     });
   };
 
-  // web_port_slot -1: the server gives a new station the lowest free slot.
-  L.newProcessing = () => ({ enabled: false, license_key: "", preset: "", web_port_slot: -1 });
+  // web_port_slot -1: the server gives a new station the lowest free slot. sources: what the
+  // processing runs on (Bounce Encoder 1.4); a station that switches processing on gets the AES67 inputs.
+  L.newProcessing = () => ({ enabled: false, sources: { aes67: true, icecast: false }, license_key: "", preset: "", web_port_slot: -1 });
+
+  // The station source (Bounce Encoder 1.4): the main source and the failover thresholds (spec §4).
+  L.newSource = () => ({ primary: "aes67", failover: false, silence_dbfs: -50, silence_s: 10, return_s: 10 });
+
+  // The Icecast input of a station (Bounce Encoder 1.4); password "" = keep the stored one (rule E7).
+  L.newIcecastInput = () => ({ enabled: false, url: "", user: "", password: "", gain_db: 0, delay_s: 0, meter: false });
 
   L.newAes67 = () => ({ enabled: false, name: "", address: "", ptime_us: 1000 });
 
-  L.newStation = () => ({ name: "", enabled: true, meter_output: false, inputs: [L.newInput()], streams: [], processing: L.newProcessing(), aes67_output: L.newAes67() });
+  L.newStation = () => ({ name: "", enabled: true, meter_output: false, inputs: [L.newInput()], streams: [], source: L.newSource(),
+    icecast_input: L.newIcecastInput(), processing: L.newProcessing(), aes67_output: L.newAes67() });
+
+  // An older station copy (or one from a server without the 1.4 objects) gets every 1.4 object with
+  // its defaults, so the editor always sends the whole station (rule R4). Mutates and returns `st`.
+  L.withSourceObjects = (st) => {
+    st.source = { ...L.newSource(), ...(st.source || {}) };
+    st.icecast_input = { ...L.newIcecastInput(), ...(st.icecast_input || {}) };
+    st.processing ||= L.newProcessing();
+    st.processing.sources = { aes67: !!st.processing.enabled, icecast: false, ...(st.processing.sources || {}) };
+    return st;
+  };
+
+  // The rules the server checks for the source of a draft (spec §4): "icecast" as the main source and
+  // the failover need the Icecast input, the failover also an enabled AES67 input.
+  L.sourceRules = (st) => {
+    const icecast = !!st?.icecast_input?.enabled;
+    const aes67 = (st?.inputs || []).some((i) => i.enabled);
+    return { icecast, aes67, failover: icecast && aes67 };
+  };
+
+  // After a change of the Icecast input or of the AES67 inputs: what the server would refuse is
+  // switched back (main source to AES67, failover off). Returns true when something changed.
+  L.fixSource = (st) => {
+    const r = L.sourceRules(st);
+    let changed = false;
+    if (st.source.primary === "icecast" && !r.icecast) { st.source.primary = "aes67"; changed = true; }
+    if (st.source.failover && !r.failover) { st.source.failover = false; changed = true; }
+    return changed;
+  };
+
+  // Which sources the processing of a station is set to run on, as text; "" when at least one is.
+  L.processingSourcesWarning = (p) => (p?.enabled && !p.sources?.aes67 && !p.sources?.icecast
+    ? "Nie wybrano żadnego źródła: processing nie będzie działać, a stacja nadaje sygnał bez niego." : "");
+
+  // ---------------------------------------------------------------- Icecast input address
+  // parse_icecast_url of the server: { host, port, path } or { error } (Polish). The messages are the
+  // server's, so an address refused here reads the same as one refused by the service.
+  const HOST_RE = /^[A-Za-z0-9._-]+$/;
+  L.parseIcecastUrl = (url) => {
+    const t = String(url ?? "");
+    if (!t) return { error: "podaj adres strumienia (np. http://serwer:8000/radio.mp3)" };
+    if (new TextEncoder().encode(t).length > L.LIMITS.icecastUrlMaxBytes) return { error: "adres może mieć najwyżej 1024 bajty" };
+    if ([...t].some((ch) => ch.charCodeAt(0) <= 0x20 || ch.charCodeAt(0) === 0x7f)) return { error: "adres nie może zawierać spacji ani znaków sterujących" };
+    if (/^https:\/\//i.test(t)) return { error: "HTTPS nie jest obsługiwane" };
+    if (!/^http:\/\//i.test(t)) return { error: "adres musi zaczynać się od „http://”" };
+    const rest = t.slice(7);
+    const end = rest.search(/[/?]/);
+    const authority = end < 0 ? rest : rest.slice(0, end);
+    let path = end < 0 ? "/" : rest.slice(end);
+    if (path[0] === "?") path = `/${path}`;
+    const badHost = { error: "nieprawidłowa nazwa serwera w adresie (litery, cyfry, „.”, „-” i „_”; login i hasło wpisz w osobnych polach)" };
+    if (authority.includes("@")) return badHost;
+    let host = authority, port = 80;
+    const colon = authority.lastIndexOf(":");
+    if (colon >= 0) {
+      host = authority.slice(0, colon);
+      const digits = authority.slice(colon + 1);
+      port = /^[0-9]{1,5}$/.test(digits) ? Number(digits) : 0;
+      if (port < 1 || port > 65535) return { error: "port w adresie musi być w zakresie 1–65535" };
+    }
+    if (!host) return { error: "w adresie brakuje nazwy serwera" };
+    if (host.length > 253 || !HOST_RE.test(host)) return badHost;
+    return { host, port, path };
+  };
+
+  // "" for a usable address, else why not.
+  L.icecastUrlError = (url) => L.parseIcecastUrl(url).error || "";
+
+  // The stored Icecast password goes only to the server it was saved for (host without regard to
+  // case, and port): true when `url` names another server than `savedUrl`.
+  L.icecastServerChanged = (savedUrl, url) => {
+    const a = L.parseIcecastUrl(savedUrl), b = L.parseIcecastUrl(url);
+    return !(!a.error && !b.error && a.port === b.port && a.host.toLowerCase() === b.host.toLowerCase());
+  };
+
+  // A stored Icecast password that will not be carried over: the user has to type it again. Only an
+  // address that parses and names another server counts (a half-typed address is not judged yet).
+  L.icecastPasswordDropped = (saved, ic) => !!saved?.password_set && !ic.password && !L.parseIcecastUrl(ic.url).error &&
+    L.icecastServerChanged(saved.url, ic.url);
+
 
   // ---------------------------------------------------------------- AES67 output (Bounce Encoder 1.2)
   L.PTIMES = [[1000, "1 ms"], [1333, "1,333 ms"], [4000, "4 ms"]];
@@ -328,6 +420,49 @@
       case "connecting": return { kind: "warn", text: "łączenie…" };
       case "error": return { kind: "err", text: str.error || "błąd połączenia" };
       default: return { kind: "", text: "czeka" };
+    }
+  };
+
+  // ---------------------------------------------------------------- source and Icecast input (live)
+  L.SOURCE_NAMES = { aes67: "wejścia AES67", icecast: "wejście Icecast" };
+  L.SOURCE_BADGES = { aes67: "AES67", icecast: "Icecast" };
+
+  // The station's source (/api/live stations[].source) as { kind, text }: which one plays, and while
+  // the station is on its backup source (kind "warn") why: "gra: wejście Icecast · na zapasie: brak
+  // sygnału AES67".
+  L.sourceStateText = (st) => {
+    const src = st?.source;
+    if (!st || !src) return { kind: "", text: "—" };
+    if (!st.enabled) return { kind: "", text: "stacja wyłączona" };
+    const name = L.SOURCE_NAMES[src.playing] || src.playing;
+    if (!src.on_backup) return { kind: st.running ? "on" : "", text: `gra: ${name}` };
+    return { kind: "warn", text: `gra: ${name} · na zapasie${src.reason ? `: ${src.reason}` : ""}` };
+  };
+
+  // "MP3 128 kb/s 44,1 kHz stereo" (a part the stream does not tell is left out)
+  L.icecastFormat = (ic) => {
+    const parts = [];
+    if (ic?.codec) parts.push(ic.codec);
+    if (ic?.bitrate_kbps > 0) parts.push(`${L.fmtNum(ic.bitrate_kbps)} kb/s`);
+    if (ic?.sample_rate > 0) parts.push(L.fmtRate(ic.sample_rate));
+    if (ic?.channels > 0) parts.push(ic.channels === 1 ? "mono" : ic.channels === 2 ? "stereo" : `${ic.channels} kan.`);
+    return parts.join(" ");
+  };
+
+  // The Icecast input (/api/live stations[].icecast_input) as { kind, text }. An error comes with the
+  // time of the next try: "brak strumienia: serwer odpowiedział 404, ponowne łączenie za 5 s".
+  L.icecastState = (ic, stationOn) => {
+    if (!ic) return { kind: "", text: "—" };
+    if (!stationOn) return { kind: "", text: "stacja wyłączona" };
+    switch (ic.state) {
+      case "connecting": return { kind: "warn", text: "łączy się…" };
+      case "buffering": return { kind: "warn", text: "buforowanie…" };
+      case "playing": return { kind: "on", text: `gra: ${L.icecastFormat(ic) || "strumień"}` };
+      case "error": {
+        const retry = ic.retry_in_s > 0 ? `, ponowne łączenie za ${L.fmtWait(ic.retry_in_s)}` : "";
+        return { kind: "err", text: `brak strumienia: ${ic.error || "błąd połączenia"}${retry}` };
+      }
+      default: return { kind: "", text: "wyłączone" };
     }
   };
 
@@ -441,6 +576,10 @@
         }
         case "crash": return err("awaria: uruchom ponownie usługę");
         case "previous_crash": return err("wyłączony po awarii usługi · uruchom ponownie processing");
+        // processing is configured, the playing source is not one of its sources: Stereo Tool waits, nothing is wrong
+        case "source_bypassed": return { kind: "", text: "źródło bez processingu", title: title || "źródło bez processingu" };
+        // processing is configured but no source is selected: no Stereo Tool runs; a setting to fix, not a fault
+        case "no_source": return { kind: "warn", text: "nie wybrano źródła processingu", title: title || "nie wybrano źródła processingu" };
         case "process": return err("błąd Stereo Tool");
         case "setup": return err(p.reason || "błąd uruchomienia Stereo Tool");
         default: return err(p.reason || "bez processingu");
@@ -481,6 +620,63 @@
     const h = String(hostname || "").toLowerCase();
     return h === "localhost" || h === "[::1]" || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h);
   };
+  // ---------------------------------------------------------------- export and import of the configuration
+  L.EXPORT_SECRETS_WARNING = "Plik będzie zawierał hasła do serwerów Icecast i klucze licencji Stereo Tool. Chroń go jak hasło.";
+
+  // The file name of a Content-Disposition header ("attachment; filename=\"x.json\""), a fallback
+  // when the header is missing or has no usable name (a name never carries a path).
+  L.exportFileName = (header, fallback = "bounce-encoder.json") => {
+    const m = /filename\s*=\s*(?:"([^"]*)"|([^;\s]+))/i.exec(String(header || ""));
+    const name = ((m && (m[1] ?? m[2])) || "").split(/[\\/]/).pop().trim();
+    return name || fallback;
+  };
+
+  // The global settings an import changes (names of the configuration keys), in Polish.
+  L.SETTING_LABELS = {
+    interface_ip: "karta sieciowa AoIP", ptp_domain: "domena PTP", http_bind: "adres panelu", http_port: "port panelu",
+    meter_reference_dbfs: "poziom odniesienia mierników", stereotool_web_port_base: "port bazowy interfejsu WWW Stereo Tool",
+    stereotool_default_key: "domyślny klucz licencji Stereo Tool",
+  };
+
+  const names = (list) => (list || []).map((n) => `„${n}”`).join(", ");
+
+  // The answer of POST /api/config/import (a preview or the result) as lines { kind, text } for the
+  // dialog: kind "info" (what changes), "warn" (a warning or a notice) or "err" (an error). `done`:
+  // the import has happened (past tense) instead of being previewed.
+  L.importPreviewLines = (preview, { done = false } = {}) => {
+    const out = [];
+    const p = preview || {};
+    for (const e of p.errors || []) out.push({ kind: "err", text: e.message });
+    const st = p.stations || {};
+    const group = (list, label) => { if (list?.length) out.push({ kind: "info", text: `${label} (${list.length}): ${names(list)}` }); };
+    group(st.added, "Stacje dodane");
+    group(st.changed, "Stacje zmienione");
+    group(st.removed, "Stacje usunięte");
+    if (!st.added?.length && !st.changed?.length && !st.removed?.length && !(p.errors || []).length)
+      out.push({ kind: "info", text: "Stacje bez zmian." });
+    const settings = p.settings_changed || [];
+    if (settings.length) out.push({ kind: "info", text: `Ustawienia wspólne, które ${done ? "się zmieniły" : "się zmienią"}: ${settings.map((k) => L.SETTING_LABELS[k] || k).join(", ")}` });
+    if (settings.includes("http_port") || settings.includes("http_bind"))
+      out.push({ kind: "warn", text: "Zmienia się adres lub port panelu: nowy adres zadziała po ponownym uruchomieniu usługi, a panel pod starym adresem przestanie działać." });
+    if (settings.includes("interface_ip"))
+      out.push({ kind: "warn", text: "Zmienia się karta sieciowa AoIP: wejścia AES67 i zegar PTP przejdą na nią od razu." });
+    for (const d of p.streams_disabled || [])
+      out.push({ kind: "warn", text: `Strumień ${d.mount ? `„${d.mount}” ` : ""}stacji „${d.station}” ${done ? "został wyłączony" : "zostanie wyłączony"}: brak hasła (wpisz je${done ? "" : " po imporcie"} i włącz strumień).` });
+    for (const w of p.warnings || []) out.push({ kind: "warn", text: w.message });
+    for (const n of p.notices || []) out.push({ kind: "warn", text: n });
+    return out;
+  };
+
+  // The messages of a failed import call. The service answers with the preview shape ({ errors:
+  // [{ field, message }] }, status 400/500) or, for a body that is not JSON or too large, with
+  // { error } (400/413); anything else becomes the status.
+  L.importErrors = (status, data) => {
+    if (Array.isArray(data?.errors) && data.errors.length) return data.errors.map((e) => e.message || String(e));
+    if (typeof data?.error === "string" && data.error) return [data.error];
+    if (status === 413) return ["plik jest za duży (najwyżej 1 MB)"];
+    return [`Błąd importu (HTTP ${status})`];
+  };
+
   // ---------------------------------------------------------------- meter wall (spec §3)
   // Ballistics and scale of one meter. Levels are dBFS; a meter's scale runs from floorRel dB
   // under the reference up to full scale (the top).

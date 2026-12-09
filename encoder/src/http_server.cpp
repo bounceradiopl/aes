@@ -9,6 +9,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -307,6 +309,50 @@ json ptp_json(const EncoderStatus& s) {
           {"steps", s.ptp.steps}};
 }
 
+const char* source_name(StationSource s) { return s == StationSource::Icecast ? "icecast" : "aes67"; }
+
+const char* icecast_input_state_name(IcecastInputStatus::State s) {
+  switch (s) {
+    case IcecastInputStatus::State::Connecting: return "connecting";
+    case IcecastInputStatus::State::Buffering: return "buffering";
+    case IcecastInputStatus::State::Playing: return "playing";
+    case IcecastInputStatus::State::Error: return "error";
+    case IcecastInputStatus::State::Off: break;
+  }
+  return "off";
+}
+
+// The station's source (spec §6). "primary" is the configured main source, found from the one on
+// air: with on_backup the main source is the other one. "reason" (Polish, why the source last
+// changed) is given only while the station is on its backup source, empty otherwise: the panel
+// shows it next to the "backup" badge and nowhere else.
+json source_json(const StationStatus& st) {
+  const StationSource other = st.source_playing == StationSource::Icecast ? StationSource::Aes67 : StationSource::Icecast;
+  return {{"primary", source_name(st.on_backup ? other : st.source_playing)},
+          {"playing", source_name(st.source_playing)},
+          {"on_backup", st.on_backup},
+          {"reason", st.on_backup ? st.source_reason : std::string()}};
+}
+
+// The Icecast input (spec §5, §6). Never the address, the user or the password. "error" and
+// "retry_in_s" are separate (the panel joins them: "<error>, ponowne łączenie za N s").
+json icecast_input_json(const StationStatus& st) {
+  const IcecastInputStatus& in = st.icecast_input;
+  return {{"state", icecast_input_state_name(in.state)},
+          {"error", in.error},
+          {"retry_in_s", in.retry_in_s},
+          {"codec", in.info.codec},
+          {"sample_rate", in.info.sample_rate},
+          {"channels", in.info.channels},
+          {"bitrate_kbps", in.info.bitrate_kbps},
+          {"fill_ms", round1(in.buffer.fill_ms)},
+          {"ratio_ppm", round1(in.buffer.ratio_ppm)},
+          {"overflows", in.buffer.overflows},
+          {"underruns", in.buffer.underruns},
+          {"reconnects", in.reconnects},
+          {"peak_db", peaks(st.icecast_peak_db)}};
+}
+
 json status_json(const EncoderStatus& s) {
   const int64_t now = platform::monotonic_ns();  // the engine's times are monotonic
   json stations = json::array();
@@ -372,6 +418,8 @@ json status_json(const EncoderStatus& s) {
                         {"inputs", std::move(inputs)},
                         {"streams", std::move(streams)},
                         {"processing", processing_json(st.processing)},
+                        {"source", source_json(st)},
+                        {"icecast_input", icecast_input_json(st)},
                         {"aes67", {{"state", aes67_state_name(st.aes67.state)},
                                    {"reason", st.aes67.reason},
                                    {"address", st.aes67.address},
@@ -576,23 +624,33 @@ std::string station_name(const StationConfig& st, size_t i) {
   return st.name.empty() ? "nr " + std::to_string(i + 1) : "„" + st.name + "”";
 }
 
-// A station update without "processing" keeps the stored block; a partial one changes only the
-// keys it has (e.g. {"enabled": false} keeps the preset, the slot and the key). `stored` is the
-// station's object of the API form.
+// A block of a station update sent partly changes only the keys it has; `stored` is the block of the
+// API form. A block that is not an object is left for config_from_json to name.
+void merge_block(json& station, const json& stored, const char* key) {
+  if (!stored.contains(key)) return;
+  if (!station.contains(key)) {
+    station[key] = stored[key];
+    return;
+  }
+  json& block = station[key];
+  if (!block.is_object()) return;  // config_from_json names the field
+  json merged = stored[key];
+  for (const auto& [k, value] : block.items()) merged[k] = value;
+  block = std::move(merged);
+}
+
+// A station update without "processing", "source" or "icecast_input" keeps the stored block; a
+// partial one changes only the keys it has (e.g. {"enabled": false} keeps the preset, the slot and
+// the key). `stored` is the station's object of the API form. The Icecast input's password is not
+// in the API form: an update that keeps the address keeps the stored password through
+// merge_passwords (same server rule as a stream), one that names another server must give it again.
 void keep_station_parts(json& station, const json& stored) {
   if (!stored.is_object()) return;
   // "aes67_output" is replaced as a whole when sent (config_from_json fills what it lacks)
   if (stored.contains("aes67_output") && !station.contains("aes67_output")) station["aes67_output"] = stored["aes67_output"];
-  if (!stored.contains("processing")) return;
-  if (!station.contains("processing")) {
-    station["processing"] = stored["processing"];
-    return;
-  }
-  json& p = station["processing"];
-  if (!p.is_object()) return;  // config_from_json names the field
-  json merged = stored["processing"];
-  for (const auto& [key, value] : p.items()) merged[key] = value;
-  p = std::move(merged);
+  merge_block(station, stored, "source");
+  merge_block(station, stored, "icecast_input");
+  merge_block(station, stored, "processing");
 }
 
 // A file name for a Content-Disposition header: Polish letters folded to ASCII, anything else
@@ -640,6 +698,136 @@ void explain_dropped_passwords(std::vector<EncoderConfigIssue>& issues, const En
           issue.message += " (zapisane hasło nie jest wysyłane do innego serwera: po zmianie serwera lub portu wpisz hasło ponownie)";
     }
   }
+}
+
+// ---- configuration export and import (Bounce Encoder 1.4, spec §7) ----
+
+std::tm utc_time(std::time_t t) {
+  std::tm tm{};
+#ifdef _WIN32
+  gmtime_s(&tm, &t);
+#else
+  gmtime_r(&t, &tm);
+#endif
+  return tm;
+}
+
+std::tm local_time(std::time_t t) {
+  std::tm tm{};
+#ifdef _WIN32
+  localtime_s(&tm, &t);
+#else
+  localtime_r(&t, &tm);
+#endif
+  return tm;
+}
+
+std::string format_time(const std::tm& tm, const char* format) {
+  char buf[64] = {};
+  return std::strftime(buf, sizeof(buf), format, &tm) > 0 ? std::string(buf) : std::string();
+}
+
+std::time_t now_time() { return static_cast<std::time_t>(platform::realtime_ns() / 1'000'000'000LL); }
+
+// The file as the service stores it, minus what never leaves the computer: the panel password hash
+// and the station counter. Without `secrets` no stream password, Icecast input password or Stereo
+// Tool key either (mask_passwords), and no query in the Icecast input address. "export" says where
+// and when the file was made.
+json export_json(const EncoderConfig& c, bool secrets) {
+  json doc = json::parse(config_to_json(secrets ? c : mask_passwords(c)));
+  // The query of an Icecast input address often carries an access token: a lean export keeps the
+  // address up to the query only (a token in the address is entered again after an import).
+  if (!secrets && doc.contains("stations") && doc["stations"].is_array())
+    for (json& st : doc["stations"]) {
+      if (!st.is_object() || !st.contains("icecast_input") || !st["icecast_input"].is_object()) continue;
+      json& url = st["icecast_input"]["url"];
+      if (!url.is_string()) continue;
+      const std::string text = url.get<std::string>();
+      const size_t cut = text.find_first_of("?#");
+      if (cut != std::string::npos) url = text.substr(0, cut);
+    }
+  doc.erase("password_hash");
+  doc.erase("next_station_number");
+  json out = {{"export",
+               {{"version", kEncoderVersion},
+                {"computer", platform::computer_name()},
+                {"date", format_time(utc_time(now_time()), "%Y-%m-%dT%H:%M:%SZ")},
+                {"secrets", secrets}}}};
+  for (auto& [key, value] : doc.items()) out[key] = std::move(value);
+  return out;
+}
+
+// "bounce-encoder-<computer>-<YYYY-MM-DD>.json", ASCII only (a header value)
+std::string export_file_name() {
+  std::string computer = ascii_file_name(platform::computer_name());
+  if (computer.find_first_not_of(" _.") == std::string::npos) computer = "komputer";
+  return "bounce-encoder-" + computer + "-" + format_time(local_time(now_time()), "%Y-%m-%d") + ".json";
+}
+
+// The stations of a configuration in the file form, by id (compared field by field, secrets included,
+// in memory only).
+std::map<std::string, json> stations_by_id(const EncoderConfig& c) {
+  std::map<std::string, json> out;
+  const json doc = json::parse(config_to_json(c));
+  for (const json& st : doc["stations"]) out[text(st, "id")] = st;
+  return out;
+}
+
+std::string station_label(const std::string& name, const std::string& id) { return name.empty() ? id : name; }
+
+// The global settings an import changes (names of the configuration keys, never values).
+json settings_changed(const EncoderConfig& prev, const EncoderConfig& next) {
+  json out = json::array();
+  if (next.interface_ip != prev.interface_ip) out.push_back("interface_ip");
+  if (next.ptp_domain != prev.ptp_domain) out.push_back("ptp_domain");
+  if (next.http_bind != prev.http_bind) out.push_back("http_bind");
+  if (next.http_port != prev.http_port) out.push_back("http_port");
+  if (next.meter_reference_dbfs != prev.meter_reference_dbfs) out.push_back("meter_reference_dbfs");
+  if (next.stereotool_web_port_base != prev.stereotool_web_port_base) out.push_back("stereotool_web_port_base");
+  if (next.stereotool_default_key != prev.stereotool_default_key) out.push_back("stereotool_default_key");
+  return out;
+}
+
+// The stations an import adds, changes and removes, by id, as lists of names.
+json stations_diff(const EncoderConfig& prev, const EncoderConfig& next) {
+  const std::map<std::string, json> before = stations_by_id(prev), after = stations_by_id(next);
+  json added = json::array(), changed = json::array(), removed = json::array();
+  for (const StationConfig& st : next.stations) {
+    const auto old = before.find(st.id);
+    if (old == before.end()) added.push_back(station_label(st.name, st.id));
+    else if (old->second != after.at(st.id)) changed.push_back(station_label(st.name, st.id));
+  }
+  for (const StationConfig& st : prev.stations)
+    if (!after.count(st.id)) removed.push_back(station_label(st.name, st.id));
+  return {{"added", std::move(added)}, {"changed", std::move(changed)}, {"removed", std::move(removed)}};
+}
+
+// "config.json.bak-<RRRRMMDD-GGMMSS>" next to the configuration file, local time; a second import in
+// the same second gets "-2", "-3", …. Empty with `error` set when the copy fails. A configuration
+// file that is not there is written from `current` instead.
+std::string write_backup(const std::string& config_path, const EncoderConfig& current, std::string* error) {
+  namespace fs = std::filesystem;
+  if (config_path.empty()) return {};  // nothing is saved without a file: no copy of the secrets anywhere else either
+  const std::string base = config_path + ".bak-" + format_time(local_time(now_time()), "%Y%m%d-%H%M%S");
+  std::string target = base;
+  std::error_code ec;
+  for (int n = 2; fs::exists(fs::path(target), ec) && n < 100; ++n) target = base + "-" + std::to_string(n);
+  if (fs::exists(fs::path(config_path), ec)) {
+    ec.clear();
+    if (!fs::copy_file(fs::path(config_path), fs::path(target), fs::copy_options::none, ec)) {
+      *error = "nie można zapisać kopii zapasowej " + target;
+      return {};
+    }
+  } else {
+    std::ofstream out(fs::path(target), std::ios::binary);
+    out << config_to_json(current);
+    out.flush();
+    if (!out) {
+      *error = "nie można zapisać kopii zapasowej " + target;
+      return {};
+    }
+  }
+  return fs::path(target).filename().string();
 }
 }  // namespace
 
@@ -804,27 +992,177 @@ struct EncoderHttpServer::Impl {
   // uploaded: refused, as Stereo Tool could not load it (the station would run unprocessed). A
   // station that already ran with it keeps it (a preset removed from the folder by hand does not
   // block other changes); a disabled station may name one still to be uploaded.
-  std::vector<EncoderConfigIssue> missing_presets(const EncoderConfig& next, const EncoderConfig& prev) const {
-    std::vector<EncoderConfigIssue> issues;
+  // The stations (indexes in `next`) whose processing would run with a preset that is not uploaded.
+  std::vector<size_t> stations_missing_preset(const EncoderConfig& next, const EncoderConfig& prev) const {
+    std::vector<size_t> out;
     std::vector<PresetInfo> stored;
     bool listed = false;
     for (size_t i = 0; i < next.stations.size(); ++i) {
       const StationConfig& st = next.stations[i];
       const ProcessingConfig& p = st.processing;
-      if (!st.enabled || !p.enabled || p.preset.empty()) continue;
+      if (!st.enabled || !processing_runs(p) || p.preset.empty()) continue;
       bool had = false;
       for (const StationConfig& o : prev.stations)
-        had |= o.id == st.id && o.enabled && o.processing.enabled && same_preset_name(o.processing.preset, p.preset);
+        had |= o.id == st.id && o.enabled && processing_runs(o.processing) && same_preset_name(o.processing.preset, p.preset);
       if (had) continue;
       if (!listed) {
         stored = engine.list_presets();
         listed = true;
       }
       if (std::any_of(stored.begin(), stored.end(), [&](const PresetInfo& s) { return same_preset_name(s.name, p.preset); })) continue;
-      issues.push_back({station_path(i) + ".processing.preset", "Stacja " + station_name(st, i) + ": preset Stereo Tool „" + p.preset +
+      out.push_back(i);
+    }
+    return out;
+  }
+
+  std::vector<EncoderConfigIssue> missing_presets(const EncoderConfig& next, const EncoderConfig& prev) const {
+    std::vector<EncoderConfigIssue> issues;
+    for (const size_t i : stations_missing_preset(next, prev)) {
+      const StationConfig& st = next.stations[i];
+      issues.push_back({station_path(i) + ".processing.preset", "Stacja " + station_name(st, i) + ": preset Stereo Tool „" + st.processing.preset +
                                                                      "” nie jest wgrany: wgraj go w oknie presetów albo wybierz inny"});
     }
     return issues;
+  }
+
+  // An import in preview form (spec §7). The file goes through the steps of PUT /api/config
+  // (config_from_json → retire_reused_ids → merge_passwords → normalize_config → validate_config),
+  // with two differences: the panel password hash and the station counter of the file are not read,
+  // and an enabled stream still without a password (not in the file, not in the current
+  // configuration for the same server), like processing without any licence key, is imported
+  // switched off and listed instead of failing the whole import. Caller holds change_mutex.
+  struct ImportPlan {
+    json preview;                  // the answer: ok, errors, warnings, stations, streams_disabled, settings_changed, notices
+    std::optional<EncoderConfig> next;  // set when ok
+  };
+
+  ImportPlan plan_import(json file, const EncoderConfig& prev) const {
+    ImportPlan plan;
+    plan.preview = {{"ok", false},
+                    {"errors", json::array()},
+                    {"warnings", json::array()},
+                    {"notices", json::array()},
+                    {"stations", {{"added", json::array()}, {"changed", json::array()}, {"removed", json::array()}}},
+                    {"streams_disabled", json::array()},
+                    {"settings_changed", json::array()}};
+    // a file that is not a configuration (no list of stations) is no import
+    if (!file.contains("stations") || !file["stations"].is_array()) {
+      plan.preview["errors"] = json::array(
+          {{{"field", "stations"}, {"message", "to nie jest plik konfiguracji Bounce Encoder (brak listy stacji „stations”)"}}});
+      return plan;
+    }
+    file.erase("export");
+    file.erase("password_hash");
+    file.erase("next_station_number");
+    std::string err;
+    auto next = config_from_json(file.dump(), &err);
+    if (!next) {
+      plan.preview["errors"] = json::array({{{"field", ""}, {"message", err}}});
+      return plan;
+    }
+    retire_reused_ids(*next, prev);
+    merge_passwords(*next, prev);
+
+    json warnings = json::array();
+    std::vector<std::pair<size_t, std::string>> disabled_streams;  // station index, mount (the label needs the id normalize_config gives)
+    for (size_t i = 0; i < next->stations.size(); ++i) {
+      StationConfig& st = next->stations[i];
+      for (StreamConfig& str : st.streams) {
+        if (!str.enabled || !str.password.empty()) continue;
+        str.enabled = false;
+        disabled_streams.emplace_back(i, str.mount);
+      }
+      // an Icecast input with a user but no password (a lean export): imported as it is, the user fills it in
+      if (st.icecast_input.enabled && !st.icecast_input.user.empty() && st.icecast_input.password.empty())
+        warnings.push_back({{"field", station_path(i) + ".icecast_input.password"},
+                            {"message", "Stacja " + station_name(st, i) + ": wejście Icecast ma użytkownika, ale nie ma hasła — wpisz je po imporcie"}});
+    }
+    std::vector<std::string> notices = normalize_config(*next);
+    // configured processing without a licence key comes in off, as validate_config would refuse it
+    // otherwise (it asks for the key whatever the sources are). The keys are trimmed by now, so a key
+    // of blanks counts as missing.
+    for (size_t i = 0; i < next->stations.size(); ++i) {
+      StationConfig& st = next->stations[i];
+      if (!st.processing.enabled || !effective_stereotool_key(*next, st).empty()) continue;
+      st.processing.enabled = false;
+      warnings.push_back({{"field", station_path(i) + ".processing.enabled"},
+                          {"message", "Stacja " + station_name(st, i) + ": processing Stereo Tool zaimportowano jako wyłączony, bo brakuje klucza licencji (wpisz go i włącz processing)"}});
+    }
+    std::vector<EncoderConfigIssue> issues = validate_config(*next);
+    // a preset that is not on this computer does not stop an import (R13): processing comes in off
+    if (issues.empty())
+      for (const size_t i : stations_missing_preset(*next, prev)) {
+        StationConfig& st = next->stations[i];
+        warnings.push_back({{"field", station_path(i) + ".processing.preset"},
+                            {"message", "Stacja " + station_name(st, i) + ": brak presetu „" + st.processing.preset +
+                                            "” na tym komputerze — wgraj go i włącz processing"}});
+        st.processing.enabled = false;
+      }
+    json disabled = json::array();
+    for (const auto& [i, mount] : disabled_streams)
+      disabled.push_back({{"station", station_label(next->stations[i].name, next->stations[i].id)}, {"mount", mount}});
+    if (issues.empty())
+      for (const EncoderConfigIssue& w : config_warnings(*next)) warnings.push_back({{"field", w.field}, {"message", w.message}});
+    else
+      explain_dropped_passwords(issues, *next, prev);
+
+    plan.preview["errors"] = issues_json(issues);
+    plan.preview["warnings"] = std::move(warnings);
+    plan.preview["notices"] = json(notices);
+    plan.preview["stations"] = stations_diff(prev, *next);
+    plan.preview["streams_disabled"] = std::move(disabled);
+    plan.preview["settings_changed"] = settings_changed(prev, *next);
+    if (issues.empty()) {
+      plan.preview["ok"] = true;
+      plan.next = std::move(*next);
+    }
+    return plan;
+  }
+
+  // POST /api/config/import[?dry_run=1]
+  void import_config(const httplib::Request& req, httplib::Response& res) {
+    const std::string dry = req.get_param_value("dry_run");
+    if (dry != "" && dry != "0" && dry != "1") return send_error(res, 400, "dry_run: oczekiwano 0 albo 1");
+    auto body = parse_body(req, res);
+    if (!body) return;
+    if (!body->is_object()) return send_error(res, 400, "oczekiwano obiektu JSON");
+    std::lock_guard lock(change_mutex);  // a change in progress finishes first; two changes never interleave
+    const EncoderConfig prev = engine.config();
+    ImportPlan plan = plan_import(std::move(*body), prev);
+    if (!plan.next) return send_json(res, plan.preview, 400);
+    if (dry != "1") {
+      std::string err;
+      const std::string backup = write_backup(config_path, prev, &err);
+      if (backup.empty() && !config_path.empty()) {
+        log_error("Import konfiguracji: " + err);
+        plan.preview["ok"] = false;
+        plan.preview["errors"] = json::array({{{"field", ""}, {"message", err}}});
+        return send_json(res, plan.preview, 500);
+      }
+      if (!store(*plan.next, &err)) {
+        log_error("Nie można zapisać konfiguracji: " + err);
+        plan.preview["ok"] = false;
+        plan.preview["errors"] = json::array({{{"field", ""}, {"message", "nie można zapisać konfiguracji: " + err}}});
+        return send_json(res, plan.preview, 500);
+      }
+      if (plan.next->http_bind != prev.http_bind || plan.next->http_port != prev.http_port)
+        plan.preview["notices"].push_back("Nowy adres panelu (" + plan.next->http_bind + ":" + std::to_string(plan.next->http_port) +
+                                          ") zadziała po ponownym uruchomieniu usługi");
+      plan.preview["backup"] = backup;
+      log_info("Zaimportowano konfigurację" + (backup.empty() ? std::string() : " (kopia poprzedniej: " + backup + ")"));
+    }
+    send_json(res, plan.preview);
+  }
+
+  // GET /api/config/export?secrets=0|1 (default 0)
+  void export_config(const httplib::Request& req, httplib::Response& res) {
+    const std::string secrets = req.get_param_value("secrets");
+    if (secrets != "" && secrets != "0" && secrets != "1") return send_error(res, 400, "secrets: oczekiwano 0 albo 1");
+    const json doc = export_json(engine.config(), secrets == "1");
+    res.set_header("Content-Disposition", "attachment; filename=\"" + export_file_name() + "\"");
+    res.set_header("Cache-Control", "no-store");
+    res.set_content(doc.dump(2), "application/json");
+    log_info(secrets == "1" ? "Wyeksportowano konfigurację (z hasłami i kluczami)" : "Wyeksportowano konfigurację (bez haseł i kluczy)");
   }
 
   enum class PasswordResult { Saved, AlreadySet, SaveFailed };
@@ -1011,6 +1349,10 @@ struct EncoderHttpServer::Impl {
       });
     });
 
+    // Export and import of the whole configuration (Bounce Encoder 1.4, spec §7).
+    get("/api/config/export", kSession, [this](const httplib::Request& req, httplib::Response& res) { export_config(req, res); });
+    post("/api/config/import", kSession, [this](const httplib::Request& req, httplib::Response& res) { import_config(req, res); });
+
     // A new station (the station object of the configuration); it always gets a new id.
     post("/api/stations", kSession, [this](const httplib::Request& req, httplib::Response& res) {
       auto body = parse_body(req, res);
@@ -1088,6 +1430,7 @@ struct EncoderHttpServer::Impl {
                             {"name", sc.name},
                             {"enabled", sc.enabled},
                             {"processing_enabled", sc.processing.enabled},
+                            {"processing_runs", processing_runs(sc.processing)},
                             {"preset", sc.processing.preset},
                             {"license_key_set", !sc.processing.license_key.empty()},
                             {"web_port_slot", slot},

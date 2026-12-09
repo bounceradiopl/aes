@@ -17,8 +17,21 @@
 // "stereotool". Licence keys never leave the server ("license_key_set",
 // "stereotool_default_key_set" only). A station update without "processing" keeps the stored
 // block (a partial one changes only its keys); switching processing on for an enabled station with
-// a preset that is not uploaded is refused (400, field-mapped). Accepted changes answer with
-// "warnings" (config_warnings).
+// a preset that is not uploaded is refused (400, field-mapped); processing runs when it is switched
+// on and a source is selected (processing.sources). Accepted changes answer with "warnings"
+// (config_warnings).
+//
+// Bounce Encoder 1.4: /api/status has each station's "source" {primary, playing, on_backup, reason:
+// the reason only while on_backup} and "icecast_input" {state off|connecting|playing|error, error,
+// retry_in_s, codec, sample_rate, channels, bitrate_kbps, fill_ms, ratio_ppm, overflows, underruns,
+// reconnects, peak_db}; never the address or credentials of the input. A station update without
+// "source", "icecast_input" or "processing" keeps the stored block (a partial one changes only its
+// keys). GET /api/config/export?secrets=0|1 downloads the configuration (never the panel password
+// hash or the station counter; without secrets no passwords or keys); POST
+// /api/config/import[?dry_run=1] previews (dry run: nothing is written) or imports a file: the
+// same checks as PUT /api/config, a copy of the current file "<config>.bak-<RRRRMMDD-GGMMSS>"
+// first, enabled streams without a password imported switched off and listed, the panel password
+// always the current one.
 #pragma once
 #include <cstddef>
 #include <cstdint>

@@ -82,9 +82,18 @@ struct StreamConfig {
   std::string password;
 };
 
+// Which playing source the station's Stereo Tool processing is applied to ("processing.sources"
+// in the JSON). Bounce Encoder 1.4: processing runs when ProcessingConfig::enabled and the playing
+// source is listed here. A file without "sources" gets aes67 = the old "enabled" (config_from_json).
+struct ProcessingSources {
+  bool aes67 = false;
+  bool icecast = false;
+};
+
 // Stereo Tool processing of a station's mix ("processing" in the JSON).
 struct ProcessingConfig {
-  bool enabled = false;
+  bool enabled = false;  // "processing is configured" (preset, key); see `sources` for what it runs on
+  ProcessingSources sources;
   std::string license_key;  // secret; empty = the default key (EncoderConfig::stereotool_default_key)
   std::string preset;       // a file name in the presets folder, e.g. "FM Rock.sts" (valid_preset_name)
   // Update only ("license_key_clear"): remove the stored key. Consumed by merge_passwords,
@@ -97,6 +106,10 @@ struct ProcessingConfig {
   int web_port_slot = -1;
 };
 
+// Stereo Tool runs for the station: processing is configured and has a source to run on. The one
+// rule the engine, the HTTP server and config_warnings share.
+inline bool processing_runs(const ProcessingConfig& p) { return p.enabled && (p.sources.aes67 || p.sources.icecast); }
+
 // The station's AES67 output (Bounce Encoder 1.2): its finished signal, the one its streams get,
 // as one L24 48 kHz stereo multicast stream on the PTP clock ("aes67_output" in the JSON).
 inline constexpr uint32_t kAes67PtimesUs[] = {1000, 1333, 4000};
@@ -107,6 +120,37 @@ struct Aes67OutputConfig {
   uint32_t ptime_us = 1000;
 };
 
+// The station's playing source (Bounce Encoder 1.4, "source" in the JSON): the AES67 inputs' mix or
+// the Icecast input. With `failover` the station switches to the other source while the main one is
+// silent or missing, and back when it has been fine for return_s.
+enum class StationSource { Aes67, Icecast };  // JSON "aes67" / "icecast"
+inline constexpr double kMinSilenceDbfs = -80.0;
+inline constexpr double kMaxSilenceDbfs = -20.0;
+inline constexpr double kMinSilenceSeconds = 2.0;
+inline constexpr double kMaxSilenceSeconds = 120.0;
+inline constexpr double kMinReturnSeconds = 2.0;
+inline constexpr double kMaxReturnSeconds = 600.0;
+inline constexpr size_t kMaxIcecastUrlBytes = 1024;
+struct SourceConfig {
+  StationSource primary = StationSource::Aes67;
+  bool failover = false;
+  double silence_dbfs = -50;  // -80 … -20: at or below this level a source counts as silent
+  double silence_s = 10;      // 2 … 120: silent for this long = not ok
+  double return_s = 10;       // 2 … 600: the main source is fine for this long = switch back
+};
+
+// The station's Icecast input (Bounce Encoder 1.4, "icecast_input" in the JSON): the encoder
+// listens to an Icecast stream as a second source of the station.
+struct IcecastInputConfig {
+  bool enabled = false;
+  std::string url;       // http://host[:port]/path, at most 1024 bytes (parse_icecast_url)
+  std::string user;      // at most 255 bytes; empty = no authentication
+  std::string password;  // secret, at most 255 bytes; like a stream password in the API form
+  double gain_db = 0;    // -60 … +12, 0.5 dB steps
+  double delay_s = 0;    // 0 … 60, 0.1 s steps
+  bool meter = false;    // shows a meter on the meter wall
+};
+
 struct StationConfig {
   std::string id;  // unique in the configuration; empty = new (normalize_config assigns one)
   std::string name;
@@ -115,6 +159,8 @@ struct StationConfig {
   std::vector<StreamConfig> streams;
   ProcessingConfig processing;
   Aes67OutputConfig aes67_output;
+  SourceConfig source;
+  IcecastInputConfig icecast_input;
   bool meter_output = false;  // shows the station's output on the meter wall (spec §4)
 };
 
@@ -144,6 +190,17 @@ struct EncoderConfigIssue {
 
 EncoderConfig default_encoder_config();  // no stations, panel on 0.0.0.0:8070
 
+// The parts of an Icecast input address "http://host[:port]/path".
+struct HttpUrl {
+  std::string host;  // as written (compare without regard to case)
+  uint16_t port = 80;
+  std::string path;  // starts with '/', with the query; "/" when the address has none
+};
+// Only "http://" (scheme in any case) with a host (ASCII name or IPv4), an optional port 1–65535
+// (default 80) and an optional path; no spaces or control characters. nullopt with a Polish
+// *error otherwise ("HTTPS nie jest obsługiwane" for "https://"); *error may be null.
+std::optional<HttpUrl> parse_icecast_url(std::string_view url, std::string* error);
+
 // A preset file name: at most 64 characters of A–Z, a–z, 0–9, space, '_', '.' and '-', not
 // starting with a space, ending in ".sts" (any case) with at least one letter or digit before
 // it, and not a Windows device name (CON, PRN, AUX, NUL,
@@ -159,8 +216,8 @@ const std::string& effective_stereotool_key(const EncoderConfig& c, const Statio
 
 // The file form (with stream passwords and the panel password hash).
 std::string config_to_json(const EncoderConfig& c);
-// The API form: like the file, but every stream "password" is "" with "password_set" telling
-// whether one is stored, and there is no "password_hash" (nor "next_station_number"); likewise each station's
+// The API form: like the file, but every stream "password" (and the Icecast input's) is "" with
+// "password_set" telling whether one is stored, and there is no "password_hash" (nor "next_station_number"); likewise each station's
 // "processing.license_key" is "" with "license_key_set", and "stereotool_default_key" is "" with
 // "stereotool_default_key_set".
 std::string config_to_api_json(const EncoderConfig& c);
@@ -176,6 +233,10 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
 // Every rule of spec §2, §5.2 and §7; empty = valid. Disabled inputs and streams are only
 // checked for their ranges (gain, delay, latency) and ids: they may be left half filled in.
 // Lengths are bounded everywhere (names 64 bytes, SDP 64 KB, host 253, mount/user/password 255).
+// Station source (1.4): silence level -80…-20 dBFS, silence time 2–120 s, return time 2–600 s;
+// the main source "icecast" and "failover" need the Icecast input switched on, "failover" also an
+// enabled AES67 input. Icecast input: gain, delay, user and password (255 bytes) and address
+// (1024 bytes) are always checked; an enabled input needs a valid address (parse_icecast_url).
 // Enabled streams get the encoder's own settings check (validate_encoder_settings), a server
 // (ASCII host name or IPv4, no port), port 1–65535, a mountpoint starting with '/' without
 // spaces, '?' or '#', and a password (ruling E7); two enabled streams of enabled stations may not
@@ -193,7 +254,7 @@ std::vector<EncoderConfigIssue> validate_config(const EncoderConfig& c);
 // Stereo Tool key on two enabled stations with processing on (each later station is warned,
 // naming the first one). Never quotes a key.
 std::vector<EncoderConfigIssue> config_warnings(const EncoderConfig& c);
-// Rounds gains to 0.5 dB and delays to 0.1 s, raises input latencies below "source ptime + 1 ms",
+// Rounds gains (inputs, streams, the Icecast input) to 0.5 dB and delays to 0.1 s, raises input latencies below "source ptime + 1 ms",
 // names unnamed inputs after their SDP session (control characters removed, cut to 64 bytes on a
 // whole UTF-8 character), assigns ids to new stations (from next_station_number, which it keeps
 // past every "s<n>" id in the configuration) and streams, gives each station without a
@@ -212,8 +273,8 @@ void retire_reused_ids(EncoderConfig& next, const EncoderConfig& previous);
 // ASCII lower case (ids, host names and preset names are compared without regard to case).
 std::string ascii_lower(std::string s);
 
-// A copy without any secret: stream passwords, Stereo Tool keys and the panel password hash are
-// emptied.
+// A copy without any secret: stream passwords, Icecast input passwords, Stereo Tool keys and the
+// panel password hash are emptied.
 EncoderConfig mask_passwords(const EncoderConfig& c);
 // For an update from the API. Each stream of `next` with an empty password takes the password of
 // the stream of `previous` with the same station id and stream id, provided it still goes to the
@@ -226,6 +287,9 @@ EncoderConfig mask_passwords(const EncoderConfig& c);
 // with the same id, the empty default key takes the stored default key, unless the matching
 // "clear" flag was sent; the flags are reset here. A station without a web port slot (-1, e.g.
 // left out by the panel) takes the slot of the station of `previous` with the same id.
+// The Icecast input password follows the stream rule: an empty one takes the stored password of the
+// station with the same id when the address still names the same server (host without regard to
+// case, and port); another server, or an address that does not parse, needs the password again.
 void merge_passwords(EncoderConfig& next, const EncoderConfig& previous);
 
 // Reads the configuration file; *missing = true when it does not exist (then nullopt, no error).

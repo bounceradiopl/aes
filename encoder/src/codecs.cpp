@@ -150,6 +150,11 @@ bool validate_encoder_settings(const EncoderSettings& s, std::string* error) {
   return true;
 }
 
+namespace detail {
+std::shared_ptr<const LameApi> cached_lame() { return lame_api(); }
+std::shared_ptr<const FdkApi> cached_fdk() { return fdk_api(); }
+}  // namespace detail
+
 std::unique_ptr<AudioEncoder> make_encoder(Codec c) {
   switch (c) {
     case Codec::Mp3: {

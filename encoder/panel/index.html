@@ -128,6 +128,20 @@
         </div>
         <div class="card">
           <div class="card-head">
+            <h2>Wejście Icecast <small>drugie źródło stacji</small></h2>
+          </div>
+          <p class="hint">Stacja może odbierać strumień Icecast (MP3, AAC, HE-AAC albo FLAC w Ogg) po <code>http://</code> jako źródło zamiast wejść AES67 albo na zapas. Strumień jest dopasowywany do zegara stacji, więc ma zwykle kilka sekund opóźnienia względem AES67.</p>
+          <div class="blocks" id="edit-icecast"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Źródło stacji</h2>
+          </div>
+          <p class="hint">Źródło wybiera, co słychać na wyjściu stacji: wejścia AES67 albo wejście Icecast. Przy przełączaniu awaryjnym stacja sama przechodzi na drugie źródło, gdy główne milczy, i wraca na nie, gdy się naprawi.</p>
+          <div class="blocks" id="edit-source"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
             <h2>Processing <small id="proc-library">Stereo Tool</small></h2>
             <button type="button" class="ghost" id="edit-presets" data-icon="file">Presety…</button>
           </div>
@@ -194,6 +208,15 @@
                 <tr><th class="l">Stacja</th><th class="l">Wejście</th><th class="l">Adres</th><th>Pakiety</th><th>Bajty</th><th title="Brak pakietu, gdy był potrzebny">Niedobory</th><th title="Pakiety, które nie zmieściły się w buforze">Przepełnienia</th><th title="Pakiety zgubione lub poza kolejnością">Błędy sekw.</th><th>Jitter <span class="unit">ms</span></th><th class="l">Sygnał</th></tr>
               </thead>
               <tbody id="stats-input-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Wejście Icecast</h2>
+          <div class="table-wrap">
+            <table class="stats">
+              <thead><tr><th class="l">Stacja</th><th class="l">Stan</th><th class="l">Strumień</th><th title="Ile dźwięku czeka w buforze wejścia (cel: 1000 ms)">Bufor <span class="unit">ms</span></th><th title="Korekta tempa, która dopasowuje strumień do zegara stacji (najwyżej ±500 ppm)">Korekta <span class="unit">ppm</span></th><th title="Ponowne połączenia z serwerem">Ponowienia</th><th title="Dźwięk odrzucony, gdy bufor urósł ponad 3 s">Przepełnienia</th><th title="Chwile, gdy bufor był pusty">Niedobory</th></tr></thead>
+              <tbody id="stats-icecast-rows"></tbody>
             </table>
           </div>
         </div>
@@ -297,6 +320,15 @@
           </span>
           <small>−9 dBFS: maksymalny dopuszczalny poziom EBU; −18 dBFS: poziom wyrównania EBU.</small>
         </label>
+        <div class="wide field" role="group" aria-labelledby="set-config-label">
+          <span id="set-config-label">Konfiguracja</span>
+          <span class="field-row">
+            <button type="button" class="mini" id="open-export" data-icon="download">Eksportuj konfigurację…</button>
+            <button type="button" class="mini" id="open-import" data-icon="upload">Importuj konfigurację…</button>
+            <input type="file" id="import-file-input" accept=".json,application/json" hidden aria-label="Plik konfiguracji do zaimportowania">
+          </span>
+          <small>Eksport zapisuje wszystkie stacje i ustawienia w jednym pliku, np. na drugi komputer. Import zastępuje całą konfigurację; poprzednia trafia do kopii zapasowej.</small>
+        </div>
       </div>
       <ul class="form-error" id="set-error" hidden></ul>
       <menu>
@@ -341,6 +373,32 @@
       <menu>
         <button type="button" class="ghost" data-close>Anuluj</button>
         <button type="submit" class="primary" id="save-preset-ok">Zapisz preset</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-export">
+    <form method="dialog" id="export-form">
+      <h3>Eksportuj konfigurację</h3>
+      <p class="hint">Plik zawiera wszystkie stacje i ustawienia wspólne, bez hasła do panelu. Wczytasz go na drugim komputerze przez „Importuj konfigurację…”.</p>
+      <label class="toggle"><input type="checkbox" id="export-secrets"> Razem z hasłami i kluczami</label>
+      <p class="hint warn-text" id="export-warning" hidden></p>
+      <ul class="form-error" id="export-error" hidden></ul>
+      <menu>
+        <button type="button" class="ghost" data-close>Anuluj</button>
+        <button type="submit" class="primary" id="export-ok" data-icon="download">Pobierz plik</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-import">
+    <form method="dialog" id="import-form">
+      <h3>Importuj konfigurację <small id="import-file"></small></h3>
+      <p class="hint" id="import-intro"></p>
+      <ul class="import-lines" id="import-lines"></ul>
+      <menu>
+        <button type="button" class="ghost" id="import-cancel">Anuluj</button>
+        <button type="submit" class="primary" id="import-ok">Importuj</button>
       </menu>
     </form>
   </dialog>

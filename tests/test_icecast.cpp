@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "bam/encoder/icecast.hpp"
+#include "bam/encoder/version.hpp"
 #include "bam/platform/tcp.hpp"
 #include "bam/platform/time.hpp"
 
@@ -248,6 +249,7 @@ TEST_CASE("Icecast: PUT with Basic auth and headers, 100-continue, body bytes in
   CHECK(first_line(head) == "PUT /live HTTP/1.1");
   CHECK(has_line(head, "Authorization: Basic c291cmNlOmhhY2ttZQ=="));
   CHECK(has_line(head, "Content-Type: audio/mpeg"));
+  CHECK(has_line(head, std::string("User-Agent: ") + be::kEncoderProductName + "/" + be::kEncoderVersion));
   CHECK(has_line(head, "Ice-Name: Radio Bounce"));
   CHECK(has_line(head, "Ice-Public: 0"));
   CHECK(has_line(head, "Expect: 100-continue"));

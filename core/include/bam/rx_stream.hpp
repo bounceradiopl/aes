@@ -31,7 +31,8 @@ class RxStream {
 
   RxStats stats() const;
   void reset_stats();
-  bool has_signal(int64_t now_local_ns) const;
+  bool has_signal(int64_t now_local_ns) const;  // a packet within the last second
+  bool has_signal(int64_t now_local_ns, int64_t within_ns) const;  // a packet within the last `within_ns`
   uint32_t latency_frames() const { return latency_.load(std::memory_order_relaxed); }
   // Any thread, lock-free: the play-out deadline for the next packets and underrun checks.
   void set_latency_frames(uint32_t frames) { latency_.store(frames, std::memory_order_relaxed); }

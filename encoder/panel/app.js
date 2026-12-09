@@ -38,6 +38,8 @@ const state = {
   retryUpload: null,  // a preset file whose upload met an expired session (offered again after the login)
   reopenPresets: false,     // the presets dialog was open when the session ended
   warned: new Set(),  // config warnings already shown (toasted again only when they change)
+  importText: "",     // the configuration file chosen for an import (kept only while its dialog is open)
+  importBusy: false,  // the import call is under way
   authSeq: 0,         // counts showAuth()/boot() calls: an answer that arrives after a newer call is dropped
 };
 
@@ -199,7 +201,7 @@ function clearPasswordFields() {
   for (const p of $$("input[type=password]")) p.value = "";
   // dialogs would cover the login screen; the presets dialog opens again after the login
   if ($("#dlg-presets").open) state.reopenPresets = true;
-  for (const id of ["#dlg-password", "#dlg-settings", "#dlg-presets", "#dlg-save-preset"]) if ($(id).open) $(id).close();
+  for (const id of ["#dlg-password", "#dlg-settings", "#dlg-presets", "#dlg-save-preset", "#dlg-export", "#dlg-import"]) if ($(id).open) $(id).close();
 }
 
 // The public meter layout (GET /api/meters); null when the request fails (the login shows then).
@@ -434,6 +436,14 @@ function stationCard(st, i) {
     el("td", { class: "c-meter" }, meter(`str:${st.id}:${s.id}`)),
     el("td", { class: "c-state" }, stateBox(`str:${st.id}:${s.id}`))));
   // processing (only on a station that has it switched on): its preset, web port, CPU and state
+  const ice = st.icecast_input;
+  const icecast = ice?.enabled ? group("Icecast", [el("tr", {},
+    el("td", { class: "c-num" }, ""),
+    el("td", { class: "c-name" }, "Wejście Icecast"),
+    el("td", { class: "c-addr", title: ice.url }, ice.url.replace(/^http:\/\//i, "")),
+    el("td", { class: "c-set", title: `gain ${L.fmtGain(ice.gain_db)} · opóźnienie ${L.fmtDelay(ice.delay_s)}` }, `gain ${L.fmtGain(ice.gain_db)} · opóźnienie ${L.fmtDelay(ice.delay_s)}`),
+    el("td", { class: "c-meter" }, meter(`ice:${st.id}`)),
+    el("td", { class: "c-state" }, stateBox(`ice:${st.id}`)))], "") : null;
   const pr = st.processing;
   const processing = pr?.enabled ? group("Processing", [el("tr", {},
     el("td", { class: "c-num" }, ""),
@@ -448,8 +458,12 @@ function stationCard(st, i) {
       el("div", { class: "station-title" },
         el("h2", {}, stationLabel(st, i)),
         stateBox(`st:${st.id}`)),
+      el("span", { class: "state source-badge", dataset: { srcbadge: st.id, primary: st.source?.primary || "aes67" }, title: "Źródło stacji" },
+        el("span", { class: "txt" }, `Źródło: ${L.SOURCE_BADGES[st.source?.primary] || L.SOURCE_BADGES.aes67}`)),
+      el("span", { class: "state warn backup-badge", dataset: { backup: st.id }, hidden: true },
+        el("span", { class: "dot warn" }), el("span", { class: "txt" }, "ZAPAS")),
       st.aes67_output?.enabled ? el("span", { class: "state aes67-badge", dataset: { aes67badge: st.id }, title: "Wyjście AES67" },
-        el("span", { class: "dot" }), el("span", { class: "txt" }, "AES67")) : null,
+        el("span", { class: "dot" }), el("span", { class: "txt" }, "Wyjście AES67")) : null,
       el("div", { class: "station-meter" }, meter(`st:${st.id}`), meterScale()),
       el("span", { class: "peak", dataset: { peak: st.id } }, ""),
       el("div", { class: "head-tools" },
@@ -458,6 +472,7 @@ function stationCard(st, i) {
     el("div", { class: "table-wrap" }, el("table", { class: "lines" },
       el("colgroup", {}, ...["legend", "num", "name", "addr", "set", "meter", "state"].map((c) => el("col", { class: `k-${c}` }))),
       group(`Wejścia ${st.inputs.length}`, inputs, "Brak wejść: stacja nadaje ciszę."),
+      icecast,
       processing,
       group(`Strumienie ${st.streams.length}`, streams, "Brak strumieni: dodaj je w edycji stacji."))));
 }
@@ -537,7 +552,7 @@ async function openEditor(id, force = false) {
   state.draft = saved ? clone(saved) : L.newStation();
   state.draft.inputs.forEach((inp, j) => { inp._k = j; inp.meter = !!inp.meter; });  // the saved input it was (live meters); meter is always sent
   state.draft.meter_output = !!state.draft.meter_output;
-  state.draft.processing ||= L.newProcessing();
+  L.withSourceObjects(state.draft);  // every 1.4 object is always sent (rule R4)
   state.draft.aes67_output ||= L.newAes67();
   state.original = L.draftJson(state.draft);
   state.issues = { fields: {}, general: [] };
@@ -643,6 +658,8 @@ function renderEditor() {
   if (!d.inputs.length) $("#edit-inputs").append(el("p", { class: "hint" }, "Bez wejść stacja nadaje ciszę."));
   $("#edit-streams").replaceChildren(...d.streams.map((_, k) => streamBlock(k)));
   if (!d.streams.length) $("#edit-streams").append(el("p", { class: "hint" }, "Brak strumieni. „Dodaj strumień” ustawia kodek, bitrate i serwer Icecast."));
+  $("#edit-icecast").replaceChildren(icecastBlock());
+  $("#edit-source").replaceChildren(sourceBlock());
   $("#edit-processing").replaceChildren(processingBlock());
   $("#edit-aes67").replaceChildren(aes67Block());
   renderEquivalents();
@@ -724,7 +741,7 @@ function inputBlock(j) {
     toast(`Wczytano SDP z pliku „${f.name}”`);
   });
   const enabled = el("input", { type: "checkbox", checked: inp.enabled, "aria-label": `Wejście ${j + 1} włączone`,
-    onchange: (e) => { set("enabled", e.target.checked); block.classList.toggle("off", !e.target.checked); } });
+    onchange: (e) => { set("enabled", e.target.checked); block.classList.toggle("off", !e.target.checked); sourceRulesChanged(); } });
   const block = el("div", { class: "block" + (inp.enabled ? "" : " off"), dataset: { input: j } },
     el("div", { class: "block-head" },
       el("span", { class: "c-num" }, L.pad2(j + 1)),
@@ -760,9 +777,156 @@ async function removeInput(j) {
   const inp = state.draft.inputs[j];
   if (inp.sdp && !(await confirmDialog(`Usunąć wejście ${j + 1}?`, "Wejście zniknie z edytowanej stacji; zmiana zadziała po zapisaniu.", "Usuń wejście"))) return;
   state.draft.inputs.splice(j, 1);
+  L.fixSource(state.draft);
   state.issues = { fields: {}, general: state.issues.general };  // indices moved: field issues are stale
   renderEditor();
   markDirty();
+}
+
+// A number with a range, typed by hand: outside the range the field is marked and the save blocked.
+function rangedField(value, { rel, label, min, max, unit, onvalue }) {
+  const range = `${L.fmtNum(min)}…${L.fmtNum(max)}`;
+  const input = numberField(value, { rel, label, onvalue: (v) => {
+    if (v < min || v > max) { setClientError(input, `wpisz liczbę z zakresu ${range}`); return; }
+    onvalue(v);
+  } });
+  return el("span", { class: "range-row" }, input, el("span", { class: "unit" }, unit));
+}
+
+// The source rules changed (an AES67 input or the Icecast input switched): the source block shows
+// them again, and what the service would refuse is switched back first.
+function sourceRulesChanged() {
+  L.fixSource(state.draft);
+  $("#edit-source").replaceChildren(sourceBlock());
+  applyLive();
+  markDirty();
+}
+
+// The editor's Icecast input section (Bounce Encoder 1.4): the switch, address, login, gain, delay
+// and meter (part of the draft, saved with the station), and for the saved station its live state.
+function icecastBlock() {
+  const d = state.draft;
+  const ic = d.icecast_input;
+  const saved = state.saved?.icecast_input || null;
+  const sid = state.saved?.id || null;
+  const set = (key, value) => { ic[key] = value; markDirty(); };
+  const shownUrl = () => ic.url.replace(/^http:\/\//i, "");
+
+  const enabled = el("input", { type: "checkbox", checked: ic.enabled, "aria-label": "Wejście Icecast włączone", dataset: { field: "ice_enabled" },
+    onchange: (e) => {
+      set("enabled", e.target.checked);
+      block.classList.toggle("off", !e.target.checked);
+      checkUrl(!!ic.url);
+      sourceRulesChanged();
+    } });
+
+  const urlError = fieldError("icecast_input.url");
+  const url = checkField(el("input", { type: "text", value: ic.url, maxLength: 1100, autocomplete: "off", spellcheck: false, inputMode: "url",
+    placeholder: "http://serwer:8000/radio.mp3", "aria-label": "Adres strumienia Icecast", dataset: { field: "ice_url" } }), "icecast_input.url");
+  // the address is checked while it is switched on; a wrong one is marked when the field is left, and a right one clears the mark at once
+  const checkUrl = (show) => {
+    const why = ic.enabled ? L.icecastUrlError(ic.url) : "";
+    if (show || !why) setClientError(url, why);
+  };
+  const label = el("label", { class: "s6" }, "Adres strumienia", url, urlError,
+    el("small", {}, "tylko http:// (bez HTTPS), np. http://serwer:8000/radio.mp3; login i hasło wpisz w polach obok"));
+  url.addEventListener("input", () => { set("url", url.value.trim()); target.textContent = shownUrl(); updatePassword(); checkUrl(false); });
+  url.addEventListener("change", () => checkUrl(true));
+
+  const user = checkField(el("input", { type: "text", value: ic.user, maxLength: 255, autocomplete: "off", spellcheck: false, placeholder: "opcjonalny",
+    "aria-label": "Użytkownik wejścia Icecast", dataset: { field: "ice_user" }, oninput: (e) => set("user", e.target.value.trim()) }), "icecast_input.user");
+
+  // like the stream passwords (rule E7): never returned by the service, empty = keep the stored one
+  const pwHint = el("small", {});
+  const password = checkField(el("input", { type: "password", value: ic.password, autocomplete: "new-password", maxLength: 255,
+    "aria-label": "Hasło wejścia Icecast", dataset: { field: "ice_password" } }), "icecast_input.password");
+  const updatePassword = () => {
+    const dropped = L.icecastPasswordDropped(saved, ic);
+    pwHint.textContent = dropped ? "po zmianie serwera wpisz hasło ponownie"
+      : saved?.password_set ? "hasło zapisane (puste = bez zmian)" : "opcjonalne";
+    pwHint.className = dropped ? "warn-text" : "";
+    password.placeholder = dropped ? "wpisz hasło ponownie" : saved?.password_set ? "zapisane (puste = bez zmian)" : "opcjonalne";
+  };
+  password.addEventListener("input", () => { set("password", password.value); updatePassword(); });
+  updatePassword();
+
+  const target = el("small", {}, shownUrl());
+  const live = sid ? `ice:${sid}` : null;
+  const block = el("div", { class: "block" + (ic.enabled ? "" : " off"), dataset: { icecast: "1" } },
+    el("div", { class: "block-head" },
+      el("label", { class: "toggle" }, enabled, "włączone"),
+      el("div", { class: "block-title" }, el("span", {}, "Wejście Icecast"), target),
+      live ? meter(live) : null,
+      live ? stateBox(live) : el("span", { class: "hint" }, "nowa stacja: stan po zapisaniu")),
+    el("div", { class: "block-body stream-body" },
+      label,
+      el("label", { class: "s3" }, "Użytkownik", user, fieldError("icecast_input.user")),
+      el("label", { class: "s3" }, "Hasło", password, pwHint, fieldError("icecast_input.password")),
+      el("label", { class: "s3" }, "Gain wejścia",
+        rangeField(ic.gain_db, { min: LIM.gainMin, max: LIM.gainMax, step: LIM.gainStep, unit: "dB", label: "Gain wejścia Icecast w dB", rel: "icecast_input.gain_db", onvalue: (v) => set("gain_db", v) }),
+        el("small", {}, "−60…+12 dB, co 0,5 dB"), fieldError("icecast_input.gain_db")),
+      el("label", { class: "s3" }, "Opóźnienie",
+        rangeField(ic.delay_s, { min: 0, max: LIM.delayMax, step: LIM.delayStep, unit: "s", label: "Opóźnienie wejścia Icecast w sekundach", rel: "icecast_input.delay_s", onvalue: (v) => set("delay_s", v) }),
+        el("small", {}, "0–60 s, co 0,1 s"), fieldError("icecast_input.delay_s")),
+      el("label", { class: "toggle s6" }, el("input", { type: "checkbox", checked: !!ic.meter, "aria-label": "Wejście Icecast na ekranie mierników",
+        dataset: { field: "ice_meter" }, onchange: (e) => set("meter", e.target.checked) }), "Na ekranie mierników")));
+  return block;
+}
+
+// The editor's source section (Bounce Encoder 1.4): the main source, the failover and its thresholds.
+function sourceBlock() {
+  const d = state.draft;
+  const so = d.source;
+  const rules = L.sourceRules(d);
+  const sid = state.saved?.id || null;
+  const set = (key, value) => { so[key] = value; markDirty(); };
+
+  // "Wejścia AES67" / "Wejście Icecast": two radio buttons; arrows move between them
+  const choices = [["aes67", "Wejścia AES67", true], ["icecast", "Wejście Icecast", rules.icecast]];
+  const buttons = choices.map(([value, text, allowed]) => el("button", { type: "button", role: "radio", class: so.primary === value ? "primary" : "ghost",
+    "aria-checked": String(so.primary === value), tabIndex: so.primary === value ? 0 : -1, disabled: !allowed, dataset: { source: value },
+    title: allowed ? "" : "Najpierw włącz wejście Icecast", onclick: () => pick(value) }, text));
+  const pick = (value) => {
+    if (so.primary === value) return;
+    set("primary", value);
+    $("#edit-source").replaceChildren(sourceBlock());
+    applyLive();
+    $(`#edit-source [data-source=${value}]`)?.focus();
+  };
+  const group = el("div", { class: "seg", role: "radiogroup", "aria-label": "Główne źródło stacji" }, ...buttons);
+  group.addEventListener("keydown", (e) => {
+    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const next = choices[(choices.findIndex(([v]) => v === so.primary) + step + choices.length) % choices.length];
+    if (next[2]) pick(next[0]);
+  });
+
+  const failover = el("input", { type: "checkbox", checked: so.failover && rules.failover, disabled: !rules.failover, dataset: { field: "failover" },
+    "aria-label": "Przełączanie awaryjne", onchange: (e) => { set("failover", e.target.checked); block.classList.toggle("failover-off", !e.target.checked); } });
+  const why = !rules.icecast ? "wymaga włączonego wejścia Icecast"
+    : !rules.aes67 ? "wymaga co najmniej jednego włączonego wejścia AES67"
+      : "gdy główne źródło milczy, stacja przechodzi na drugie, a gdy się naprawi, wraca";
+
+  const block = el("div", { class: "block" + (so.failover ? "" : " failover-off"), dataset: { source: "block" } },
+    el("div", { class: "block-head" },
+      el("div", { class: "block-title" }, el("span", {}, "Główne źródło")),
+      group,
+      sid ? stateBox(`src:${sid}`) : el("span", { class: "hint" }, "nowa stacja: stan po zapisaniu")),
+    fieldError("source.primary"),
+    el("div", { class: "block-body stream-body" },
+      el("div", { class: "s6 failover-row" }, el("label", { class: "toggle" }, failover, "Przełączanie awaryjne"), el("small", {}, why),
+        fieldError("source.failover")),
+      el("label", { class: "s2 fo-field" }, "Próg ciszy",
+        rangedField(so.silence_dbfs, { rel: "source.silence_dbfs", label: "Próg ciszy w dBFS", min: LIM.silenceDbfsMin, max: LIM.silenceDbfsMax, unit: "dBFS", onvalue: (v) => set("silence_dbfs", v) }),
+        el("small", {}, "poniżej tego poziomu źródło jest ciche (−80…−20)"), fieldError("source.silence_dbfs")),
+      el("label", { class: "s2 fo-field" }, "Czas ciszy",
+        rangedField(so.silence_s, { rel: "source.silence_s", label: "Czas ciszy w sekundach", min: LIM.silenceSMin, max: LIM.silenceSMax, unit: "s", onvalue: (v) => set("silence_s", v) }),
+        el("small", {}, "tak długa cisza przełącza na drugie źródło (2–120 s)"), fieldError("source.silence_s")),
+      el("label", { class: "s2 fo-field" }, "Czas powrotu",
+        rangedField(so.return_s, { rel: "source.return_s", label: "Czas powrotu w sekundach", min: LIM.returnSMin, max: LIM.returnSMax, unit: "s", onvalue: (v) => set("return_s", v) }),
+        el("small", {}, "tak długo główne źródło musi działać, by stacja do niego wróciła (2–600 s)"), fieldError("source.return_s"))));
+  return block;
 }
 
 function codecSelect(s, k) {
@@ -894,6 +1058,9 @@ function clientIssues() {
   const fields = {};
   const why = L.keyShapeError(state.draft.processing?.license_key);
   if (why) fields["processing.license_key"] = [`Klucz licencji Stereo Tool ${why}`];
+  const ic = state.draft.icecast_input;
+  const urlWhy = ic?.enabled ? L.icecastUrlError(ic.url) : "";
+  if (urlWhy) fields["icecast_input.url"] = [`Wejście Icecast: ${urlWhy}`];
   state.draft.streams.forEach((s, k) => {
     const saved = s.id ? state.saved?.streams.find((x) => x.id === s.id) : null;
     if (s.enabled && L.needsPasswordAgain(saved, s))
@@ -1175,6 +1342,8 @@ function processingBlock() {
   const enabled = el("input", { type: "checkbox", checked: p.enabled, "aria-label": "Processing Stereo Tool włączony",
     onchange: (e) => {
       set("enabled", e.target.checked);
+      // switching processing on without a source chosen: the AES67 inputs, as processing always ran on them before 1.4
+      if (e.target.checked && !p.sources.aes67 && !p.sources.icecast) p.sources.aes67 = true;
       rerender();
       if (e.target.checked) refreshStereoTool();
     } });
@@ -1244,7 +1413,14 @@ function processingBlock() {
       : defaultSet ? "Bez klucza stacji używany jest domyślny klucz z Ustawień."
         : "Bez klucza stacji i bez domyślnego klucza (Ustawienia…) processing nie zadziała.";
 
+  // which source of the station the processing works on (Bounce Encoder 1.4)
+  const sourcesWarn = el("small", { class: "warn-text" }, L.processingSourcesWarning(p));
+  const sourceToggle = (key, text) => el("label", { class: "toggle" }, el("input", { type: "checkbox", checked: !!p.sources[key], dataset: { field: `proc_${key}` },
+    "aria-label": `Przetwarzaj ${text}`, onchange: (e) => { p.sources[key] = e.target.checked; markDirty(); sourcesWarn.textContent = L.processingSourcesWarning(p); } }), text);
   const body = el("div", { class: "block-body proc-body" },
+    el("div", { class: "s6 proc-sources", role: "group", "aria-label": "Przetwarzaj" },
+      el("span", { class: "proc-sources-label" }, "Przetwarzaj:"), sourceToggle("aes67", "wejścia AES67"), sourceToggle("icecast", "wejście Icecast"),
+      sourcesWarn, fieldError("processing.sources")),
     el("label", { class: "s3" }, "Preset", presetField, presetTools, fieldError("processing.preset")),
     el("label", { class: "s3" }, "Klucz licencji stacji", el("span", { class: "field-row" }, key, keyClear),
       el("small", {}, keyHint), fieldError("processing.license_key")));
@@ -1665,6 +1841,150 @@ $("#settings-form").addEventListener("submit", async (e) => {
   if (state.draft) renderProcessing();  // the default key hints of the editor
 });
 
+// ---------------------------------------------------------------- export and import of the configuration (Bounce Encoder 1.4)
+function updateExportWarning() {
+  const w = $("#export-warning");
+  w.textContent = $("#export-secrets").checked ? L.EXPORT_SECRETS_WARNING : "";
+  w.hidden = !$("#export-secrets").checked;
+}
+
+$("#open-export").addEventListener("click", () => {
+  $("#export-secrets").checked = false;
+  updateExportWarning();
+  exportError("");
+  $("#export-ok").disabled = false;
+  $("#dlg-export").showModal();
+});
+$("#export-secrets").addEventListener("change", updateExportWarning);
+
+function exportError(message) {
+  $("#export-error").replaceChildren(...(message ? [el("li", {}, message)] : []));
+  $("#export-error").hidden = !message;
+}
+
+$("#export-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const secrets = $("#export-secrets").checked;
+  exportError("");
+  $("#export-ok").disabled = true;
+  try {
+    const res = await fetch(`/api/config/export?secrets=${secrets ? 1 : 0}`, { credentials: "same-origin" });
+    if (res.status === 401) { showAuth(); return; }
+    if (!res.ok) {
+      let message = `Nie można pobrać pliku (HTTP ${res.status})`;
+      try { message = (await res.json()).error || message; } catch { /* not JSON */ }
+      exportError(message);
+      return;
+    }
+    const name = L.exportFileName(res.headers.get("Content-Disposition"));
+    const url = URL.createObjectURL(await res.blob());
+    const link = el("a", { href: url, download: name, hidden: true });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    $("#dlg-export").close();
+    toast(secrets ? `Pobrano „${name}” z hasłami i kluczami: chroń plik jak hasło` : `Pobrano „${name}” (bez haseł i kluczy)`, secrets ? "warn" : "ok");
+  } catch {
+    exportError("Brak połączenia z usługą: plik nie został pobrany");
+  } finally {
+    $("#export-ok").disabled = false;
+  }
+});
+
+// The import dialog: a preview of the chosen file (a dry run, nothing is saved), then the import.
+// mode: "loading" | "preview" | "failed" | "importing" | "retry" | "done"
+function showImport({ mode, intro, lines = [] }) {
+  const busy = mode === "loading" || mode === "importing";
+  state.importBusy = busy;
+  $("#import-intro").textContent = intro;
+  $("#import-lines").replaceChildren(...lines.map((l) => el("li", { class: `il ${l.kind}` },
+    el("span", { class: `dot ${l.kind === "warn" ? "warn" : l.kind === "err" ? "err" : ""}`, "aria-hidden": "true" }),
+    el("span", { class: "txt" }, l.text))));
+  $("#import-ok").hidden = mode === "done" || mode === "failed";
+  $("#import-ok").disabled = mode !== "preview" && mode !== "retry";
+  $("#import-ok").textContent = mode === "importing" ? "Importowanie…" : "Importuj";
+  $("#import-cancel").textContent = mode === "done" ? "Zamknij" : mode === "failed" ? "Zamknij" : "Anuluj";
+  $("#import-cancel").disabled = busy;
+  $("#import-cancel").classList.toggle("primary", mode === "done" || mode === "failed");
+  $("#import-cancel").classList.toggle("ghost", mode !== "done" && mode !== "failed");
+  if (!$("#dlg-import").open) $("#dlg-import").showModal();
+}
+
+const IMPORT_INTRO = "Import zastąpi całą konfigurację tego komputera. Poprzednia zostanie zapisana w kopii zapasowej obok pliku konfiguracji. Hasło do panelu zostaje bez zmian.";
+
+// A failed call as error lines: the preview shape ({ errors }) or a plain { error }. The rest of a
+// refused preview (what would change) is not shown: it will not happen.
+function importFailure(r) {
+  return L.importErrors(r.status, r.data).map((text) => ({ kind: "err", text }));
+}
+
+async function startImport(file) {
+  $("#import-file").textContent = file.name;
+  state.importText = "";
+  showImport({ mode: "loading", intro: "Sprawdzanie pliku…" });
+  if (file.size > LIM.importMaxBytes) {
+    showImport({ mode: "failed", intro: "Tego pliku nie można zaimportować.", lines: [{ kind: "err", text: "Plik jest za duży (najwyżej 1 MB): to nie wygląda na plik konfiguracji." }] });
+    return;
+  }
+  let text;
+  try {
+    text = await file.text();
+    JSON.parse(text);
+  } catch {
+    showImport({ mode: "failed", intro: "Tego pliku nie można zaimportować.", lines: [{ kind: "err", text: "To nie jest plik JSON z konfiguracją Bounce Encoder." }] });
+    return;
+  }
+  let r;
+  try {
+    r = await api("/api/config/import?dry_run=1", { method: "POST", body: text });
+  } catch (e) {
+    if (!(e instanceof AuthRequired)) showImport({ mode: "failed", intro: "Tego pliku nie można sprawdzić.", lines: [{ kind: "err", text: "Brak połączenia z usługą." }] });
+    return;
+  }
+  if (!r.ok || !r.data?.ok) {
+    showImport({ mode: "failed", intro: "Tego pliku nie można zaimportować.", lines: importFailure(r) });
+    return;
+  }
+  state.importText = text;
+  showImport({ mode: "preview", intro: IMPORT_INTRO, lines: L.importPreviewLines(r.data) });
+}
+
+$("#open-import").addEventListener("click", () => $("#import-file-input").click());
+$("#import-file-input").addEventListener("change", () => {
+  const f = $("#import-file-input").files[0];
+  $("#import-file-input").value = "";
+  if (f) startImport(f);
+});
+
+$("#import-cancel").addEventListener("click", () => { if (!state.importBusy) $("#dlg-import").close(); });
+$("#dlg-import").addEventListener("cancel", (e) => { if (state.importBusy) e.preventDefault(); });  // Escape does not interrupt a running import
+$("#dlg-import").addEventListener("close", () => { state.importText = ""; state.importBusy = false; });  // the file may hold passwords: not kept
+
+$("#import-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (state.importBusy || !state.importText) return;
+  showImport({ mode: "importing", intro: "Importowanie konfiguracji…", lines: [] });
+  let r;
+  try {
+    r = await api("/api/config/import", { method: "POST", body: state.importText });
+  } catch (err) {
+    if (!(err instanceof AuthRequired)) showImport({ mode: "retry", intro: "Import nie udał się.", lines: [{ kind: "err", text: "Brak połączenia z usługą: nie wiadomo, czy konfiguracja została zmieniona. Odśwież panel i sprawdź stacje." }] });
+    return;
+  }
+  if (!r.ok || !r.data?.ok) {
+    showImport({ mode: "retry", intro: "Import nie udał się: konfiguracja nie została zmieniona.", lines: importFailure(r) });
+    return;
+  }
+  const lines = L.importPreviewLines(r.data, { done: true });
+  if (r.data.backup) lines.unshift({ kind: "info", text: `Kopia poprzedniej konfiguracji: ${r.data.backup} (obok pliku konfiguracji na komputerze z usługą).` });
+  state.importText = "";  // applied: the file text (it may hold passwords) is not kept
+  showImport({ mode: "done", intro: "Konfiguracja została zaimportowana i zastosowana.", lines });
+  $("#dlg-settings").close();
+  toast(r.data.backup ? `Zaimportowano konfigurację; kopia poprzedniej: ${r.data.backup}` : "Zaimportowano konfigurację");
+  await loadConfig().catch(() => {});
+});
+
 // ---------------------------------------------------------------- live feed
 const PTP_LABELS = {
   locked: ["zsynchronizowany", "ok"],
@@ -1700,7 +2020,7 @@ function applyLive() {
   for (const box of $$("[data-meter]")) {
     const [kind, sid, x] = box.dataset.meter.split(":");
     const st = stations.get(sid);
-    const item = kind === "st" ? st : kind === "in" ? st?.inputs[Number(x)] : st?.streams.find((s) => s.id === x);
+    const item = kind === "st" ? st : kind === "in" ? st?.inputs[Number(x)] : kind === "ice" ? st?.icecast_input : st?.streams.find((s) => s.id === x);
     setMeter(box, item?.peak_db);
   }
   for (const box of $$("[data-state]")) {
@@ -1711,6 +2031,8 @@ function applyLive() {
       : kind === "in" ? L.inputState(st?.inputs[Number(x)], on)
         : kind === "proc" ? L.processingState(st?.processing, on)
           : kind === "a67" ? aes67State(st)
+          : kind === "src" ? L.sourceStateText(st)
+          : kind === "ice" ? L.icecastState(st?.icecast_input, on)
           : L.streamState(st?.streams.find((s) => s.id === x), on), kind === "str");
   }
   // processing: the rows of the station list, the editor's block and the library line
@@ -1737,6 +2059,19 @@ function applyLive() {
     if (kind !== "off") b.classList.add(kind === "ok" ? "on" : kind);
     b.firstChild.className = `dot ${kind === "ok" ? "on" : kind === "off" ? "" : kind}`;
     b.title = `Wyjście AES67: ${v ? L.aes67StateLabel(v) : "stacja wyłączona"}`;
+  }
+  // the source of each station in the list: the one that plays, and ZAPAS while it is the backup
+  for (const b of $$("[data-srcbadge]")) {
+    const st = stations.get(b.dataset.srcbadge);
+    const playing = st?.enabled && st.source ? st.source.playing : b.dataset.primary;
+    $(".txt", b).textContent = `Źródło: ${L.SOURCE_BADGES[playing] || playing}`;
+    b.title = st ? L.sourceStateText(st).text : "Źródło stacji";
+  }
+  for (const b of $$("[data-backup]")) {
+    const st = stations.get(b.dataset.backup);
+    const on = !!st?.enabled && !!st.source?.on_backup;
+    b.hidden = !on;
+    b.title = on ? `Stacja gra z zapasowego źródła${st.source.reason ? `: ${st.source.reason}` : ""}` : "";
   }
   if (state.procView) state.procView.update(stations.get(state.procView.id));
   if (state.aes67View) state.aes67View.update(stations.get(state.aes67View.id));
@@ -1809,6 +2144,15 @@ function renderStats() {
       el("td", {}, L.fmtNum(r.jitter_ms, 3)), stateCell(L.inputState(x, st.enabled)));
   })));
   if (!inputs.length) $("#stats-input-rows").append(el("tr", {}, el("td", { class: "l hint", colSpan: 10 }, "Brak wejść.")));
+  const ices = live.stations.map((st, i) => ({ st, i })).filter(({ st }) => st.icecast_input && st.icecast_input.state !== "off");
+  $("#stats-icecast-rows").replaceChildren(...ices.map(({ st, i }) => {
+    const ic = st.icecast_input;
+    return el("tr", {},
+      name(st, i), stateCell(L.icecastState(ic, st.enabled)), el("td", { class: "l" }, L.icecastFormat(ic) || "—"),
+      el("td", {}, L.fmtNum(ic.fill_ms)), el("td", {}, L.fmtNum(ic.ratio_ppm, 1)),
+      num(ic.reconnects, ic.reconnects > 0), num(ic.overflows, ic.overflows > 0), num(ic.underruns, ic.underruns > 0));
+  }));
+  if (!ices.length) $("#stats-icecast-rows").append(el("tr", {}, el("td", { class: "l hint", colSpan: 8 }, "Żadna stacja nie ma włączonego wejścia Icecast.")));
   $("#stats-stream-rows").replaceChildren(...live.stations.flatMap((st, i) => st.streams.map((x) => el("tr", {},
     name(st, i),
     el("td", { class: "l" }, L.codec(state.codecs, x.codec)?.lossless ? `${x.codec_label} · ${L.fmtRate(x.sample_rate)}` : `${x.codec_label} · ${x.bitrate_kbps} kb/s · ${L.fmtRate(x.sample_rate)}`),

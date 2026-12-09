@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "bam/encoder/icecast.hpp"
+#include "bam/encoder/version.hpp"
 #include "bam/platform/tcp.hpp"
 #include "bam/platform/time.hpp"
 
@@ -30,7 +31,6 @@ constexpr int kRetryResetMs = 10000;       // streaming this long starts the ret
 constexpr int kSendStallMs = 10000;        // no byte accepted by the socket: the server is dead
 constexpr int kSliceMs = 50;               // longest wait before stopping_ is checked again
 constexpr size_t kMaxResponseHead = 8192;
-constexpr const char* kUserAgent = "Bounce Encoder/1.3.0";
 
 constexpr const char* kErrNoName = "nie można znaleźć serwera ";  // + host
 constexpr const char* kErrNoAnswer = "serwer nie odpowiada";
@@ -108,7 +108,7 @@ std::string build_request(const IcecastTarget& t, bool source) {
     r += "Host: " + header_value(t.host) + ":" + std::to_string(t.port) + "\r\n";
   }
   r += "Authorization: Basic " + base64_encode(user + ":" + t.password) + "\r\n";
-  r += std::string("User-Agent: ") + kUserAgent + "\r\n";
+  r += "User-Agent: " + encoder_user_agent() + "\r\n";
   if (!t.content_type.empty()) r += "Content-Type: " + header_value(t.content_type) + "\r\n";
   r += "Ice-Name: " + header_value(t.station_name) + "\r\n";
   r += "Ice-Public: 0\r\n";
@@ -206,6 +206,8 @@ struct ConnectJob {
 }  // namespace
 
 std::vector<int> icecast_retry_schedule_ms() { return {1000, 2000, 5000, 10000}; }
+
+std::string icecast_base64(std::string_view data) { return base64_encode(data); }
 
 namespace testing {
 void set_icecast_retry_schedule_ms(std::vector<int> schedule) {

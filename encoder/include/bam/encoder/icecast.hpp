@@ -70,6 +70,10 @@ inline constexpr std::string_view kIcecastErrAuth = "złe hasło lub użytkownik
 inline constexpr std::string_view kIcecastErrForbidden = "mountpoint zajęty lub zabroniony";  // 403
 inline constexpr std::string_view kIcecastErrUnreachable = "serwer nieosiągalny";          // no connection
 
+// RFC 4648 base64 with padding: the payload of an HTTP Basic Authorization header
+// ("user:password"). Shared by the output client and the Icecast input.
+std::string icecast_base64(std::string_view data);
+
 // Waits before the 1st, 2nd, ... retry; the last value repeats (1, 2, 5, 10 s, then every 10 s).
 std::vector<int> icecast_retry_schedule_ms();
 

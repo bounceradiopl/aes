@@ -26,6 +26,7 @@
 #include "bam/encoder/http_server.hpp"
 #include "bam/encoder/icecast.hpp"  // testing::base64
 #include "bam/encoder/paths.hpp"
+#include "bam/encoder/version.hpp"
 #include "bam/http/guard.hpp"
 #include "bam/log.hpp"
 #include "bam/platform/process.hpp"
@@ -136,6 +137,13 @@ struct Fixture {
     engine.stop();
     std::remove(config_path.c_str());
     std::remove((config_path + ".tmp").c_str());
+    // backups of an import: "<config>.bak-<date>-<time>" next to it
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path path(config_path);
+    const fs::path dir = path.parent_path().empty() ? fs::path(".") : path.parent_path();
+    for (const auto& e : fs::directory_iterator(dir, ec))
+      if (e.path().filename().string().rfind(path.filename().string() + ".bak-", 0) == 0) fs::remove(e.path(), ec);
   }
   void take_cookie(const httplib::Result& r) {
     REQUIRE(r);
@@ -172,7 +180,7 @@ TEST_CASE("encoder HTTP: login, sessions and 401 without a session") {
   const json h = json::parse(health->body);
   CHECK(h["service"] == "ok");
   CHECK(h["product"] == "Bounce Encoder");
-  CHECK(h["version"] == "1.3.0");
+  CHECK(h["version"] == "1.4.0");
 
   const json state = json::parse(f.client->Get("/api/auth-state")->body);
   CHECK(state["password_set"] == false);
@@ -582,7 +590,7 @@ TEST_CASE("encoder HTTP: status of stations, inputs, streams and PTP") {
       },
       10000));
   CHECK(s["running"] == true);
-  CHECK(s["version"] == "1.3.0");
+  CHECK(s["version"] == "1.4.0");
   CHECK(s["ptp"]["enabled"] == false);
   CHECK(s["ptp"]["state"] == "disabled");
   CHECK(s["ptp"]["free_run"] == true);
@@ -2815,5 +2823,670 @@ TEST_CASE("encoder HTTP: a meter feed ends when the server stops") {
   feed.close();
 }
 
+// ---- Bounce Encoder 1.4: Icecast input and station source in the API, configuration export and import ----
+
+namespace {
+
+// A station with an Icecast input (nothing listens on 127.0.0.1:1; the input is the main source with
+// failover when it is enabled, else the AES67 inputs are).
+json icecast_station_json(const std::string& name, bool input_enabled, const std::string& input_password,
+                          const std::string& stream_password = "haslo-strumienia", const std::string& mount = "/radio.mp3") {
+  json st = station_json(name, true, stream_password, mount);
+  st["icecast_input"] = {{"enabled", input_enabled},
+                         {"url", "http://127.0.0.1:1/zrodlo.mp3"},
+                         {"user", "uzytkownik-wejscia"},
+                         {"password", input_password},
+                         {"gain_db", 3.0},
+                         {"delay_s", 0.5},
+                         {"meter", true}};
+  // the main source "icecast" and failover need the input switched on
+  st["source"] = {{"primary", input_enabled ? "icecast" : "aes67"},
+                  {"failover", input_enabled},
+                  {"silence_dbfs", -40},
+                  {"silence_s", 5},
+                  {"return_s", 20}};
+  st["processing"] = {{"enabled", false}, {"sources", {{"aes67", true}, {"icecast", true}}}};
+  return st;
+}
+
+// every secret of icecast_station_json / station_json as a plain string, for "never in this text" checks
+const char* const kSecrets[] = {"haslo-strumienia", "haslo-wejscia", "klucz-stereo-tool", "domyslny-klucz"};
+
+void check_no_secrets(const std::string& text, const std::string& where) {
+  for (const char* secret : kSecrets) CHECK_MESSAGE(text.find(secret) == std::string::npos, where << " contains " << secret);
+}
+
+}  // namespace
+
+TEST_CASE("encoder HTTP: status carries the station source and the Icecast input, without credentials") {
+  Fixture f;
+  f.setup_and_login();
+  auto r = f.post("/api/stations", icecast_station_json("Radio Źródło", true, "haslo-wejscia"));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+
+  json st;
+  REQUIRE(wait_for(
+      [&] {
+        const json s = f.get("/api/status");
+        if (s["stations"].size() != 1 || s["stations"][0]["running"] != true) return false;
+        st = s["stations"][0];
+        return st["icecast_input"]["state"] == "error";  // nothing listens on 127.0.0.1:1
+      },
+      10000));
+
+  // the main source is Icecast and plays; failover has not switched (nothing else is ok either)
+  const json src = st["source"];
+  CHECK(src["primary"] == "icecast");
+  CHECK(src["playing"] == "icecast");
+  CHECK(src["on_backup"] == false);
+  CHECK(src["reason"] == "");
+
+  const json in = st["icecast_input"];
+  for (const char* k : {"state", "error", "retry_in_s", "codec", "sample_rate", "channels", "bitrate_kbps", "fill_ms", "ratio_ppm", "overflows",
+                        "underruns", "reconnects", "peak_db"})
+    CHECK_MESSAGE(in.contains(k), k);
+  CHECK(in["state"] == "error");
+  CHECK_FALSE(in["error"].get<std::string>().empty());  // the error and the countdown are separate fields
+  CHECK(in["retry_in_s"].is_number_integer());
+  CHECK(in["peak_db"].is_array());
+  CHECK(in["peak_db"].size() == 2);
+
+  // no address, user or password anywhere in the status
+  const std::string text = f.client->Get("/api/status", f.auth)->body;
+  check_no_secrets(text, "/api/status");
+  CHECK(text.find("uzytkownik-wejscia") == std::string::npos);
+  CHECK(text.find("zrodlo.mp3") == std::string::npos);
+
+  // a station without the input: state off, AES67 plays
+  r = f.post("/api/stations", station_json("Bez wejścia", true, "x", "/drugi.mp3"));
+  REQUIRE(r->status == 200);
+  const std::string id2 = json::parse(r->body)["id"];
+  json other;
+  REQUIRE(wait_for(
+      [&] {
+        const json all = f.get("/api/status");
+        for (const json& s : all["stations"])
+          if (s["id"] == id2) {
+            other = s;
+            return true;
+          }
+        return false;
+      },
+      10000));
+  CHECK(other["icecast_input"]["state"] == "off");
+  CHECK(other["source"]["primary"] == "aes67");
+  CHECK(other["source"]["playing"] == "aes67");
+}
+
+TEST_CASE("encoder HTTP: the Icecast input password stays on the server; a station update without the blocks keeps them") {
+  Fixture f;
+  f.setup_and_login();
+  auto r = f.post("/api/stations", icecast_station_json("Radio", true, "haslo-wejscia"));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const std::string id = json::parse(r->body)["id"];
+  CHECK(f.file()["stations"][0]["icecast_input"]["password"] == "haslo-wejscia");
+
+  // the API form: empty password, password_set
+  const std::string api = f.client->Get("/api/config", f.auth)->body;
+  check_no_secrets(api, "GET /api/config");
+  const json ic = json::parse(api)["stations"][0]["icecast_input"];
+  CHECK(ic["password"] == "");
+  CHECK(ic["password_set"] == true);
+  check_no_secrets(r->body, "POST /api/stations answer");
+
+  // a station object without "source", "icecast_input" and "processing": the stored blocks stay
+  r = f.put("/api/stations/" + id, station_json("Radio nowa nazwa", true, "haslo-strumienia"));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json st = f.file()["stations"][0];
+  CHECK(st["name"] == "Radio nowa nazwa");
+  CHECK(st["icecast_input"]["password"] == "haslo-wejscia");
+  CHECK(st["icecast_input"]["url"] == "http://127.0.0.1:1/zrodlo.mp3");
+  CHECK(st["icecast_input"]["gain_db"] == 3.0);
+  CHECK(st["source"]["primary"] == "icecast");
+  CHECK(st["source"]["return_s"] == 20);
+  CHECK(st["processing"]["sources"]["icecast"] == true);
+
+  // a partial block changes only its keys and keeps the password (same server)
+  json body = station_json("Radio nowa nazwa", true, "haslo-strumienia");
+  body["icecast_input"] = {{"gain_db", -2.0}};
+  body["source"] = {{"failover", false}};
+  r = f.put("/api/stations/" + id, body);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  st = f.file()["stations"][0];
+  CHECK(st["icecast_input"]["enabled"] == true);
+  CHECK(st["icecast_input"]["gain_db"] == -2.0);
+  CHECK(st["icecast_input"]["password"] == "haslo-wejscia");
+  CHECK(st["icecast_input"]["user"] == "uzytkownik-wejscia");
+  CHECK(st["source"]["failover"] == false);
+  CHECK(st["source"]["primary"] == "icecast");
+
+  // the same through PUT /api/config with the password left empty by the panel
+  json cfg = f.get("/api/config");
+  cfg["stations"][0]["icecast_input"]["gain_db"] = 6.0;
+  r = f.put("/api/config", {{"stations", cfg["stations"]}});
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["stations"][0]["icecast_input"]["password"] == "haslo-wejscia");
+  CHECK(f.file()["stations"][0]["icecast_input"]["gain_db"] == 6.0);
+
+  // another server: the password is not carried over
+  cfg = f.get("/api/config");
+  cfg["stations"][0]["icecast_input"]["url"] = "http://localhost:1/inne.mp3";
+  r = f.put("/api/config", {{"stations", cfg["stations"]}});
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["stations"][0]["icecast_input"]["password"] == "");
+}
+
+TEST_CASE("encoder HTTP: the config routes need a session") {
+  Fixture f;
+  f.setup_and_login();
+  CHECK(f.client->Get("/api/config/export")->status == 401);
+  CHECK(f.client->Get("/api/config/export?secrets=1")->status == 401);
+  CHECK(f.client->Post("/api/config/import", "{}", "application/json")->status == 401);
+  CHECK(f.client->Post("/api/config/import?dry_run=1", "{}", "application/json")->status == 401);
+  CHECK(f.client->Get("/api/config/export", f.auth)->status == 200);
+}
+
+TEST_CASE("encoder HTTP: export without and with secrets") {
+  Fixture f;
+  f.setup_and_login();
+  json st = icecast_station_json("Radio Źródło", false, "haslo-wejscia");
+  st["processing"]["license_key"] = "<klucz-stereo-tool>";
+  REQUIRE(f.post("/api/stations", st)->status == 200);
+  REQUIRE(f.put("/api/config", {{"stereotool_default_key", "<domyslny-klucz>"}})->status == 200);
+  const std::string hash = f.file()["password_hash"];
+  REQUIRE(!hash.empty());
+
+  auto lean = f.client->Get("/api/config/export?secrets=0", f.auth);
+  REQUIRE(lean);
+  REQUIRE(lean->status == 200);
+  CHECK(lean->get_header_value("Cache-Control") == "no-store");
+  CHECK(lean->get_header_value("Content-Type").find("application/json") == 0);
+  const std::string disposition = lean->get_header_value("Content-Disposition");
+  CHECK(std::regex_match(disposition, std::regex(R"(attachment; filename="bounce-encoder-[A-Za-z0-9 ._-]+-\d{4}-\d{2}-\d{2}\.json")")));
+  for (unsigned char c : disposition) CHECK(c < 0x80);
+
+  const json l = json::parse(lean->body);
+  CHECK(l["export"]["version"] == be::kEncoderVersion);
+  CHECK(l["export"]["computer"] == bp::computer_name());
+  CHECK(l["export"]["secrets"] == false);
+  CHECK(std::regex_match(l["export"]["date"].get<std::string>(), std::regex(R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)")));
+  CHECK_FALSE(l.contains("password_hash"));
+  CHECK_FALSE(l.contains("next_station_number"));
+  check_no_secrets(lean->body, "export without secrets");
+  CHECK(lean->body.find(hash) == std::string::npos);
+  CHECK(l["stations"][0]["streams"][0]["password"] == "");
+  CHECK(l["stations"][0]["icecast_input"]["password"] == "");
+  CHECK(l["stations"][0]["processing"]["license_key"] == "");
+  CHECK(l["stereotool_default_key"] == "");
+  CHECK(l["stations"][0]["icecast_input"]["url"] == "http://127.0.0.1:1/zrodlo.mp3");  // all else is there
+
+  // no parameter = no secrets
+  CHECK(f.client->Get("/api/config/export", f.auth)->body.find("haslo-strumienia") == std::string::npos);
+
+  auto full = f.client->Get("/api/config/export?secrets=1", f.auth);
+  REQUIRE(full);
+  REQUIRE(full->status == 200);
+  const json s = json::parse(full->body);
+  CHECK(s["export"]["secrets"] == true);
+  CHECK_FALSE(s.contains("password_hash"));
+  CHECK_FALSE(s.contains("next_station_number"));
+  CHECK(full->body.find(hash) == std::string::npos);
+  CHECK(s["stations"][0]["streams"][0]["password"] == "haslo-strumienia");
+  CHECK(s["stations"][0]["icecast_input"]["password"] == "haslo-wejscia");
+  CHECK(s["stations"][0]["processing"]["license_key"] == "<klucz-stereo-tool>");
+  CHECK(s["stereotool_default_key"] == "<domyslny-klucz>");
+
+  CHECK(f.client->Get("/api/config/export?secrets=2", f.auth)->status == 400);
+}
+
+TEST_CASE("encoder HTTP: an export without secrets drops the query of the Icecast input address") {
+  Fixture f;
+  f.setup_and_login();
+  json st = icecast_station_json("Radio Token", false, "haslo-wejscia");
+  st["icecast_input"]["url"] = "http://127.0.0.1:1/zrodlo.mp3?token=tajny-token&x=1";
+  REQUIRE(f.post("/api/stations", st)->status == 200);
+  const json lean = json::parse(f.client->Get("/api/config/export?secrets=0", f.auth)->body);
+  CHECK(lean["stations"][0]["icecast_input"]["url"] == "http://127.0.0.1:1/zrodlo.mp3");
+  CHECK(f.client->Get("/api/config/export", f.auth)->body.find("tajny-token") == std::string::npos);
+  // with secrets the address is exported as it is stored
+  const json full = json::parse(f.client->Get("/api/config/export?secrets=1", f.auth)->body);
+  CHECK(full["stations"][0]["icecast_input"]["url"] == "http://127.0.0.1:1/zrodlo.mp3?token=tajny-token&x=1");
+  // the station on the encoder keeps its query
+  CHECK(f.file()["stations"][0]["icecast_input"]["url"] == "http://127.0.0.1:1/zrodlo.mp3?token=tajny-token&x=1");
+}
+
+TEST_CASE("encoder HTTP: an export imported on a fresh encoder gives the same stations") {
+  json exported;
+  {
+    Fixture a;
+    a.setup_and_login();
+    REQUIRE(a.post("/api/stations", icecast_station_json("Radio Jeden", false, "haslo-wejscia"))->status == 200);
+    REQUIRE(a.post("/api/stations", station_json("Radio Dwa", false, "haslo-strumienia", "/dwa.mp3"))->status == 200);
+    exported = json::parse(a.client->Get("/api/config/export?secrets=1", a.auth)->body);
+  }
+  Fixture b;
+  b.setup_and_login();
+  const std::string hash_before = b.file()["password_hash"];
+
+  auto dry = b.client->Post("/api/config/import?dry_run=1", b.auth, exported.dump(), "application/json");
+  REQUIRE(dry);
+  REQUIRE_MESSAGE(dry->status == 200, dry->body);
+  json p = json::parse(dry->body);
+  CHECK(p["ok"] == true);
+  CHECK(p["errors"].empty());
+  CHECK(p["stations"]["added"] == json::array({"Radio Jeden", "Radio Dwa"}));
+  CHECK(p["stations"]["changed"].empty());
+  CHECK(p["stations"]["removed"].empty());
+  CHECK(p["streams_disabled"].empty());
+  CHECK(b.file()["stations"].empty());  // a dry run writes nothing
+  CHECK(b.get("/api/config")["stations"].empty());
+
+  auto done = b.client->Post("/api/config/import", b.auth, exported.dump(), "application/json");
+  REQUIRE(done);
+  REQUIRE_MESSAGE(done->status == 200, done->body);
+  p = json::parse(done->body);
+  CHECK(p["ok"] == true);
+  CHECK(p["stations"]["added"].size() == 2);
+  CHECK(p.contains("backup"));
+
+  const json now = b.file();
+  REQUIRE(now["stations"].size() == 2);
+  for (size_t i = 0; i < 2; ++i) {
+    json want = exported["stations"][i];
+    json got = now["stations"][i];
+    CHECK(got == want);
+  }
+  CHECK(now["password_hash"] == hash_before);
+  // the import went to the engine, too
+  CHECK(b.get("/api/config")["stations"].size() == 2);
+  CHECK(b.engine.config().stations.size() == 2);
+  // the panel password is unchanged: the old password still logs in
+  CHECK(b.client->Post("/api/login", json{{"password", kPassword}}.dump(), "application/json")->status == 200);
+
+  // a second import of the same file changes nothing
+  done = b.client->Post("/api/config/import?dry_run=1", b.auth, exported.dump(), "application/json");
+  REQUIRE(done);
+  p = json::parse(done->body);
+  CHECK(p["stations"]["added"].empty());
+  CHECK(p["stations"]["changed"].empty());
+  CHECK(p["stations"]["removed"].empty());
+}
+
+TEST_CASE("encoder HTTP: import preview lists added, changed and removed stations and the settings it changes") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", station_json("Zostaje", false, "p1", "/a.mp3"))->status == 200);
+  REQUIRE(f.post("/api/stations", station_json("Zmieniona", false, "p2", "/b.mp3"))->status == 200);
+  REQUIRE(f.post("/api/stations", station_json("Znika", false, "p3", "/c.mp3"))->status == 200);
+  json file = json::parse(f.client->Get("/api/config/export?secrets=1", f.auth)->body);
+  file["stations"].erase(2);
+  file["stations"][1]["name"] = "Zmieniona nazwa";
+  file["stations"].push_back(station_json("Nowa", false, "p4", "/d.mp3"));
+  file["http_port"] = 8123;
+  file["ptp_domain"] = 5;
+
+  auto r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const json p = json::parse(r->body);
+  CHECK(p["ok"] == true);
+  CHECK(p["stations"]["added"] == json::array({"Nowa"}));
+  CHECK(p["stations"]["changed"] == json::array({"Zmieniona nazwa"}));
+  CHECK(p["stations"]["removed"] == json::array({"Znika"}));
+  CHECK(p["settings_changed"] == json::array({"ptp_domain", "http_port"}));
+  CHECK(f.engine.config().stations.size() == 3);
+}
+
+TEST_CASE("encoder HTTP: a dry run writes nothing; a real import keeps a backup with the old content") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", station_json("Stara", false, "haslo-strumienia"))->status == 200);
+  const std::string before = read_file(f.config_path);
+  json file = json::parse(f.client->Get("/api/config/export?secrets=1", f.auth)->body);
+  file["stations"][0]["name"] = "Nowa nazwa";
+
+  auto dry = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(dry);
+  CHECK(dry->status == 200);
+  CHECK(read_file(f.config_path) == before);
+  CHECK_FALSE(json::parse(dry->body).contains("backup"));
+  CHECK(f.engine.config().stations[0].name == "Stara");
+
+  auto real = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(real);
+  REQUIRE_MESSAGE(real->status == 200, real->body);
+  const std::string backup = json::parse(real->body)["backup"];
+  CHECK(std::regex_match(backup, std::regex(R"(.+\.json\.bak-\d{8}-\d{6}(-\d+)?)")));
+  const std::filesystem::path dir = std::filesystem::path(f.config_path).parent_path().empty() ? std::filesystem::path(".") : std::filesystem::path(f.config_path).parent_path();
+  const std::string backup_path = (dir / backup).string();
+  CHECK(read_file(backup_path) == before);
+  CHECK(read_file(f.config_path) != before);
+  CHECK(f.file()["stations"][0]["name"] == "Nowa nazwa");
+  CHECK(f.engine.config().stations[0].name == "Nowa nazwa");
+
+  // a second import in the same second does not overwrite the first backup
+  auto again = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(again);
+  const std::string backup2 = json::parse(again->body)["backup"];
+  CHECK(backup2 != backup);
+  CHECK(read_file(backup_path) == before);
+  std::remove(backup_path.c_str());
+  std::remove((dir / backup2).string().c_str());
+}
+
+TEST_CASE("encoder HTTP: a file from 1.2 (no source, no Icecast input) imports with the defaults") {
+  Fixture f;
+  f.setup_and_login();
+  json file = {{"version", 1},
+               {"http_port", 8070},
+               {"stations", json::array({station_json("Stara stacja", false, "haslo-strumienia")})}};
+  file["stations"][0]["processing"] = {{"enabled", false}, {"preset", ""}, {"license_key", ""}};
+  auto r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const json st = f.file()["stations"][0];
+  CHECK(st["source"]["primary"] == "aes67");
+  CHECK(st["source"]["failover"] == false);
+  CHECK(st["source"]["silence_dbfs"] == -50);
+  CHECK(st["source"]["silence_s"] == 10);
+  CHECK(st["source"]["return_s"] == 10);
+  CHECK(st["icecast_input"]["enabled"] == false);
+  CHECK(st["icecast_input"]["url"] == "");
+  CHECK(st["processing"]["sources"]["aes67"] == false);
+  CHECK(st["processing"]["sources"]["icecast"] == false);
+  CHECK(st["streams"][0]["password"] == "haslo-strumienia");
+}
+
+TEST_CASE("encoder HTTP: an invalid import file gives errors and changes nothing") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", station_json("Stara", false, "haslo-strumienia"))->status == 200);
+  const std::string before = read_file(f.config_path);
+  const std::filesystem::path dir = std::filesystem::path(f.config_path).parent_path().empty() ? std::filesystem::path(".") : std::filesystem::path(f.config_path).parent_path();
+
+  auto count_backups = [&] {
+    int n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir))
+      if (e.path().filename().string().rfind(std::filesystem::path(f.config_path).filename().string() + ".bak-", 0) == 0) ++n;
+    return n;
+  };
+  const int backups = count_backups();
+
+  json bad = json::parse(f.client->Get("/api/config/export?secrets=1", f.auth)->body);
+  bad["stations"][0]["icecast_input"] = {{"enabled", true}, {"url", "https://127.0.0.1:1/x.mp3"}};  // HTTPS is not supported
+  for (const char* path : {"/api/config/import?dry_run=1", "/api/config/import"}) {
+    auto r = f.client->Post(path, f.auth, bad.dump(), "application/json");
+    REQUIRE_MESSAGE(r, path);
+    CHECK_MESSAGE(r->status == 400, path << ": " << r->body);
+    const json p = json::parse(r->body);
+    CHECK(p["ok"] == false);
+    REQUIRE(p["errors"].size() >= 1);
+    CHECK(p["errors"][0]["field"].get<std::string>().find("icecast_input") != std::string::npos);
+    CHECK(p["errors"][0]["message"].get<std::string>().find("HTTPS") != std::string::npos);
+    CHECK_FALSE(p.contains("backup"));
+  }
+  // a file that is not a configuration
+  for (const std::string& text : {std::string("{\"version\": 1, \"stations\": 5}"), std::string("{\"version\": 99}"), std::string("[1,2]"), std::string("to nie json")}) {
+    auto r = f.client->Post("/api/config/import", f.auth, text, "application/json");
+    REQUIRE(r);
+    CHECK_MESSAGE(r->status == 400, text << " -> " << r->body);
+    const json answer = json::parse(r->body);
+    CHECK((answer.contains("error") || answer.contains("errors")));
+  }
+  auto r = f.client->Post("/api/config/import?dry_run=yes", f.auth, "{}", "application/json");
+  REQUIRE(r);
+  CHECK(r->status == 400);  // a typo never turns a dry run into a real import
+
+  CHECK(read_file(f.config_path) == before);
+  CHECK(f.engine.config().stations.size() == 1);
+  CHECK(count_backups() == backups);
+}
+
+TEST_CASE("encoder HTTP: an import without stream passwords disables those streams; matching ones keep the stored password") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", station_json("Znana", true, "stare-haslo", "/znana.mp3"))->status == 200);
+  const std::string known_id = f.file()["stations"][0]["id"];
+
+  json file = json::parse(f.client->Get("/api/config/export?secrets=0", f.auth)->body);
+  // station 1 matches by id, stream id and server: its password comes back
+  CHECK(file["stations"][0]["streams"][0]["password"] == "");
+  // a second station of the file is new: its enabled stream has no password anywhere
+  file["stations"].push_back(station_json("Nowa bez hasła", true, "", "/nowa.mp3"));
+
+  auto dry = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(dry);
+  REQUIRE_MESSAGE(dry->status == 200, dry->body);
+  json p = json::parse(dry->body);
+  CHECK(p["ok"] == true);
+  REQUIRE(p["streams_disabled"].size() == 1);
+  CHECK(p["streams_disabled"][0]["station"] == "Nowa bez hasła");
+  CHECK(p["streams_disabled"][0]["mount"] == "/nowa.mp3");
+  CHECK(p["stations"]["added"] == json::array({"Nowa bez hasła"}));
+  CHECK(p["stations"]["changed"].empty());
+
+  auto real = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(real);
+  REQUIRE_MESSAGE(real->status == 200, real->body);
+  const json now = f.file();
+  CHECK(now["stations"][0]["id"] == known_id);
+  CHECK(now["stations"][0]["streams"][0]["password"] == "stare-haslo");
+  CHECK(now["stations"][0]["streams"][0]["enabled"] == true);
+  CHECK(now["stations"][1]["streams"][0]["enabled"] == false);
+  CHECK(now["stations"][1]["streams"][0]["password"] == "");
+
+  // a stream that moved to another server does not get the stored password
+  file["stations"][0]["streams"][0]["host"] = "127.0.0.2";
+  p = json::parse(f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json")->body);
+  CHECK(p["ok"] == true);
+  CHECK(p["streams_disabled"].size() == 2);
+}
+
+TEST_CASE("encoder HTTP: an import keeps the Icecast input password of the same server and processing without a key goes off") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", icecast_station_json("Radio", false, "haslo-wejscia"))->status == 200);
+  json file = json::parse(f.client->Get("/api/config/export?secrets=0", f.auth)->body);
+  CHECK(file["stations"][0]["icecast_input"]["password"] == "");
+  file["stations"][0]["processing"] = {{"enabled", true}, {"sources", {{"aes67", true}, {"icecast", false}}}, {"preset", "FM.sts"}, {"license_key", ""}};
+
+  auto r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const json p = json::parse(r->body);
+  REQUIRE(p["warnings"].size() == 1);
+  CHECK(p["warnings"][0]["field"] == "stations[0].processing.enabled");
+  const json st = f.file()["stations"][0];
+  CHECK(st["icecast_input"]["password"] == "haslo-wejscia");
+  CHECK(st["processing"]["enabled"] == false);
+  CHECK(st["processing"]["preset"] == "FM.sts");
+}
+
+TEST_CASE("encoder HTTP: an import judges the licence key after the trim") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", icecast_station_json("Radio", false, "haslo-wejscia"))->status == 200);
+  json file = json::parse(f.client->Get("/api/config/export?secrets=0", f.auth)->body);
+  // a key of blanks is no key: the processing comes in off instead of the whole import being refused
+  file["stations"][0]["processing"] = {{"enabled", true}, {"sources", {{"aes67", true}, {"icecast", false}}}, {"preset", "FM.sts"}, {"license_key", "   "}};
+  auto r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json p = json::parse(r->body);
+  REQUIRE(p["warnings"].size() == 1);
+  CHECK(p["warnings"][0]["field"] == "stations[0].processing.enabled");
+  CHECK(f.file()["stations"][0]["processing"]["enabled"] == false);
+
+  // the same with no source selected: the configuration still needs its key (validate_config), so it comes in off too
+  file["stations"][0]["processing"] = {{"enabled", true}, {"sources", {{"aes67", false}, {"icecast", false}}}, {"preset", "FM.sts"}, {"license_key", ""}};
+  r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  p = json::parse(r->body);
+  CHECK(p["warnings"].size() == 1);
+  CHECK(f.file()["stations"][0]["processing"]["enabled"] == false);
+}
+
+TEST_CASE("encoder HTTP: an import never changes the panel password, whatever the file says") {
+  Fixture f;
+  f.setup_and_login();
+  const std::string hash = f.file()["password_hash"];
+  json file = {{"version", 1},
+               {"password_hash", bam::make_password_hash("wlasnehaslo99")},
+               {"next_station_number", 9999},
+               {"export", {{"version", "1.4.0"}, {"computer", "INNY"}}},
+               {"stations", json::array()}};
+  auto r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["password_hash"] == hash);
+  CHECK(f.file()["next_station_number"] == 1);
+  CHECK(f.client->Post("/api/login", json{{"password", kPassword}}.dump(), "application/json")->status == 200);
+  CHECK(f.client->Post("/api/login", json{{"password", "wlasnehaslo99"}}.dump(), "application/json")->status == 401);
+}
+
+TEST_CASE("encoder HTTP: an import body over 1 MB is refused; import errors name no password") {
+  Fixture f;
+  f.setup_and_login();
+  const uint16_t port = f.server->port();
+  // refused on its headers, with or without a session, before the body is read
+  for (const std::string& cookie : {f.cookie(), std::string()})
+    for (const char* path : {"/api/config/import", "/api/config/import?dry_run=1"}) {
+      CAPTURE(path);
+      CHECK(status_or_reset(raw_status(port, head_with_length("POST", path, "application/json", 2'000'000, cookie)), 413));
+    }
+  CHECK(f.engine.config().stations.empty());
+
+  // a rejected file never echoes a password back
+  json bad = {{"version", 1}, {"stations", json::array({icecast_station_json("Radio", true, "haslo-wejscia")})}};
+  bad["stations"][0]["icecast_input"]["url"] = "https://127.0.0.1/x.mp3";
+  auto r = f.client->Post("/api/config/import", f.auth, bad.dump(), "application/json");
+  REQUIRE(r);
+  CHECK(r->status == 400);
+  check_no_secrets(r->body, "import errors");
+}
+
+TEST_CASE("encoder HTTP: a preset that is not uploaded blocks processing only when a source is selected") {
+  Fixture f;
+  f.setup_and_login();
+  json st = station_json("Radio", true, "haslo-strumienia");
+  st["processing"] = {{"enabled", true}, {"preset", "Brak.sts"}, {"license_key", "<klucz-stereo-tool>"}, {"sources", {{"aes67", false}, {"icecast", false}}}};
+  auto r = f.post("/api/stations", st);
+  REQUIRE_MESSAGE(r->status == 200, r->body);  // processing is configured but runs on no source: no preset needed yet
+  const std::string id = json::parse(r->body)["id"];
+  CHECK(f.get("/api/stereotool")["stations"][0]["processing_runs"] == false);
+
+  st["processing"]["sources"]["aes67"] = true;
+  r = f.put("/api/stations/" + id, st);
+  CHECK(r->status == 400);
+  CHECK(json::parse(r->body)["issues"][0]["field"] == "stations[0].processing.preset");
+}
+
+TEST_CASE("encoder HTTP: a preset missing on this computer comes in with processing switched off (import), PUT still refuses it") {
+  Fixture f;  // no presets folder: nothing is uploaded
+  f.setup_and_login();
+  json st = station_json("Radio", true, "haslo-strumienia");
+  st["processing"] = {{"enabled", true}, {"preset", "Brak.sts"}, {"license_key", "<klucz-stereo-tool>"}, {"sources", {{"aes67", true}, {"icecast", false}}}};
+  CHECK(f.post("/api/stations", st)->status == 400);  // PUT/POST: refused as before
+  const json file = {{"version", 1}, {"stations", json::array({st})}};
+
+  const std::string expected = "Stacja „Radio”: brak presetu „Brak.sts” na tym komputerze — wgraj go i włącz processing";
+  for (const char* path : {"/api/config/import?dry_run=1", "/api/config/import"}) {
+    auto r = f.client->Post(path, f.auth, file.dump(), "application/json");
+    REQUIRE_MESSAGE(r, path);
+    REQUIRE_MESSAGE(r->status == 200, path << ": " << r->body);
+    const json p = json::parse(r->body);
+    CHECK(p["ok"] == true);
+    CHECK(p["errors"].empty());
+    REQUIRE_MESSAGE(p["warnings"].size() == 1, path);
+    CHECK(p["warnings"][0]["message"] == expected);
+    CHECK(p["warnings"][0]["field"] == "stations[0].processing.preset");
+  }
+  const json stored = f.file()["stations"][0]["processing"];
+  CHECK(stored["enabled"] == false);
+  CHECK(stored["preset"] == "Brak.sts");
+  CHECK(stored["license_key"] == "<klucz-stereo-tool>");
+  CHECK(stored["sources"]["aes67"] == true);
+}
+
+TEST_CASE("encoder HTTP: a file that is not a configuration is refused") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stations", station_json("Stara", false, "haslo-strumienia"))->status == 200);
+  const std::string before = read_file(f.config_path);
+  for (const char* text : {"{}", "{\"foo\":1}", "{\"version\":1}", "{\"stations\":\"x\"}", "{\"stations\":{}}"}) {
+    for (const char* path : {"/api/config/import?dry_run=1", "/api/config/import"}) {
+      auto r = f.client->Post(path, f.auth, text, "application/json");
+      REQUIRE_MESSAGE(r, text);
+      CHECK_MESSAGE(r->status == 400, path << " " << text << ": " << r->body);
+      const json p = json::parse(r->body);
+      CHECK(p["ok"] == false);
+      REQUIRE(p["errors"].size() == 1);
+      CHECK(p["errors"][0]["message"].get<std::string>().find("to nie jest plik konfiguracji") == 0);
+    }
+  }
+  CHECK(read_file(f.config_path) == before);
+  CHECK(f.engine.config().stations.size() == 1);
+}
+
+TEST_CASE("encoder HTTP: import lists a disabled stream by the station name, or its id when it has no name; warns about an Icecast user without password") {
+  Fixture f;
+  f.setup_and_login();
+  json named = station_json("Nazwana", true, "", "/a.mp3");
+  json unnamed = station_json("", true, "", "/b.mp3");
+  unnamed["inputs"][0]["sdp"] = loopback_sdp("Wejscie", "239.69.230.2", 15231);
+  json ic = station_json("Z wejściem", true, "haslo", "/c.mp3");
+  ic["inputs"][0]["sdp"] = loopback_sdp("Wejscie", "239.69.230.3", 15232);
+  ic["icecast_input"] = {{"enabled", true}, {"url", "http://127.0.0.1:1/x.mp3"}, {"user", "uzytkownik"}, {"password", ""}};
+  const json file = {{"version", 1}, {"stations", json::array({named, unnamed, ic})}};
+
+  auto r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const json p = json::parse(r->body);
+  CHECK(p["ok"] == true);
+  REQUIRE(p["streams_disabled"].size() == 2);
+  CHECK(p["streams_disabled"][0]["station"] == "Nazwana");
+  const std::string label = p["streams_disabled"][1]["station"];
+  CHECK_FALSE(label.empty());
+  CHECK(std::regex_match(label, std::regex("s[0-9]+")));
+  CHECK(p["stations"]["added"][1] == label);  // the same label in every list
+  REQUIRE(p["warnings"].size() == 1);
+  CHECK(p["warnings"][0]["field"] == "stations[2].icecast_input.password");
+  CHECK(p["warnings"][0]["message"] == "Stacja „Z wejściem”: wejście Icecast ma użytkownika, ale nie ma hasła — wpisz je po imporcie");
+
+  r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");  // still succeeds
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  CHECK(f.file()["stations"][2]["icecast_input"]["enabled"] == true);
+}
+
+TEST_CASE("encoder HTTP: an import with no configuration file path writes no backup anywhere") {
+  be::EncoderEngine engine(http_engine_options(""));
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  cfg.http_bind = kLoopback;
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  be::EncoderHttpServer server(engine, "");
+  REQUIRE_MESSAGE(server.start(kLoopback, 0, &err), err);
+  httplib::Client client(kLoopback, server.port());
+  client.set_read_timeout(10, 0);
+  auto setup = client.Post("/api/setup", json{{"password", kPassword}}.dump(), "application/json");
+  REQUIRE(setup);
+  REQUIRE(setup->status == 200);
+  const std::string cookie = setup->get_header_value("Set-Cookie");
+  const httplib::Headers auth{{"Cookie", cookie.substr(0, cookie.find(';'))}};
+
+  const json file = {{"version", 1}, {"stations", json::array({station_json("Radio", false, "haslo-strumienia")})}};
+  auto r = client.Post("/api/config/import", auth, file.dump(), "application/json");
+  REQUIRE(r);
+  CHECK_MESSAGE(r->status == 200, r->body);
+  CHECK(json::parse(r->body)["backup"] == "");
+  for (const auto& e : std::filesystem::directory_iterator("."))
+    CHECK_MESSAGE(e.path().filename().string().rfind(".bak-", 0) != 0, e.path().string());
+  server.stop();
+  engine.stop();
+}
 
 #endif  // BAM_WITH_CODECS

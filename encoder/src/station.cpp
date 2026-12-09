@@ -5,6 +5,8 @@
 // allocates, and never releases what it lets go of: replaced plans and inputs go to a graveyard
 // emptied by the API thread.
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 
 #include "aes67_output.hpp"
 #include "bam/platform/time.hpp"
@@ -18,14 +20,28 @@ constexpr size_t kGraveyardSlots = 64;
 constexpr uint64_t kMeterFrames = kStationRate / 20;  // 50 ms meter window (the meter wall)
 constexpr int kMetersPerStatusPeak = 2;                // /api/status peaks keep their ~100 ms window
 constexpr uint64_t kResyncBackFrames = kStationRate * 2;  // "now" went back this far: start over
+
+// The writer thread raises `peak` to `value`; the engine's exchange(0) takes the highest since.
+void hold_max(std::atomic<float>& peak, float value) {
+  float seen = peak.load(std::memory_order_relaxed);
+  while (value > seen && !peak.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {
+  }
+}
 }  // namespace
 
-Station::Station(const ClockSource& clock, std::shared_ptr<const StationPlan> plan)
-    : clock_(clock), started_ns_(platform::monotonic_ns()), pending_(std::move(plan)), has_pending_(true) {
+Station::Station(const ClockSource& clock, std::shared_ptr<const StationPlan> plan, StationSource source)
+    : clock_(clock),
+      started_ns_(platform::monotonic_ns()),
+      pending_(std::move(plan)),
+      has_pending_(true),
+      source_target_(int(source)),
+      src_aes_(source == StationSource::Aes67 ? 1.0 : 0.0),
+      src_ice_(source == StationSource::Icecast ? 1.0 : 0.0) {
   graveyard_.reserve(kGraveyardSlots);
   for (auto& p : pcm_) p.assign(kPassFrames, 0);
   for (auto& b : in_) b.assign(size_t(kPassFrames) * 2, 0.0f);
   mix_.assign(size_t(kPassFrames) * 2, 0.0f);
+  ice_work_.assign((size_t(kRampFrames) + kPassFrames) * 2, 0.0f);
   thread_ = std::thread([this] { run(); });
 }
 
@@ -60,6 +76,7 @@ void Station::stop() {
   // everything the thread held is released on the caller's thread
   plan_.reset();
   for (auto& a : active_) a = Active{};
+  ice_ = IceActive{};
   std::lock_guard lock(plan_m_);
   pending_.reset();
   graveyard_.clear();
@@ -121,6 +138,7 @@ void Station::take_plan() {
       a.leaving = true;
     }
   }
+  take_icecast(*next);
   if (next->fade_in != fade_in_) {  // the output went elsewhere until now: it comes in from silence
     fade_in_ = next->fade_in;
     out_ = GainRamp(0.0);
@@ -129,6 +147,49 @@ void Station::take_plan() {
   retire(std::move(plan_));
   plan_ = std::move(next);
   place_joins();
+  place_icecast_join();
+}
+
+// The Icecast input with the same identity stays (its gain and delay change in place); one that is
+// no longer in the plan, or another one, fades out over kRampFrames (still pulled meanwhile) and
+// is released then; a new one joins after that.
+void Station::take_icecast(const StationPlan& next) {
+  if (!ice_.plan) return;  // place_icecast_join() takes the new one
+  if (next.icecast && next.icecast->input == ice_.plan->input) {
+    apply_icecast_settings(*next.icecast);
+    if (ice_.plan != next.icecast) {
+      retire(std::move(ice_.plan));
+      ice_.plan = next.icecast;
+    }
+    if (ice_.leaving) {  // back before it had faded out
+      ice_.leaving = false;
+      ice_gain_.set_target(ice_.gain);
+    }
+  } else if (!ice_.leaving) {
+    ice_.leaving = true;
+    ice_gain_.set_target(0.0);
+  }
+}
+
+void Station::place_icecast_join() {
+  if (ice_.plan || !plan_ || !plan_->icecast) return;
+  ice_ = IceActive{};
+  ice_.plan = plan_->icecast;
+  ice_tail_.fill(0.0f);
+  ice_edge_ = GainRamp(0.0);
+  ice_gain_ = GainRamp(0.0);  // fades in from silence
+  apply_icecast_settings(*ice_.plan);
+}
+
+void Station::apply_icecast_settings(const StationPlan::Icecast& w) {
+  if (w.delay_s != ice_.delay_s) {
+    w.delay->set_delay_seconds(w.delay_s);
+    ice_.delay_s = w.delay_s;
+  }
+  if (w.gain != ice_.gain) {
+    ice_.gain = w.gain;
+    if (!ice_.leaving) ice_gain_.set_target(w.gain);
+  }
 }
 
 void Station::place_joins() {
@@ -223,6 +284,7 @@ void Station::process(uint64_t from, size_t frames) {
     }
   }
   if (freed) place_joins();
+  if (!source_stage_idle()) mix_source(frames);
   if (out_.ramping()) {
     float* m = mix_.data();
     for (size_t f = 0; f < frames; ++f) {
@@ -244,22 +306,121 @@ void Station::process(uint64_t from, size_t frames) {
   if (frames_since_peaks_ >= kMeterFrames) publish_meters();
 }
 
+// True while the station's signal is just the AES67 mix: no Icecast input, and the crossfade at rest.
+bool Station::source_stage_idle() const {
+  const bool want_ice = source_target_.load(std::memory_order_relaxed) == int(StationSource::Icecast);
+  return !ice_.plan && !want_ice && src_aes_.level() == 1.0 && !src_aes_.ramping() && src_ice_.level() == 0.0 &&
+         !src_ice_.ramping();
+}
+
+// Pulls the Icecast input for this block (every block, whether or not it plays) and returns its
+// signal after the delay line and the gain, or nullptr without an input. The signal runs
+// kRampFrames behind the pull (ice_tail_), so the fade of an edge of the signal (ice_edge_) covers
+// real audio: a signal that stops fades out from its last 5 ms.
+const float* Station::pull_icecast(size_t frames) {
+  if (!ice_.plan) return nullptr;
+  constexpr size_t kTail = kRampFrames * 2;
+  float* c = ice_work_.data();
+  std::memcpy(c, ice_tail_.data(), kTail * sizeof(float));
+  const bool signal = ice_.plan->input->pull(c + kTail, frames, double(frames) / kStationRate);
+  ice_signal_.store(signal, std::memory_order_relaxed);
+  std::memcpy(ice_tail_.data(), c + frames * 2, kTail * sizeof(float));  // what follows this block's frames
+  ice_edge_.set_target(signal ? 1.0 : 0.0);
+  if (ice_edge_.level() != 1.0 || ice_edge_.ramping()) {
+    for (size_t f = 0; f < frames; ++f) {
+      const float g = static_cast<float>(ice_edge_.next());
+      c[f * 2] *= g;
+      c[f * 2 + 1] *= g;
+    }
+  }
+  ice_.plan->delay->write(c, frames);
+  ice_.plan->delay->read(c, frames);
+  float peak_l = 0.0f, peak_r = 0.0f;
+  for (size_t f = 0; f < frames; ++f) {
+    peak_l = std::max(peak_l, std::abs(c[f * 2]));
+    peak_r = std::max(peak_r, std::abs(c[f * 2 + 1]));
+  }
+  ice_acc_[0] = std::max(ice_acc_[0], peak_l);
+  ice_acc_[1] = std::max(ice_acc_[1], peak_r);
+  if (ice_gain_.level() != 1.0 || ice_gain_.ramping()) {
+    for (size_t f = 0; f < frames; ++f) {
+      const float g = static_cast<float>(ice_gain_.next());
+      c[f * 2] *= g;
+      c[f * 2 + 1] *= g;
+    }
+  }
+  return c;
+}
+
+// The crossfade of the AES67 mix (mix_) and the Icecast signal into mix_: the two ramps follow the
+// engine's source and add up to 1 at every frame.
+void Station::mix_source(size_t frames) {
+  const bool ice_wanted = source_target_.load(std::memory_order_relaxed) == int(StationSource::Icecast);
+  src_aes_.set_target(ice_wanted ? 0.0 : 1.0);
+  src_ice_.set_target(ice_wanted ? 1.0 : 0.0);
+  const float* ice = pull_icecast(frames);
+  float* m = mix_.data();
+  if (src_aes_.level() != 1.0 || src_aes_.ramping() || src_ice_.level() != 0.0 || src_ice_.ramping()) {
+    for (size_t f = 0; f < frames; ++f) {
+      const double a = src_aes_.next(), b = src_ice_.next();
+      for (int s = 0; s < 2; ++s) {
+        const double x = a * double(m[f * 2 + s]) + (ice ? b * double(ice[f * 2 + s]) : 0.0);
+        m[f * 2 + s] = static_cast<float>(x);
+      }
+    }
+  }
+  // the mix as it now is (the mixer measured the AES67 mix alone)
+  float peak_l = 0.0f, peak_r = 0.0f;
+  for (size_t f = 0; f < frames; ++f) {
+    peak_l = std::max(peak_l, std::abs(m[f * 2]));
+    peak_r = std::max(peak_r, std::abs(m[f * 2 + 1]));
+  }
+  mix_acc_[0] = std::max(mix_acc_[0], peak_l);
+  mix_acc_[1] = std::max(mix_acc_[1], peak_r);
+  mix_acc_used_ = true;
+  // an Icecast input that left has faded out: let go of it
+  if (ice_.plan && ice_.leaving && ice_gain_.level() == 0.0 && !ice_gain_.ramping()) {
+    retire(std::move(ice_.plan));
+    ice_ = IceActive{};
+    ice_signal_.store(false, std::memory_order_relaxed);
+    ice_acc_ = {};
+    place_icecast_join();
+  }
+}
+
 // Every 50 ms: the window goes to the meter wall; the same peaks also fold into the status
 // accumulators, which are published (and cleared) every second window, as the ~100 ms peaks of
 // /api/status always were.
 void Station::publish_meters() {
-  const StationMixer::Peaks p = mixer_.take_peaks();
+  StationMixer::Peaks p = mixer_.take_peaks();
+  if (mix_acc_used_) {  // the crossfade ran: the mix is what it made of the AES67 mix and the Icecast signal
+    p.mix = mix_acc_;
+    mix_acc_ = {};
+    mix_acc_used_ = false;
+  }
+  float aes67_peak = 0.0f;
   for (int i = 0; i < kStationInputs; ++i)
     for (int s = 0; s < 2; ++s) {
       input_meter_[i * 2 + s].store(std::max(p.input[i][s], prev_input_[i * 2 + s]), std::memory_order_relaxed);
       prev_input_[i * 2 + s] = p.input[i][s];
       status_input_[i * 2 + s] = std::max(status_input_[i * 2 + s], p.input[i][s]);
+      aes67_peak = std::max(aes67_peak, p.input[i][s]);
     }
   for (int s = 0; s < 2; ++s) {
     mix_meter_[s].store(std::max(p.mix[s], prev_mix_[s]), std::memory_order_relaxed);
     prev_mix_[s] = p.mix[s];
     status_mix_[s] = std::max(status_mix_[s], p.mix[s]);
   }
+  float ice_peak = 0.0f;
+  for (int s = 0; s < 2; ++s) {
+    ice_meter_[s].store(std::max(ice_acc_[s], prev_ice_[s]), std::memory_order_relaxed);
+    prev_ice_[s] = ice_acc_[s];
+    status_ice_[s] = std::max(status_ice_[s], ice_acc_[s]);
+    ice_peak = std::max(ice_peak, ice_acc_[s]);
+    ice_acc_[s] = 0.0f;
+  }
+  hold_max(obs_aes67_, aes67_peak);
+  hold_max(obs_icecast_, ice_peak);
   frames_since_peaks_ = 0;
   if (++meter_windows_ < kMetersPerStatusPeak) return;
   for (int i = 0; i < kStationInputs * 2; ++i) {
@@ -269,6 +430,8 @@ void Station::publish_meters() {
   for (int s = 0; s < 2; ++s) {
     mix_peak_[s].store(status_mix_[s], std::memory_order_relaxed);
     status_mix_[s] = 0.0f;
+    ice_peak_[s].store(status_ice_[s], std::memory_order_relaxed);
+    status_ice_[s] = 0.0f;
   }
   meter_windows_ = 0;
 }
@@ -291,6 +454,18 @@ std::optional<std::array<float, 2>> Station::input_meter(const DelayLine* input)
 
 std::array<float, 2> Station::mix_meter() const {
   return {mix_meter_[0].load(std::memory_order_relaxed), mix_meter_[1].load(std::memory_order_relaxed)};
+}
+
+std::array<float, 2> Station::icecast_peak() const {
+  return {ice_peak_[0].load(std::memory_order_relaxed), ice_peak_[1].load(std::memory_order_relaxed)};
+}
+
+std::array<float, 2> Station::icecast_meter() const {
+  return {ice_meter_[0].load(std::memory_order_relaxed), ice_meter_[1].load(std::memory_order_relaxed)};
+}
+
+Station::SourcePeaks Station::take_source_peaks() {
+  return {obs_aes67_.exchange(0.0f, std::memory_order_relaxed), obs_icecast_.exchange(0.0f, std::memory_order_relaxed)};
 }
 
 std::array<float, 2> Station::mix_peak() const {
