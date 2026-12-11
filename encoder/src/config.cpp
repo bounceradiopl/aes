@@ -248,7 +248,11 @@ json to_json(const EncoderConfig& c, bool api) {
   json j;
   j["version"] = kEncoderConfigVersion;
   j["interface_ip"] = c.interface_ip;
+  j["icecast_interface_ip"] = c.icecast_interface_ip;
   j["ptp_domain"] = c.ptp_domain;
+  j["ptp_role"] = ptp_role_name(c.ptp_role);
+  j["ptp_priority1"] = c.ptp_priority1;
+  j["ptp_priority2"] = c.ptp_priority2;
   j["meter_reference_dbfs"] = c.meter_reference_dbfs;
   j["http_bind"] = c.http_bind;
   j["http_port"] = c.http_port;
@@ -399,7 +403,7 @@ std::string config_to_json(const EncoderConfig& c) { return to_json(c, false).du
 
 std::string config_to_api_json(const EncoderConfig& c) { return to_json(c, true).dump(2); }
 
-std::optional<EncoderConfig> config_from_json(std::string_view text, std::string* error) {
+std::optional<EncoderConfig> config_from_json(std::string_view text, std::string* error, std::string* startup_warning) {
   try {
     const json j = json::parse(text);
     if (!j.is_object()) throw std::runtime_error("oczekiwano obiektu JSON");
@@ -410,7 +414,23 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
 
     EncoderConfig c = default_encoder_config();
     read_field(j, "interface_ip", c.interface_ip, "");
+    read_field(j, "icecast_interface_ip", c.icecast_interface_ip, "");
     read_field(j, "ptp_domain", c.ptp_domain, "");
+    if (j.contains("ptp_role")) {
+      if (!j.at("ptp_role").is_string()) bad_field("ptp_role", "oczekiwano tekstu");
+      const auto role = parse_ptp_role(j.at("ptp_role").get<std::string>());
+      if (role) {
+        c.ptp_role = *role;
+      } else if (startup_warning) {
+        // a hand-edited file at service start: the safe role, the rest of the file stays in use
+        c.ptp_role = PtpRole::Slave;
+        *startup_warning = "pole ptp_role: nieznana rola PTP (dozwolone: slave, auto, preferred) — użyto roli „tylko slave”";
+      } else {
+        bad_field("ptp_role", "nieznana rola PTP (dozwolone: slave, auto, preferred)");
+      }
+    }
+    read_field(j, "ptp_priority1", c.ptp_priority1, "");
+    read_field(j, "ptp_priority2", c.ptp_priority2, "");
     read_field(j, "meter_reference_dbfs", c.meter_reference_dbfs, "");
     read_field(j, "http_bind", c.http_bind, "");
     read_field(j, "http_port", c.http_port, "");
@@ -541,7 +561,11 @@ std::vector<EncoderConfigIssue> validate_config(const EncoderConfig& c) {
 
   if (!c.interface_ip.empty() && !parse_ipv4(c.interface_ip))
     add("interface_ip", "Nieprawidłowy adres karty sieciowej: „" + c.interface_ip + "”");
+  if (!c.icecast_interface_ip.empty() && !parse_ipv4(c.icecast_interface_ip))
+    add("icecast_interface_ip", "Nieprawidłowy adres karty sieciowej Icecast: „" + c.icecast_interface_ip + "”");
   if (c.ptp_domain < 0 || c.ptp_domain > 127) add("ptp_domain", "Domena PTP musi być w zakresie 0–127");
+  if (c.ptp_priority1 < 0 || c.ptp_priority1 > 255) add("ptp_priority1", "Priorytet PTP 1 musi być w zakresie 0–255");
+  if (c.ptp_priority2 < 0 || c.ptp_priority2 > 255) add("ptp_priority2", "Priorytet PTP 2 musi być w zakresie 0–255");
   if (c.meter_reference_dbfs < kMinMeterReferenceDbfs || c.meter_reference_dbfs > kMaxMeterReferenceDbfs)
     add("meter_reference_dbfs", "Poziom odniesienia mierników: od −24 do 0 dBFS");
   if (!parse_ipv4(c.http_bind)) add("http_bind", "Nieprawidłowy adres panelu: „" + c.http_bind + "”");
@@ -959,7 +983,8 @@ void merge_passwords(EncoderConfig& next, const EncoderConfig& previous) {
   }
 }
 
-std::optional<EncoderConfig> load_config_file(const std::string& path, std::string* error, bool* missing) {
+std::optional<EncoderConfig> load_config_file(const std::string& path, std::string* error, bool* missing,
+                                              std::string* startup_warning) {
   if (missing) *missing = false;
   std::FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) {
@@ -980,7 +1005,7 @@ std::optional<EncoderConfig> load_config_file(const std::string& path, std::stri
     if (error) *error = "błąd odczytu " + path;
     return std::nullopt;
   }
-  return config_from_json(text, error);
+  return config_from_json(text, error, startup_warning);
 }
 
 bool save_config_file(const std::string& path, const EncoderConfig& c, std::string* error) {

@@ -7,6 +7,8 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <cstring>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -234,4 +236,57 @@ TEST_CASE("TCP: send_some/recv_some report bytes, timeout (0) and a closed peer 
     if (closed < 0) break;
   }
   CHECK(closed == -1);
+}
+
+TEST_CASE("TCP: connect with a local address binds to it, the listener sees that peer") {
+  std::string err;
+  auto listener = bp::TcpListener::listen("127.0.0.1", 0, &err);
+  REQUIRE_MESSAGE(listener, err);
+  std::optional<bp::TcpStream> accepted;
+  std::thread server([&] { accepted = listener->accept(2000); });
+  auto client = bp::TcpStream::connect("127.0.0.1", listener->port(), 2000, &err, "127.0.0.1");
+  server.join();
+  REQUIRE_MESSAGE(client, err);
+  REQUIRE(accepted);
+#ifndef _WIN32
+  sockaddr_in peer{};
+  socklen_t len = sizeof(peer);
+  REQUIRE(getpeername(static_cast<int>(accepted->native()), reinterpret_cast<sockaddr*>(&peer), &len) == 0);
+  char text[INET_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET, &peer.sin_addr, text, sizeof(text));
+  CHECK(std::string(text) == "127.0.0.1");
+  sockaddr_in mine{};
+  len = sizeof(mine);
+  REQUIRE(getsockname(static_cast<int>(client->native()), reinterpret_cast<sockaddr*>(&mine), &len) == 0);
+  inet_ntop(AF_INET, &mine.sin_addr, text, sizeof(text));
+  CHECK(std::string(text) == "127.0.0.1");
+#endif
+  // data still flows over the bound connection
+  const std::vector<uint8_t> msg = {1, 2, 3};
+  CHECK(client->send_all(msg, 1000));
+  std::vector<uint8_t> got;
+  CHECK(recv_exact(*accepted, got, 3, 1000));
+  CHECK(got == msg);
+}
+
+TEST_CASE("TCP: connect from an address that is not on this computer fails with the bind error") {
+  std::string err;
+  auto listener = bp::TcpListener::listen("127.0.0.1", 0, &err);
+  REQUIRE_MESSAGE(listener, err);
+  // 192.0.2.1 is TEST-NET-1 (RFC 5737): never an address of a real card
+  auto client = bp::TcpStream::connect("127.0.0.1", listener->port(), 2000, &err, "192.0.2.1");
+  CHECK_FALSE(client);
+  CHECK(err.rfind(bp::kTcpBindErrorPrefix, 0) == 0);
+  CHECK(err.find("192.0.2.1") != std::string::npos);
+  // not an IPv4 literal
+  err.clear();
+  CHECK_FALSE(bp::TcpStream::connect("127.0.0.1", listener->port(), 2000, &err, "nie-adres"));
+  CHECK(err.rfind(bp::kTcpBindErrorPrefix, 0) == 0);
+  // an empty local address is the old behaviour
+  err.clear();
+  std::optional<bp::TcpStream> accepted;
+  std::thread server([&] { accepted = listener->accept(2000); });
+  auto plain = bp::TcpStream::connect("127.0.0.1", listener->port(), 2000, &err, "");
+  server.join();
+  CHECK_MESSAGE(plain, err);
 }

@@ -180,7 +180,7 @@ TEST_CASE("encoder HTTP: login, sessions and 401 without a session") {
   const json h = json::parse(health->body);
   CHECK(h["service"] == "ok");
   CHECK(h["product"] == "Bounce Encoder");
-  CHECK(h["version"] == "1.4.0");
+  CHECK(h["version"] == "1.5.0");
 
   const json state = json::parse(f.client->Get("/api/auth-state")->body);
   CHECK(state["password_set"] == false);
@@ -590,7 +590,7 @@ TEST_CASE("encoder HTTP: status of stations, inputs, streams and PTP") {
       },
       10000));
   CHECK(s["running"] == true);
-  CHECK(s["version"] == "1.4.0");
+  CHECK(s["version"] == "1.5.0");
   CHECK(s["ptp"]["enabled"] == false);
   CHECK(s["ptp"]["state"] == "disabled");
   CHECK(s["ptp"]["free_run"] == true);
@@ -683,6 +683,26 @@ TEST_CASE("encoder service: startup configuration") {
     CHECK(c.stations[1].streams[0].bitrate_kbps == 999);  // kept for the user to fix
     CHECK(c.stations[1].inputs[0].enabled);
     CHECK(json::parse(read_file(path))["http_port"] == 70000);  // the file is not rewritten
+    std::remove(path.c_str());
+  }
+  SUBCASE("an unknown ptp_role in the file is read as slave with a warning; the rest of the file is kept") {
+    const std::string path = unique_path("start");
+    json j = json::parse(be::config_to_json(be::default_encoder_config()));
+    j["ptp_role"] = "master";  // a hand edit
+    j["ptp_priority1"] = 90;
+    j["http_port"] = 8123;
+    j["stations"] = json::array({station_json("Dobra", true, "haslo1", "/a.mp3")});
+    std::ofstream(path) << j.dump();
+    const be::EncoderConfig c = be::load_startup_config(path);
+    CHECK(c.ptp_role == bam::PtpRole::Slave);
+    CHECK(c.ptp_priority1 == 90);
+    CHECK(c.http_port == 8123);
+    CHECK(c.stations.size() == 1);
+    CHECK(read_file(path + ".bad").empty());  // not treated as a corrupt file
+    bool warned = false;
+    for (const bam::LogEntry& e : bam::Logger::instance().recent(500))
+      warned |= e.level == bam::LogLevel::Warning && e.message.find("ptp_role") != std::string::npos;
+    CHECK(warned);
     std::remove(path.c_str());
   }
   SUBCASE("an invalid panel address fails closed: 127.0.0.1, not every interface") {
@@ -3137,6 +3157,207 @@ TEST_CASE("encoder HTTP: import preview lists added, changed and removed station
   CHECK(f.engine.config().stations.size() == 3);
 }
 
+TEST_CASE("encoder HTTP: PTP role and priorities are saved, validated, shown in the status, exported and never changed by import") {
+  Fixture f;
+  f.setup_and_login();
+  // defaults: slave 250/128, not the master
+  json cfg = f.get("/api/config");
+  CHECK(cfg["ptp_role"] == "slave");
+  CHECK(cfg["ptp_priority1"] == 250);
+  CHECK(cfg["ptp_priority2"] == 128);
+  json s = f.get("/api/status");
+  CHECK(s["ptp"]["role"] == "slave");
+  CHECK(s["ptp"]["priority1"] == 250);
+  CHECK(s["ptp"]["priority2"] == 128);
+  CHECK(s["ptp"]["master_self"] == false);
+
+  auto r = f.put("/api/config", {{"ptp_role", "preferred"}, {"ptp_priority1", 100}, {"ptp_priority2", 7}});
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["ptp_role"] == "preferred");
+  CHECK(f.file()["ptp_priority1"] == 100);
+  CHECK(f.file()["ptp_priority2"] == 7);
+  CHECK(f.engine.config().ptp_role == bam::PtpRole::Preferred);
+  s = f.get("/api/status");
+  CHECK(s["ptp"]["role"] == "preferred");
+  CHECK(s["ptp"]["priority1"] == 100);
+  CHECK(s["ptp"]["priority2"] == 7);
+
+  // refused with nothing changed
+  r = f.put("/api/config", {{"ptp_role", "szef"}});
+  CHECK(r->status == 400);
+  CHECK(json::parse(r->body)["error"].get<std::string>().find("ptp_role") != std::string::npos);
+  r = f.put("/api/config", {{"ptp_priority1", 256}});
+  CHECK(r->status == 400);
+  CHECK(json::parse(r->body)["issues"][0]["field"] == "ptp_priority1");
+  r = f.put("/api/config", {{"ptp_priority2", -1}});
+  CHECK(r->status == 400);
+  CHECK(f.file()["ptp_role"] == "preferred");
+  CHECK(f.file()["ptp_priority1"] == 100);
+
+  // export carries them; the import never changes them (ruling 1.5-R5): this computer keeps its
+  // role and priorities, and the preview and the result warn when the file's values differ
+  json file = json::parse(f.client->Get("/api/config/export", f.auth)->body);
+  CHECK(file["ptp_role"] == "preferred");
+  CHECK(file["ptp_priority1"] == 100);
+  auto has_ptp_warning = [](const json& body) {
+    for (const json& w : body["warnings"])
+      if (w["field"] == "ptp_role") return w["message"].get<std::string>();
+    return std::string();
+  };
+  // the same values as here: no warning, nothing listed
+  auto p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  REQUIRE_MESSAGE(p->status == 200, p->body);
+  CHECK(has_ptp_warning(json::parse(p->body)).empty());
+  CHECK(json::parse(p->body)["settings_changed"] == json::array());
+
+  // a file from a computer with other values
+  file["ptp_role"] = "auto";
+  file["ptp_priority1"] = 90;
+  file["ptp_priority2"] = 8;
+  p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  REQUIRE_MESSAGE(p->status == 200, p->body);
+  CHECK(json::parse(p->body)["settings_changed"] == json::array());
+  const std::string dry_warning = has_ptp_warning(json::parse(p->body));
+  CHECK(dry_warning ==
+        "Rola i priorytety PTP z pliku („automatyczna”, 90/8) nie zostały przeniesione — ten komputer zostaje „preferowany master” 100/7. "
+        "Zmień je w Ustawieniach, jeśli trzeba.");
+  CHECK(f.engine.config().ptp_role == bam::PtpRole::Preferred);  // a dry run changes nothing
+  auto done = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(done);
+  REQUIRE_MESSAGE(done->status == 200, done->body);
+  CHECK(has_ptp_warning(json::parse(done->body)) == dry_warning);
+  CHECK(f.engine.config().ptp_role == bam::PtpRole::Preferred);
+  CHECK(f.engine.config().ptp_priority1 == 100);
+  CHECK(f.engine.config().ptp_priority2 == 7);
+  CHECK(f.file()["ptp_role"] == "preferred");
+
+  // the dangerous direction: a "slave" computer imports a file made by a master
+  CHECK(f.put("/api/config", {{"ptp_role", "slave"}, {"ptp_priority1", 250}, {"ptp_priority2", 128}})->status == 200);
+  file["ptp_role"] = "preferred";
+  file["ptp_priority1"] = 100;
+  file["ptp_priority2"] = 128;
+  done = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(done);
+  REQUIRE_MESSAGE(done->status == 200, done->body);
+  CHECK(f.engine.config().ptp_role == bam::PtpRole::Slave);
+  CHECK(f.engine.config().ptp_priority1 == 250);
+  CHECK(f.engine.config().ptp_priority2 == 128);
+  CHECK(f.file()["ptp_role"] == "slave");
+  CHECK(has_ptp_warning(json::parse(done->body)) ==
+        "Rola i priorytety PTP z pliku („preferowany master”, 100/128) nie zostały przeniesione — ten komputer zostaje „tylko slave” 250/128. "
+        "Zmień je w Ustawieniach, jeśli trzeba.");
+
+  // priorities in the file that are out of range cannot refuse the import: they are not imported
+  file["ptp_priority1"] = 999;
+  p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  CHECK_MESSAGE(p->status == 200, p->body);
+
+  // an unknown role in an imported file stays a hard error (only the service start is lenient)
+  file["ptp_role"] = "master";
+  p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  CHECK(p->status == 400);
+  CHECK(json::parse(p->body)["errors"][0]["message"].get<std::string>().find("ptp_role") != std::string::npos);
+  file["ptp_role"] = "preferred";
+
+  // a file from an older version (no PTP keys) changes nothing and warns of nothing
+  file.erase("ptp_role");
+  file.erase("ptp_priority1");
+  file.erase("ptp_priority2");
+  p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  CHECK(json::parse(p->body)["settings_changed"] == json::array());
+  CHECK(has_ptp_warning(json::parse(p->body)).empty());
+}
+
+TEST_CASE("encoder HTTP: the Icecast network card: saved when it is on this computer, refused otherwise") {
+  Fixture f;
+  f.setup_and_login();
+  CHECK(f.get("/api/config")["icecast_interface_ip"] == "");
+  CHECK(f.file()["icecast_interface_ip"] == "");
+
+  // an address that no card here has (TEST-NET-1): refused in Polish, nothing changes
+  auto r = f.put("/api/config", {{"icecast_interface_ip", "192.0.2.1"}});
+  REQUIRE(r);
+  CHECK(r->status == 400);
+  json body = json::parse(r->body);
+  CHECK(body["ok"] == false);
+  REQUIRE(body["issues"].size() == 1);
+  CHECK(body["issues"][0]["field"] == "icecast_interface_ip");
+  CHECK(body["issues"][0]["message"].get<std::string>().find("192.0.2.1") != std::string::npos);
+  CHECK(body["issues"][0]["message"].get<std::string>().find("nie ma na tym komputerze") != std::string::npos);
+  CHECK(f.file()["icecast_interface_ip"] == "");
+  CHECK(f.engine.config().icecast_interface_ip.empty());
+
+  // not an IPv4 address: refused by the configuration's own validation
+  r = f.put("/api/config", {{"icecast_interface_ip", "eth0"}});
+  REQUIRE(r);
+  CHECK(r->status == 400);
+  CHECK(json::parse(r->body)["issues"][0]["field"] == "icecast_interface_ip");
+
+  // an address of this computer: saved, applied, and back to automatic
+  r = f.put("/api/config", {{"icecast_interface_ip", kLoopback}});
+  REQUIRE(r);
+  CHECK_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["icecast_interface_ip"] == kLoopback);
+  CHECK(f.get("/api/config")["icecast_interface_ip"] == kLoopback);
+  CHECK(f.engine.config().icecast_interface_ip == kLoopback);
+  // it is in the export, too
+  CHECK(f.get("/api/config/export")["icecast_interface_ip"] == kLoopback);
+  r = f.put("/api/config", {{"icecast_interface_ip", ""}});
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  CHECK(f.engine.config().icecast_interface_ip.empty());
+}
+
+TEST_CASE("encoder HTTP: an import carries the Icecast network card; one that is not on this computer comes in as automatic") {
+  Fixture f;
+  f.setup_and_login();
+  json file = json::parse(f.client->Get("/api/config/export?secrets=1", f.auth)->body);
+  CHECK(file.contains("icecast_interface_ip"));
+
+  file["icecast_interface_ip"] = kLoopback;
+  auto r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json p = json::parse(r->body);
+  CHECK(p["ok"] == true);
+  CHECK(p["settings_changed"] == json::array({"icecast_interface_ip"}));
+  CHECK(p["warnings"].empty());
+  CHECK(f.engine.config().icecast_interface_ip.empty());  // a dry run changes nothing
+  r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  CHECK_MESSAGE(r->status == 200, r->body);
+  CHECK(f.engine.config().icecast_interface_ip == kLoopback);
+
+  // another computer's card: no refusal, a warning, and the setting stays as it was here
+  file["icecast_interface_ip"] = "192.0.2.1";
+  r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  p = json::parse(r->body);
+  CHECK(p["ok"] == true);
+  REQUIRE(p["warnings"].size() == 1);
+  CHECK(p["warnings"][0]["field"] == "icecast_interface_ip");
+  CHECK(p["warnings"][0]["message"].get<std::string>().find("192.0.2.1") != std::string::npos);
+  CHECK(p["settings_changed"] == json::array({"icecast_interface_ip"}));  // 127.0.0.1 -> automatic
+  r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  CHECK(f.engine.config().icecast_interface_ip.empty());
+
+  // a malformed address is a plain error
+  file["icecast_interface_ip"] = "10.0.0";
+  r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  p = json::parse(r->body);
+  CHECK(p["ok"] == false);
+  CHECK(p["errors"][0]["field"] == "icecast_interface_ip");
+}
+
 TEST_CASE("encoder HTTP: a dry run writes nothing; a real import keeps a backup with the old content") {
   Fixture f;
   f.setup_and_login();
@@ -3334,7 +3555,7 @@ TEST_CASE("encoder HTTP: an import never changes the panel password, whatever th
   json file = {{"version", 1},
                {"password_hash", bam::make_password_hash("wlasnehaslo99")},
                {"next_station_number", 9999},
-               {"export", {{"version", "1.4.0"}, {"computer", "INNY"}}},
+               {"export", {{"version", "1.5.0"}, {"computer", "INNY"}}},
                {"stations", json::array()}};
   auto r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
   REQUIRE(r);

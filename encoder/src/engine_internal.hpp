@@ -134,15 +134,23 @@ class RxThread {
   std::thread thread_;
 };
 
-// ---- PTP slave (ptp_client.cpp) ----
+// ---- PTP (ptp_client.cpp) ----
 
-// Slave-only PTP on the configured domain and interface; steers `clock` once it follows a
-// master. Without a master the clock is left as it is (free-running on the local clock).
+// The PTP dataset of a configuration: role and announce priorities, like BounceAES Master's.
+PtpLocal ptp_local_from(const EncoderConfig& cfg);
+
+// PTP on the configured domain and interface; steers `clock` once it follows a master. In the
+// default role (slave) it transmits nothing but Delay_Req. In role auto or preferred it takes part
+// in the best master clock algorithm and, when this computer's dataset is the best, becomes the
+// master (Announce, Sync, Follow_Up, Delay_Resp), exactly like BounceAES Master's PTP worker.
+// Without a master the clock is left as it is (free-running on the local clock).
 class PtpClient {
  public:
-  PtpClient(ClockSource& clock, int domain, std::string iface);
+  PtpClient(ClockSource& clock, int domain, std::string iface, PtpLocal local = {});
   ~PtpClient();  // stop()
   void stop();
+  // Role and priorities change live (the PTP thread picks them up within ~10 ms); no restart.
+  void set_local(const PtpLocal& local);
   PtpStatus status() const;
   std::string error() const;
   int domain() const { return domain_; }
@@ -157,6 +165,8 @@ class PtpClient {
   mutable std::mutex m_;
   PtpStatus status_;
   std::string error_;
+  PtpLocal local_;                    // under m_
+  std::atomic<uint64_t> local_version_{0};
   std::atomic<bool> running_{true};
   std::thread thread_;
 };
@@ -207,7 +217,7 @@ class AudioQueue {
   size_t jump_first_ = 0, jumps_n_ = 0;
 };
 
-std::string stream_key(const StreamConfig& s, const std::string& station_name);
+std::string stream_key(const StreamConfig& s, const std::string& station_name, const std::string& local_ip = {});
 // Icecast queue limit: about 5 s of the stream, at least 64 KB (ruling E6).
 size_t icecast_queue_limit(const StreamConfig& s);
 
@@ -216,7 +226,8 @@ size_t icecast_queue_limit(const StreamConfig& s);
 class StreamWorker {
  public:
   static constexpr size_t kQueueFrames = size_t(kStationRate) * 5;  // 5 s
-  StreamWorker(const StreamConfig& cfg, const std::string& station_name);
+  // local_ip: the Icecast network card (EncoderConfig::icecast_interface_ip; empty = automatic).
+  StreamWorker(const StreamConfig& cfg, const std::string& station_name, const std::string& local_ip = {});
   ~StreamWorker();  // stop()
   StreamWorker(const StreamWorker&) = delete;
   StreamWorker& operator=(const StreamWorker&) = delete;

@@ -1360,6 +1360,329 @@ TEST_CASE("encoder engine: the PTP slave follows a master on loopback") {
   engine.stop();
 }
 
+
+namespace {
+
+// A PTP node of the test (a core PtpPort on the loopback group, driven like the encoder's own PTP
+// thread) that also records every PTP message it hears from anybody else. It stands in for a
+// hardware master or slave and for a capture of what the encoder transmits. 127.0.0.1 only.
+struct PtpNode {
+  struct Heard {
+    bam::PtpMsgType type;
+    bam::ClockIdentity source;
+    uint8_t priority1 = 0, priority2 = 0;  // Announce only
+  };
+  bam::ClockIdentity id;
+  std::atomic<bool> run{true};
+  mutable std::mutex m;
+  std::vector<Heard> heard;
+  bam::PtpStatus status;
+  std::string error;
+  std::thread thread;
+
+  PtpNode(uint8_t domain, bam::PtpLocal local, uint8_t id_last) {
+    id.bytes = {0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x77, 0x00, id_last};
+    thread = std::thread([this, domain, local] { loop(domain, local); });
+  }
+  ~PtpNode() {
+    run = false;
+    if (thread.joinable()) thread.join();
+  }
+  static bam::PtpLocal local_of(bam::PtpRole role, int priority1) {
+    bam::PtpLocal l;
+    l.role = role;
+    l.announce.priority1 = static_cast<uint8_t>(priority1);
+    l.announce.priority2 = 128;
+    return l;
+  }
+  bam::PtpStatus current() const {
+    std::lock_guard lock(m);
+    return status;
+  }
+  // The messages heard that were not sent by this node.
+  std::vector<Heard> from_others() const {
+    std::lock_guard lock(m);
+    std::vector<Heard> out;
+    for (const Heard& h : heard)
+      if (!(h.source == id)) out.push_back(h);
+    return out;
+  }
+  size_t count(bam::PtpMsgType type) const {
+    size_t n = 0;
+    for (const Heard& h : from_others()) n += h.type == type;
+    return n;
+  }
+  size_t others_except_delay_req() const {
+    size_t n = 0;
+    for (const Heard& h : from_others()) n += h.type != bam::PtpMsgType::DelayReq;
+    return n;
+  }
+  void clear() {
+    std::lock_guard lock(m);
+    heard.clear();
+  }
+
+ private:
+  void loop(uint8_t domain, bam::PtpLocal local) {
+    std::string err;
+    auto ev = bp::UdpSocket::open(bam::kPtpEventPort, &err);
+    auto gen = ev ? bp::UdpSocket::open(bam::kPtpGeneralPort, &err) : std::nullopt;
+    if (ev && gen && (!ev->join(bam::kPtpGroup, kLoopback, "", &err) || !gen->join(bam::kPtpGroup, kLoopback, "", &err))) ev.reset();
+    // Send only via loopback: if that cannot be set, send nothing (never the default card).
+    if (ev && gen && (!ev->set_multicast_out(kLoopback, 1, true) || !gen->set_multicast_out(kLoopback, 1, true))) {
+      err = "set_multicast_out(127.0.0.1) failed";
+      ev.reset();
+    }
+    if (!ev || !gen) {
+      std::lock_guard lock(m);
+      error = err;
+      return;
+    }
+    bam::MediaClock clock;
+    clock.set_mapping(bp::monotonic_ns(), bp::realtime_ns() + 37LL * 1'000'000'000, 1.0);
+    bam::PtpPort port(domain, id, clock, local);
+    std::vector<bp::UdpSocket*> socks = {&*ev, &*gen};
+    std::vector<uint8_t> ready_flags, buf(1500);
+    while (run) {
+      bp::wait_readable(socks, 10, ready_flags);
+      for (size_t i = 0; i < socks.size(); ++i) {
+        if (!ready_flags[i]) continue;
+        int n;
+        while ((n = socks[i]->recv(buf, nullptr)) >= 0) {
+          const auto bytes = std::span<const uint8_t>(buf.data(), static_cast<size_t>(n));
+          port.on_message(bytes, bp::monotonic_ns());
+          if (const auto msg = bam::parse_ptp(bytes); msg && msg->header.domain == domain) {
+            std::lock_guard lock(m);
+            heard.push_back({msg->header.type, msg->header.source.clock, msg->announce.priority1, msg->announce.priority2});
+          }
+        }
+      }
+      const int64_t now = bp::monotonic_ns();
+      for (auto& out : port.poll_master(now)) {
+        auto& sock = out.event_port ? *ev : *gen;
+        const int64_t t1 = bp::monotonic_ns();
+        sock.send_to(out.bytes, bam::kPtpGroup, out.event_port ? bam::kPtpEventPort : bam::kPtpGeneralPort);
+        if (out.needs_tx_time) port.on_sync_sent(out.sync_seq, t1);
+      }
+      if (auto req = port.poll_delay_req(now)) {
+        const int64_t t3 = bp::monotonic_ns();
+        ev->send_to(*req, bam::kPtpGroup, bam::kPtpEventPort);
+        port.on_delay_req_sent(t3);
+      }
+      port.tick(now);
+      std::lock_guard lock(m);
+      status = port.status();
+    }
+  }
+};
+
+be::EncoderConfig ptp_config(int domain, bam::PtpRole role, int priority1 = 100) {
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  cfg.ptp_domain = domain;
+  cfg.ptp_role = role;
+  cfg.ptp_priority1 = priority1;
+  return cfg;
+}
+
+}  // namespace
+
+TEST_CASE("encoder engine: in role preferred the encoder becomes the PTP master and a core slave locks to it") {
+  constexpr int kDomain = 91;
+  be::EncoderEngine engine{be::EncoderEngineOptions{}};  // PTP on
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(ready(ptp_config(kDomain, bam::PtpRole::Preferred)), &err), err);
+  PtpNode slave(kDomain, PtpNode::local_of(bam::PtpRole::Slave, 128), 1);
+  REQUIRE(wait_for([&] { return engine.status().ptp_master_self; }, 15000));  // 3 s to qualify
+  be::EncoderStatus st = engine.status();
+  CHECK(st.ptp.state == bam::PtpState::Master);
+  CHECK(st.ptp_role == bam::PtpRole::Preferred);
+  CHECK(st.ptp_priority1 == 100);
+  CHECK(st.ptp_priority2 == 128);
+  CHECK(st.ptp.has_master);
+  CHECK_FALSE(st.ptp_free_run);  // its own clock is the network clock
+  CHECK(st.ptp_error.empty());
+
+  const bool locked = wait_for([&] { return slave.current().state == bam::PtpState::Locked; }, 40000);
+  const bam::PtpStatus ss = slave.current();
+  REQUIRE_MESSAGE(locked, "slave state " << int(ss.state) << ", error: " << slave.error);
+  st = engine.status();
+  CHECK(ss.has_master);
+  CHECK(ss.grandmaster == st.ptp.grandmaster);
+  CHECK(std::llabs(ss.offset_ns) < 1'000'000);
+  // the whole master side was on the wire
+  CHECK(slave.count(bam::PtpMsgType::Announce) > 0);
+  CHECK(slave.count(bam::PtpMsgType::Sync) > 0);
+  CHECK(slave.count(bam::PtpMsgType::FollowUp) > 0);
+  CHECK(slave.count(bam::PtpMsgType::DelayResp) > 0);
+  CHECK(slave.count(bam::PtpMsgType::DelayReq) == 0);  // the master never asks
+  for (const auto& h : slave.from_others())
+    if (h.type == bam::PtpMsgType::Announce) {
+      CHECK(h.priority1 == 100);
+      CHECK(h.priority2 == 128);
+      CHECK(h.source == st.ptp.grandmaster);
+    }
+  CHECK(st.ptp_master_self);
+}
+
+TEST_CASE("encoder engine: in role slave the encoder follows a master and transmits nothing but Delay_Req") {
+  constexpr int kDomain = 92;
+  PtpNode master(kDomain, PtpNode::local_of(bam::PtpRole::Preferred, 100), 2);
+  be::EncoderConfig cfg = be::default_encoder_config();  // role slave is the default
+  cfg.interface_ip = kLoopback;
+  cfg.ptp_domain = kDomain;
+  REQUIRE(cfg.ptp_role == bam::PtpRole::Slave);
+  be::EncoderEngine engine{be::EncoderEngineOptions{}};
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(ready(cfg), &err), err);
+  REQUIRE(wait_for([&] { return engine.status().ptp.state == bam::PtpState::Locked; }, 40000));
+  CHECK(engine.status().ptp.grandmaster == master.id);
+  CHECK_FALSE(engine.status().ptp_master_self);
+  CHECK(engine.status().ptp_role == bam::PtpRole::Slave);
+  master.clear();
+  bp::sleep_ns(5'000'000'000);
+  CHECK(master.count(bam::PtpMsgType::DelayReq) > 0);  // it does measure the path
+  CHECK(master.others_except_delay_req() == 0);        // and sends no Announce, Sync, Follow_Up or Delay_Resp
+}
+
+TEST_CASE("encoder engine: with no master in role slave the encoder sends nothing at all") {
+  constexpr int kDomain = 94;
+  PtpNode sniffer(kDomain, PtpNode::local_of(bam::PtpRole::Slave, 128), 3);
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  cfg.ptp_domain = kDomain;
+  be::EncoderEngine engine{be::EncoderEngineOptions{}};
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(ready(cfg), &err), err);
+  bp::sleep_ns(5'000'000'000);
+  CHECK(sniffer.from_others().empty());
+  CHECK_FALSE(engine.status().ptp_master_self);
+  CHECK(engine.status().ptp_free_run);
+}
+
+TEST_CASE("encoder engine: the PTP role and priorities change live and the encoder keeps its clock identity") {
+  constexpr int kDomain = 93;
+  PtpNode sniffer(kDomain, PtpNode::local_of(bam::PtpRole::Slave, 128), 4);
+  be::EncoderConfig cfg = ptp_config(kDomain, bam::PtpRole::Slave);
+  be::EncoderEngine engine{be::EncoderEngineOptions{}};
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(ready(cfg), &err), err);
+  bp::sleep_ns(3'500'000'000);
+  CHECK(sniffer.from_others().empty());  // slave, nobody to follow: silent
+
+  // slave -> preferred
+  cfg.ptp_role = bam::PtpRole::Preferred;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return engine.status().ptp_master_self; }, 15000));
+  CHECK(engine.status().ptp_role == bam::PtpRole::Preferred);
+  REQUIRE(wait_for([&] { return sniffer.count(bam::PtpMsgType::Announce) > 0 && sniffer.count(bam::PtpMsgType::Sync) > 0; }, 3000));
+  const bam::ClockIdentity identity = engine.status().ptp.grandmaster;
+  CHECK_FALSE(identity.is_zero());
+
+  // the announced priorities follow a live edit
+  cfg.ptp_priority1 = 90;
+  cfg.ptp_priority2 = 33;
+  engine.apply_config(ready(cfg));
+  sniffer.clear();
+  REQUIRE(wait_for(
+      [&] {
+        for (const auto& h : sniffer.from_others())
+          if (h.type == bam::PtpMsgType::Announce && h.priority1 == 90 && h.priority2 == 33) return true;
+        return false;
+      },
+      4000));
+  CHECK(engine.status().ptp_priority1 == 90);
+  CHECK(engine.status().ptp_master_self);  // still the master, no restart of the role
+
+  // preferred -> slave: the encoder stops being the master and transmits nothing
+  cfg.ptp_role = bam::PtpRole::Slave;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return !engine.status().ptp_master_self; }, 3000));
+  CHECK(engine.status().ptp_role == bam::PtpRole::Slave);
+  bp::sleep_ns(1'200'000'000);  // anything already in flight
+  sniffer.clear();
+  bp::sleep_ns(3'000'000'000);
+  CHECK(sniffer.from_others().empty());
+
+  // and back: the same clock identity, so no rebuild of the PTP client happened
+  cfg.ptp_role = bam::PtpRole::Auto;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return engine.status().ptp_master_self; }, 15000));
+  CHECK(engine.status().ptp_role == bam::PtpRole::Auto);
+  CHECK(engine.status().ptp.grandmaster == identity);
+}
+
+namespace {
+size_t ptp_role_log_lines() {
+  size_t n = 0;
+  for (const bam::LogEntry& e : bam::Logger::instance().recent(500))
+    if (e.message.rfind("PTP: rola ", 0) == 0) ++n;
+  return n;
+}
+}  // namespace
+
+TEST_CASE("encoder engine: a save that leaves the PTP role and priorities alone does not touch the PTP port") {
+  constexpr int kDomain = 97;
+  be::EncoderConfig cfg = ptp_config(kDomain, bam::PtpRole::Auto, 250);
+  be::EncoderEngine engine{be::EncoderEngineOptions{}};
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(ready(cfg), &err), err);
+  bp::sleep_ns(500'000'000);
+  const size_t before = ptp_role_log_lines();
+
+  // saves that change something else (the meter reference): no role line, so the port was told nothing
+  cfg.meter_reference_dbfs = -16;
+  engine.apply_config(ready(cfg));
+  cfg.meter_reference_dbfs = -14;
+  engine.apply_config(ready(cfg));
+  bp::sleep_ns(500'000'000);
+  CHECK(ptp_role_log_lines() == before);
+
+  // a real change goes through once
+  cfg.ptp_priority2 = 77;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return ptp_role_log_lines() == before + 1; }, 3000));
+  bp::sleep_ns(300'000'000);
+  CHECK(ptp_role_log_lines() == before + 1);
+  CHECK(engine.status().ptp_priority2 == 77);
+}
+
+TEST_CASE("encoder engine: in role slave even priority 1 = 0 sends only Delay_Req next to a weaker master") {
+  constexpr int kDomain = 98;
+  PtpNode master(kDomain, PtpNode::local_of(bam::PtpRole::Preferred, 250), 6);  // weaker than the encoder's 0 on paper
+  be::EncoderEngine engine{be::EncoderEngineOptions{}};
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(ready(ptp_config(kDomain, bam::PtpRole::Slave, 0)), &err), err);
+  REQUIRE(wait_for([&] { return engine.status().ptp.state == bam::PtpState::Locked; }, 40000));
+  CHECK(engine.status().ptp.grandmaster == master.id);  // the role decides, not the priority
+  CHECK_FALSE(engine.status().ptp_master_self);
+  master.clear();
+  bp::sleep_ns(5'000'000'000);  // longer than the 3 s an own dataset would need to qualify
+  CHECK_FALSE(engine.status().ptp_master_self);
+  CHECK(engine.status().ptp.grandmaster == master.id);
+  CHECK(master.count(bam::PtpMsgType::DelayReq) > 0);
+  CHECK(master.count(bam::PtpMsgType::Announce) == 0);
+  CHECK(master.count(bam::PtpMsgType::Sync) == 0);
+  CHECK(master.count(bam::PtpMsgType::FollowUp) == 0);
+  CHECK(master.others_except_delay_req() == 0);
+}
+
+TEST_CASE("encoder engine: an encoder with a worse priority than the network master stays a slave") {
+  constexpr int kDomain = 95;
+  PtpNode hard(kDomain, PtpNode::local_of(bam::PtpRole::Preferred, 100), 5);  // the studio master, already running
+  REQUIRE(wait_for([&] { return hard.current().state == bam::PtpState::Master; }, 15000));
+  hard.clear();
+  be::EncoderEngine engine{be::EncoderEngineOptions{}};
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(ready(ptp_config(kDomain, bam::PtpRole::Auto, 250)), &err), err);  // 250 > 100
+  REQUIRE(wait_for([&] { return engine.status().ptp.state == bam::PtpState::Locked; }, 40000));
+  bp::sleep_ns(4'000'000'000);  // longer than the 3 s an own dataset must be the best
+  CHECK_FALSE(engine.status().ptp_master_self);
+  CHECK(engine.status().ptp.state == bam::PtpState::Locked);
+  CHECK(engine.status().ptp.grandmaster == hard.id);
+  CHECK(hard.others_except_delay_req() == 0);
+}
+
 #ifdef BAM_FAKE_STEREOTOOL_PATH
 
 // ---- Stereo Tool processing (the fake library: output = input delayed by `latency` x `gain`) ----
@@ -2844,6 +3167,34 @@ TEST_CASE("encoder engine: after a lock the AES67 output keeps sending in holdov
   bp::sleep_ns(500'000'000);
   CHECK(out.packets() > in_holdover);
   CHECK(log_lines_with("Wyjście AES67: zegar podtrzymany") == 1);
+}
+
+TEST_CASE("encoder engine: an AES67 output sends when this encoder is the PTP master (aes67_require_ptp on)") {
+  constexpr int kDomain = 96;
+  be::EncoderConfig cfg = ptp_config(kDomain, bam::PtpRole::Preferred);
+  be::StationConfig st = station("s1", "Radio Master");
+  st.aes67_output.enabled = true;
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  be::EncoderEngineOptions opts;  // PTP on, aes67_require_ptp by default
+  opts.enable_sap = false;
+  be::EncoderEngine engine(opts);
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  CHECK(aes67_of(engine, "s1").state == be::Aes67State::WaitingForPtp);  // before it has qualified as master
+  REQUIRE(wait_for([&] { return engine.status().ptp_master_self; }, 15000));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Sending; }, 3000));
+  AesReceiver out(engine, aes67_of(engine, "s1").address);
+  REQUIRE(wait_for([&] { return out.packets() > 200; }, 5000));
+  CHECK(aes67_of(engine, "s1").reason.empty());
+
+  // role back to slave: the clock is held (never silent after a lock), the output keeps sending
+  cfg.ptp_role = bam::PtpRole::Slave;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return aes67_of(engine, "s1").state == be::Aes67State::Holdover; }, 5000));
+  const uint64_t seen = out.packets();
+  bp::sleep_ns(500'000'000);
+  CHECK(out.packets() > seen);
 }
 
 TEST_CASE("encoder engine: a stalled Stereo Tool gives silence on the AES67 output and counts gaps, then the bypass refills it") {
@@ -4938,6 +5289,115 @@ TEST_CASE("encoder engine: a repeating warning is logged first, then at most eve
   CHECK(w.due(26 * 60 * kSecond, kEvery));  // a new fault is logged at once
   w.reset();
   CHECK_FALSE(w.recovered());  // gone by itself: no recovery line
+}
+
+// ---- the Icecast network card (1.5): a changed icecast_interface_ip reconnects the streams and
+// the Icecast input, AES67 stays as it is ----
+
+TEST_CASE("encoder engine: a changed Icecast network card reconnects the streams, AES67 is untouched") {
+  be::testing::set_icecast_retry_schedule_ms({100});
+  struct Restore {
+    ~Restore() { be::testing::set_icecast_retry_schedule_ms({}); }
+  } restore;
+  FakeIcecast server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st;
+  st.id = "s1";
+  st.name = "Radio Karta";
+  be::InputConfig in;
+  in.sdp = make_sdp("Szum", "239.69.221.3", 15223);
+  in.latency_us = 20000;
+  st.inputs = {in};
+  st.streams = {stream("str1", be::Codec::Flac, 0, 48000, server.port(), "/k.ogg")};
+  cfg.stations = {st};
+  cfg = ready(cfg);
+
+  be::EncoderEngine engine(no_ptp());
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender sender(engine, "239.69.221.3", 15223, sig_a);
+  auto stream_status = [&] { return engine.status().stations[0].streams[0]; };
+  auto streaming = [&] { return stream_status().icecast.state == be::IcecastState::Streaming && stream_status().icecast.bytes_sent > 0; };
+  REQUIRE(wait_for(streaming, 10000));
+  const auto c1 = server.latest("/k.ogg");
+  REQUIRE(c1);
+  const be::EncoderStatus before = engine.status();
+
+  // another card (this computer's own loopback address): the stream goes over a new connection
+  cfg.icecast_interface_ip = kLoopback;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] {
+    const auto c = server.latest("/k.ogg");
+    return c && c->id != c1->id && streaming();
+  }, 10000));
+  CHECK_FALSE(c1->open.load());
+  CHECK(stream_status().started_ns != before.stations[0].streams[0].started_ns);
+  // AES67 side: the station and its input are the same ones
+  const be::EncoderStatus after = engine.status();
+  CHECK(after.stations[0].started_ns == before.stations[0].started_ns);
+  CHECK(after.stations[0].inputs[0].receiver_id == before.stations[0].inputs[0].receiver_id);
+
+  // the same card again: nothing restarts
+  const auto c2 = server.latest("/k.ogg");
+  const int64_t started = stream_status().started_ns;
+  engine.apply_config(ready(cfg));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CHECK(server.latest("/k.ogg")->id == c2->id);
+  CHECK(stream_status().started_ns == started);
+
+  // a card that is not there: the Polish error, and it keeps trying
+  cfg.icecast_interface_ip = "192.0.2.1";
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return stream_status().icecast.error == "karta sieciowa Icecast niedostępna (adres 192.0.2.1)"; }, 10000));
+  REQUIRE(wait_for([&] { return stream_status().icecast.reconnects >= 2; }, 10000));
+  CHECK(stream_status().icecast.error.find("hackme") == std::string::npos);
+  CHECK(engine.status().stations[0].inputs[0].receiver_id == before.stations[0].inputs[0].receiver_id);
+
+  // back to automatic: it streams again
+  cfg.icecast_interface_ip.clear();
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return streaming() && stream_status().icecast.error.empty(); }, 10000));
+}
+
+TEST_CASE("encoder engine: a changed Icecast network card reconnects the Icecast input, AES67 is untouched") {
+  const std::string group = "239.69.190.9";
+  constexpr uint16_t kInPort = 15298;
+  IceRetry retry(100);
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  cfg.stations = {source_station(group, kInPort, server.url())};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  const auto before = status_of(engine, "s1");
+  const int connections = server.connections();
+
+  cfg.icecast_interface_ip = kLoopback;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return server.connections() > connections && ice_playing(engine, "s1"); }, 20000));
+  const auto after = status_of(engine, "s1");
+  CHECK(after.started_ns == before.started_ns);
+  CHECK(after.inputs[0].receiver_id == before.inputs[0].receiver_id);
+
+  // not on this computer: the input's error and retries
+  cfg.icecast_interface_ip = "192.0.2.1";
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] {
+    const auto s = status_of(engine, "s1").icecast_input;
+    return s.state == be::IcecastInputStatus::State::Error && s.error == "karta sieciowa Icecast niedostępna (adres 192.0.2.1)" &&
+           s.reconnects >= 2;
+  }, 10000));
+  CHECK(status_of(engine, "s1").inputs[0].receiver_id == before.inputs[0].receiver_id);
+
+  // automatic again
+  cfg.icecast_interface_ip.clear();
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
 }
 
 #endif  // BAM_WITH_CODECS

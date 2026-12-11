@@ -1403,6 +1403,34 @@ TEST_CASE("encoder input: HTTP refusals give the Polish error texts and are retr
   }
 }
 
+TEST_CASE("encoder input: it connects from the configured local address (127.0.0.1)") {
+  InputHooks hooks({10000});
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>&) {
+    send_text(s, "HTTP/1.0 404 Not Found\r\n\r\n");
+  });
+  be::IcecastInput in(input_config(server.url()), be::encoder_user_agent(), "127.0.0.1");
+  REQUIRE(in_wait([&] { return server.connections() >= 1; }));  // the server saw a connection from 127.0.0.1
+  REQUIRE(in_wait([&] { return in.status().state == be::IcecastInputStatus::State::Error; }));
+  CHECK(in.status().error == "serwer odpowiedział 404");
+}
+
+TEST_CASE("encoder input: a local address that is not on this computer is the card error and is retried") {
+  InputHooks hooks({20});
+  FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>&) {
+    send_text(s, "HTTP/1.0 404 Not Found\r\n\r\n");
+  });
+  // 192.0.2.1 is TEST-NET-1: no card has it
+  be::IcecastInput in(input_config(server.url(), "dj", "tajne"), be::encoder_user_agent(), "192.0.2.1");
+  REQUIRE(in_wait([&] { return in.status().reconnects >= 2; }));  // keeps trying on the schedule
+  REQUIRE(in_wait([&] { return in.status().state == be::IcecastInputStatus::State::Error; }));
+  const auto st = in.status();
+  CHECK(st.error == "karta sieciowa Icecast niedostępna (adres 192.0.2.1)");
+  CHECK(st.error.find("tajne") == std::string::npos);
+  CHECK(server.connections() == 0);  // nothing reached the server
+  std::vector<float> block(480 * 2, 1.0f);
+  CHECK_FALSE(in.pull(block.data(), 480, 0.01));
+}
+
 TEST_CASE("encoder input: garbage instead of an HTTP reply is an error") {
   InputHooks hooks({10000});
   FakeServer server([&](bp::TcpStream& s, int, const std::string&, const std::atomic<bool>&) {

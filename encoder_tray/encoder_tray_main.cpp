@@ -138,6 +138,7 @@ void poll() {
       const int inputs = j.value("inputs_enabled", 0), signal = j.value("inputs_signal", 0);
       const std::string ptp = j.value("ptp", "freerun");
       const wchar_t* ptp_text = ptp == "locked"      ? L"zsynchronizowany"
+                                : ptp == "master"    ? L"master (ten komputer)"
                                 : ptp == "holdover"  ? L"holdover (brak mastera)"
                                 : ptp == "listening" ? L"synchronizacja…"
                                 : ptp == "disabled"  ? L"wyłączony (zegar lokalny)"

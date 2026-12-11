@@ -1765,6 +1765,15 @@ async function openSettings() {
   $("#set-iface").replaceChildren(...opts);
   $("#set-iface").value = c.interface_ip;
   $("#set-domain").value = c.ptp_domain;
+  const net = L.networkSettingsDefaults(c);
+  $("#set-role").replaceChildren(...L.PTP_ROLES.map((r) => el("option", { value: r.value }, r.label)));
+  $("#set-role").value = net.ptp_role;
+  $("#set-prio1").value = net.ptp_priority1;
+  $("#set-prio2").value = net.ptp_priority2;
+  renderSettingsRole();
+  $("#set-icecast-iface").replaceChildren(...L.interfaceOptions(ifs, net.icecast_interface_ip, L.ICECAST_IFACE_AUTO)
+    .map((o) => el("option", { value: o.value }, o.label)));
+  $("#set-icecast-iface").value = net.icecast_interface_ip;
   $("#set-port").value = c.http_port;
   $("#set-bind").value = c.http_bind;
   $("#set-st-port").min = LIM.webPortBaseMin;
@@ -1778,6 +1787,22 @@ async function openSettings() {
   $("#dlg-settings").showModal();
 }
 $("#open-settings").addEventListener("click", openSettings);
+
+// The hint and the warning of the PTP role, and the priority fields (off for "tylko slave").
+function renderSettingsRole() {
+  const role = $("#set-role").value;
+  $("#set-role-hint").textContent = L.ptpRoleHint(role);
+  $("#set-role-hint").classList.toggle("warn-text", role === "preferred");
+  const warning = L.ptpRoleWarning(role, $("#set-iface").value === "");
+  $("#set-role-warning").textContent = warning;
+  $("#set-role-warning").hidden = !warning;
+  $("#set-prio1").disabled = $("#set-prio2").disabled = !L.ptpPrioritiesEnabled(role);
+}
+$("#set-iface").addEventListener("change", renderSettingsRole);  // the warning asks for a card by hand while it is "automatycznie"
+$("#set-role").addEventListener("change", () => {
+  $("#set-prio1").value = L.priority1ForRole($("#set-role").value, $("#set-prio1").value);  // the text: empty = unset, never 0
+  renderSettingsRole();
+});
 
 // The default Stereo Tool key: write-only ("" = keep), "Usuń klucz" sends stereotool_default_key_clear.
 function renderSettingsKey() {
@@ -1797,33 +1822,56 @@ function renderSettingsKey() {
 $("#set-st-key-clear").addEventListener("click", () => { state.settingsKeyClear = !state.settingsKeyClear; renderSettingsKey(); });
 $("#dlg-settings").addEventListener("close", () => { $("#set-st-key").value = ""; });
 
+// Shows the errors of a refused save, scrolls them into view and focuses the first field that
+// the server names (issue.field) when the settings form has a control for it.
+function showSettingsErrors(messages, fields = []) {
+  $("#set-error").replaceChildren(...messages.map((m) => el("li", {}, m)));
+  $("#set-error").hidden = false;
+  $("#set-error").scrollIntoView({ block: "nearest" });
+  for (const f of fields) {
+    const sel = L.settingsFieldControl(f);
+    const ctl = sel && $(sel);
+    if (!ctl) continue;
+    // a disabled priority field (role "tylko slave") cannot take the focus: show the role instead
+    (ctl.disabled && f.startsWith("ptp_priority") ? $("#set-role") : ctl).focus();
+    break;
+  }
+}
+
 $("#settings-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const c = state.config;
+  const net = L.ptpSettingsCheck({ role: $("#set-role").value, prio1: $("#set-prio1").value, prio2: $("#set-prio2").value });
+  if (net.errors.length) {
+    showSettingsErrors(net.errors, [!L.checkPtpPriority($("#set-prio1").value, "").ok ? "ptp_priority1" : "ptp_priority2"]);
+    return;
+  }
   const next = {
     interface_ip: $("#set-iface").value,
     ptp_domain: Math.trunc(L.parseNumber($("#set-domain").value)),
+    ...net.values,
+    icecast_interface_ip: $("#set-icecast-iface").value,
     http_bind: $("#set-bind").value.trim(),
     http_port: Math.trunc(L.parseNumber($("#set-port").value)),
     stereotool_web_port_base: Math.trunc(L.parseNumber($("#set-st-port").value)),
     meter_reference_dbfs: Math.trunc(L.parseNumber($("#set-meter-ref").value)),
   };
-  // only what changed is sent: PUT /api/config keeps every key left out
-  const body = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== c[k]));
+  // a save sends every field of the form (rule R4); nothing is saved when nothing changed
+  const was = { ...c, ...L.networkSettingsDefaults(c) };
+  const changed = Object.entries(next).some(([k, v]) => v !== was[k]);
+  const body = { ...next };
   const keyText = $("#set-st-key").value;
   if (state.settingsKeyClear) {
     body.stereotool_default_key_clear = true;
   } else if (keyText.trim()) {
     const why = L.keyShapeError(keyText);
     if (why) {
-      $("#set-error").replaceChildren(el("li", {}, `Domyślny klucz Stereo Tool ${why}`));
-      $("#set-error").hidden = false;
-      $("#set-st-key").focus();
+      showSettingsErrors([`Domyślny klucz Stereo Tool ${why}`], ["stereotool_default_key"]);
       return;
     }
     body.stereotool_default_key = keyText.trim();
   }
-  if (!Object.keys(body).length) { $("#dlg-settings").close(); return; }
+  if (!changed && !keyText.trim() && !state.settingsKeyClear) { $("#dlg-settings").close(); return; }
   body.meter_reference_dbfs = next.meter_reference_dbfs;  // always sent with a save, like every other field of a record
   for (const k of ["ptp_domain", "http_port", "stereotool_web_port_base"]) if (k in body && Number.isNaN(body[k])) body[k] = -1;  // the server names the field
   if (Number.isNaN(body.meter_reference_dbfs)) body.meter_reference_dbfs = 1;  // out of range (-24 to 0): the server names the field
@@ -1831,8 +1879,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
   const r = await api("/api/config", { method: "PUT", body: JSON.stringify(body) });
   if (!r.ok) {
     const list = r.data?.issues?.length ? r.data.issues.map((x) => x.message) : [r.data?.error || "Błąd zapisu"];
-    $("#set-error").replaceChildren(...list.map((m) => el("li", {}, m)));
-    $("#set-error").hidden = false;
+    showSettingsErrors(list, (r.data?.issues || []).map((x) => x.field));
     return;
   }
   $("#dlg-settings").close();
@@ -1995,6 +2042,7 @@ const PTP_LABELS = {
 };
 
 function ptpText(p) {
+  if (L.ptpRoleStatus(p).isMaster) return "master: ten komputer";
   if (p.state === "locked") return `zsynchronizowany z ${p.master || "?"}`;
   if (p.state === "freerun") return "brak mastera PTP: zegar tego komputera (free-run)";
   return (PTP_LABELS[p.state] || ["?"])[0];
@@ -2003,8 +2051,9 @@ function ptpText(p) {
 function applyLive() {
   const live = state.live;
   if (!live || !state.config) return;
-  const [ptpLabel, ptpKind] = PTP_LABELS[live.ptp.state] || ["?", "err"];
-  setPill("#pill-ptp", ptpLabel, ptpKind, `Zegar PTP: ${ptpText(live.ptp)}${live.ptp.error ? `\n${live.ptp.error}` : ""}`);
+  const ptpRole = L.ptpRoleStatus(live.ptp);
+  const [ptpLabel, ptpKind] = ptpRole.isMaster ? ["master", "ok"] : PTP_LABELS[live.ptp.state] || ["?", "err"];
+  setPill("#pill-ptp", ptpLabel, ptpKind, `Zegar PTP: ${ptpText(live.ptp)}\nRola: ${ptpRole.roleLabel}${live.ptp.error ? `\n${live.ptp.error}` : ""}`);
   setPill("#pill-iface", live.interface_ip || "brak", null);
   let inOn = 0, inAll = 0, strOn = 0, strAll = 0;
   const stations = new Map(live.stations.map((s) => [s.id, s]));
@@ -2096,14 +2145,16 @@ function renderStats() {
   const live = state.live;
   if (!live) return;
   const p = live.ptp;
+  const ptpRole = L.ptpRoleStatus(p);
   const kv = (dl, rows) => dl.replaceChildren(...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))]));
   const fmtUs = (v) => `${L.fmtNum(v, 1)} µs`;
   kv($("#ptp-kv"), [
     ["Stan", ptpText(p)],
-    ["Zegar", p.free_run ? "własny (free-run)" : "PTP"],
+    ["Rola", ptpRole.roleLabel],
+    ["Zegar", ptpRole.isMaster ? "PTP (nadaje ten komputer)" : p.free_run ? "własny (free-run)" : "PTP"],
     ["Domena", p.domain],
-    ["Grandmaster", p.grandmaster || "—"],
-    ["Master", p.master || "—"],
+    ["Grandmaster", ptpRole.isMaster ? L.ptpSelfLabel(p.grandmaster) : p.grandmaster || "—"],
+    ["Master", ptpRole.isMaster ? L.ptpSelfLabel(p.master) : p.master || "—"],
     ["Odchyłka", p.has_master ? fmtUs(p.offset_us) : "—"],
     ["Opóźnienie ścieżki", p.has_master ? fmtUs(p.path_delay_us) : "—"],
     ["Korekta częstotliwości", `${L.fmtNum(p.rate_ppm, 3)} ppm`],

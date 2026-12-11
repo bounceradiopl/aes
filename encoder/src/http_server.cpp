@@ -162,14 +162,15 @@ json meter_levels_json(const MeterLevels& l) {
 
 int64_t uptime_s(int64_t started_ns, int64_t now_ns) { return started_ns > 0 ? (now_ns - started_ns) / 1'000'000'000 : 0; }
 
-// "locked" | "holdover" | "listening" (acquiring a master) | "freerun" (no master) | "disabled"
+// "locked" | "master" (this computer is the PTP master) | "holdover" | "listening" (acquiring a master)
+// | "freerun" (no master) | "disabled"
 const char* ptp_state_code(const EncoderStatus& s) {
   if (!s.ptp_enabled) return "disabled";
   switch (s.ptp.state) {
     case PtpState::Locked: return "locked";
     case PtpState::Holdover: return "holdover";
     case PtpState::Listening: return s.ptp.steps > 0 ? "listening" : "freerun";
-    case PtpState::Master: return "master";  // not used: the encoder is slave only
+    case PtpState::Master: return "master";
   }
   return "freerun";
 }
@@ -297,6 +298,10 @@ json ptp_json(const EncoderStatus& s) {
   return {{"enabled", s.ptp_enabled},
           {"state", ptp_state_code(s)},
           {"free_run", s.ptp_free_run},
+          {"role", ptp_role_name(s.ptp_role)},  // "slave" | "auto" | "preferred" (the configured one)
+          {"priority1", s.ptp_priority1},
+          {"priority2", s.ptp_priority2},
+          {"master_self", s.ptp_master_self},  // this computer is the PTP master right now
           {"error", s.ptp_error},
           {"has_master", s.ptp.has_master},
           {"grandmaster", s.ptp.has_master ? s.ptp.grandmaster.to_string() : ""},
@@ -764,6 +769,20 @@ std::string export_file_name() {
   return "bounce-encoder-" + computer + "-" + format_time(local_time(now_time()), "%Y-%m-%d") + ".json";
 }
 
+// Whether `ip` is an IPv4 address of one of this computer's network cards (loopback included).
+bool address_on_this_computer(const std::string& ip) {
+  for (const auto& i : platform::list_interfaces())
+    if (i.ipv4 == ip) return true;
+  return false;
+}
+
+// The Icecast network card is checked when it changes (a card that is gone later does not block
+// other saves; the streams just report it). Empty = automatic, always fine.
+bool icecast_interface_missing(const EncoderConfig& next, const EncoderConfig& prev) {
+  return !next.icecast_interface_ip.empty() && next.icecast_interface_ip != prev.icecast_interface_ip &&
+         !address_on_this_computer(next.icecast_interface_ip);
+}
+
 // The stations of a configuration in the file form, by id (compared field by field, secrets included,
 // in memory only).
 std::map<std::string, json> stations_by_id(const EncoderConfig& c) {
@@ -775,10 +794,22 @@ std::map<std::string, json> stations_by_id(const EncoderConfig& c) {
 
 std::string station_label(const std::string& name, const std::string& id) { return name.empty() ? id : name; }
 
-// The global settings an import changes (names of the configuration keys, never values).
+// The role as the panel's settings select names it.
+std::string ptp_role_label_pl(PtpRole r) {
+  switch (r) {
+    case PtpRole::Slave: return "tylko slave";
+    case PtpRole::Auto: return "automatyczna";
+    case PtpRole::Preferred: return "preferowany master";
+  }
+  return "tylko slave";
+}
+
+// The global settings an import changes (names of the configuration keys, never values). The PTP
+// role and priorities are never imported (ruling 1.5-R5), so they never appear here.
 json settings_changed(const EncoderConfig& prev, const EncoderConfig& next) {
   json out = json::array();
   if (next.interface_ip != prev.interface_ip) out.push_back("interface_ip");
+  if (next.icecast_interface_ip != prev.icecast_interface_ip) out.push_back("icecast_interface_ip");
   if (next.ptp_domain != prev.ptp_domain) out.push_back("ptp_domain");
   if (next.http_bind != prev.http_bind) out.push_back("http_bind");
   if (next.http_port != prev.http_port) out.push_back("http_port");
@@ -957,6 +988,9 @@ struct EncoderHttpServer::Impl {
     merge_passwords(*next, prev);
     std::vector<std::string> notices = normalize_config(*next);
     std::vector<EncoderConfigIssue> issues = validate_config(*next);
+    if (issues.empty() && icecast_interface_missing(*next, prev))
+      issues.push_back({"icecast_interface_ip", "Karta sieciowa Icecast: adresu " + next->icecast_interface_ip +
+                                                    " nie ma na tym komputerze — wybierz kartę z listy albo „automatycznie”"});
     if (issues.empty()) issues = missing_presets(*next, prev);
     if (!issues.empty()) {
       explain_dropped_passwords(issues, *next, prev);
@@ -1064,6 +1098,21 @@ struct EncoderHttpServer::Impl {
     merge_passwords(*next, prev);
 
     json warnings = json::array();
+    // The PTP role and priorities belong to this computer (ruling 1.5-R5): an import never changes
+    // them, so a file made on another computer cannot turn this one into a clock master. Export still
+    // writes them. Done before validation: priorities that are not imported cannot refuse the import.
+    if (file.contains("ptp_role") || file.contains("ptp_priority1") || file.contains("ptp_priority2")) {
+      if (next->ptp_role != prev.ptp_role || next->ptp_priority1 != prev.ptp_priority1 || next->ptp_priority2 != prev.ptp_priority2)
+        warnings.push_back({{"field", "ptp_role"},
+                            {"message", "Rola i priorytety PTP z pliku („" + ptp_role_label_pl(next->ptp_role) + "”, " +
+                                            std::to_string(next->ptp_priority1) + "/" + std::to_string(next->ptp_priority2) +
+                                            ") nie zostały przeniesione — ten komputer zostaje „" + ptp_role_label_pl(prev.ptp_role) + "” " +
+                                            std::to_string(prev.ptp_priority1) + "/" + std::to_string(prev.ptp_priority2) +
+                                            ". Zmień je w Ustawieniach, jeśli trzeba."}});
+    }
+    next->ptp_role = prev.ptp_role;
+    next->ptp_priority1 = prev.ptp_priority1;
+    next->ptp_priority2 = prev.ptp_priority2;
     std::vector<std::pair<size_t, std::string>> disabled_streams;  // station index, mount (the label needs the id normalize_config gives)
     for (size_t i = 0; i < next->stations.size(); ++i) {
       StationConfig& st = next->stations[i];
@@ -1089,6 +1138,13 @@ struct EncoderHttpServer::Impl {
                           {"message", "Stacja " + station_name(st, i) + ": processing Stereo Tool zaimportowano jako wyłączony, bo brakuje klucza licencji (wpisz go i włącz processing)"}});
     }
     std::vector<EncoderConfigIssue> issues = validate_config(*next);
+    // the card of another computer does not stop an import either: Icecast goes back to "automatically"
+    if (issues.empty() && icecast_interface_missing(*next, prev)) {
+      warnings.push_back({{"field", "icecast_interface_ip"},
+                          {"message", "Karta sieciowa Icecast: adresu " + next->icecast_interface_ip +
+                                          " nie ma na tym komputerze — zaimportowano wybór „automatycznie”"}});
+      next->icecast_interface_ip.clear();
+    }
     // a preset that is not on this computer does not stop an import (R13): processing comes in off
     if (issues.empty())
       for (const size_t i : stations_missing_preset(*next, prev)) {
@@ -1715,7 +1771,10 @@ std::optional<IssuePlace> issue_place(const std::string& field) {
 void reset_global(EncoderConfig& c, const std::string& field) {
   const EncoderConfig d = default_encoder_config();
   if (field == "interface_ip") c.interface_ip = d.interface_ip;
+  if (field == "icecast_interface_ip") c.icecast_interface_ip = d.icecast_interface_ip;
   if (field == "ptp_domain") c.ptp_domain = d.ptp_domain;
+  if (field == "ptp_priority1") c.ptp_priority1 = d.ptp_priority1;
+  if (field == "ptp_priority2") c.ptp_priority2 = d.ptp_priority2;
   if (field == "http_bind") {
     // fail closed: a mistyped address must not open the panel on every interface
     c.http_bind = "127.0.0.1";
@@ -1755,8 +1814,10 @@ EncoderConfig startup_config(const std::string& path) {
   std::string err;
   bool missing = false;
   EncoderConfig cfg = default_encoder_config();
-  if (auto loaded = load_config_file(path, &err, &missing)) {
+  std::string role_warning;
+  if (auto loaded = load_config_file(path, &err, &missing, &role_warning)) {
     cfg = std::move(*loaded);
+    if (!role_warning.empty()) log_warning("Plik konfiguracji: " + role_warning);
   } else {
     if (missing) {
       log_info("Brak pliku konfiguracji, tworzę domyślny: " + path);

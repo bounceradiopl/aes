@@ -185,7 +185,8 @@ void set_icecast_input_retry_schedule_ms(std::vector<int> schedule) {
 void set_icecast_input_read_timeout_ms(int ms) { g_read_timeout_override = ms; }
 }  // namespace testing
 
-IcecastInput::IcecastInput(IcecastInputConfig cfg, std::string user_agent) : cfg_(std::move(cfg)), user_agent_(std::move(user_agent)) {
+IcecastInput::IcecastInput(IcecastInputConfig cfg, std::string user_agent, std::string local_ip)
+    : cfg_(std::move(cfg)), user_agent_(std::move(user_agent)), local_ip_(std::move(local_ip)) {
   if (!cfg_.enabled) return;
   std::string error;
   const auto url = parse_icecast_url(cfg_.url, &error);
@@ -293,9 +294,9 @@ void IcecastInput::run() {
 
 bool IcecastInput::connect_to(platform::TcpStream& out, std::string& error) {
   auto job = std::make_shared<ConnectJob>();
-  auto work = [job, host = host_, port = port_] {
+  auto work = [job, host = host_, port = port_, local_ip = local_ip_] {
     std::string err;
-    auto s = platform::TcpStream::connect(host, port, kConnectTimeoutMs, &err);
+    auto s = platform::TcpStream::connect(host, port, kConnectTimeoutMs, &err, local_ip);
     std::lock_guard lk(job->m);
     job->stream = std::move(s);
     job->error = std::move(err);
@@ -319,8 +320,9 @@ bool IcecastInput::connect_to(platform::TcpStream& out, std::string& error) {
     job->cv.wait_for(lk, milliseconds(kSliceMs));
   }
   if (!job->stream) {
-    error = job->error.rfind("nie można rozwiązać", 0) == 0 ? "nie znaleziono serwera " + header_value(host_)
-                                                            : std::string(kIcecastErrUnreachable);
+    if (job->error.rfind("nie można rozwiązać", 0) == 0) error = "nie znaleziono serwera " + header_value(host_);
+    else if (job->error.rfind(platform::kTcpBindErrorPrefix, 0) == 0) error = icecast_card_error(local_ip_);
+    else error = std::string(kIcecastErrUnreachable);
     return false;
   }
   out = std::move(*job->stream);

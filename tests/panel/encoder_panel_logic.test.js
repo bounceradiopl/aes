@@ -758,3 +758,122 @@ test("1.4 import errors: the preview shape and the plain { error } shape both re
   assert.deepEqual(L.importErrors(500, "oops"), ["Błąd importu (HTTP 500)"]);
   assert.deepEqual(L.importErrors(400, { errors: [] }), ["Błąd importu (HTTP 400)"]);
 });
+
+test("1.5 PTP role: labels, hints, default for an old configuration", () => {
+  assert.deepEqual(L.PTP_ROLES.map((r) => r.value), ["slave", "auto", "preferred"]);
+  assert.equal(L.ptpRoleLabel("slave"), "tylko slave");
+  assert.equal(L.ptpRoleLabel("auto"), "automatyczna");
+  assert.equal(L.ptpRoleLabel("preferred"), "preferowany master");
+  assert.equal(L.ptpRoleLabel(undefined), "tylko slave");  // an old configuration or status
+  assert.equal(L.ptpRoleLabel(""), "tylko slave");
+  assert.equal(L.ptpRoleLabel("grandmaster"), "grandmaster");  // unknown: shown as it is
+  assert.equal(L.ptpRoleHint("slave"), "Komputer nigdy nie nadaje zegara PTP.");
+  assert.equal(L.ptpRoleHint("auto"), "Komputer zostaje masterem tylko wtedy, gdy w sieci nie ma lepszego zegara.");
+  assert.equal(L.ptpRoleHint("preferred"), "Uwaga: komputer może przejąć zegar całej sieci AoIP.");
+  assert.equal(L.ptpRoleHint("bogus"), "");
+});
+
+test("1.5 PTP role warning shows whenever the role is not slave", () => {
+  assert.equal(L.ptpRoleWarningVisible("slave"), false);
+  assert.equal(L.ptpRoleWarningVisible(undefined), false);
+  assert.equal(L.ptpRoleWarning("slave"), "");
+  for (const r of ["auto", "preferred", "weird"]) {
+    assert.equal(L.ptpRoleWarningVisible(r), true);
+    assert.equal(L.ptpRoleWarning(r),
+      "Jeśli masterem zegara w sieci ma być Orban, zostaw „tylko slave” — inaczej enkoder może przejąć zegar całej sieci.");
+  }
+  assert.equal(L.ptpPrioritiesEnabled("slave"), false);
+  assert.equal(L.ptpPrioritiesEnabled("auto"), true);
+  assert.equal(L.ptpPrioritiesEnabled("preferred"), true);
+});
+
+test("1.5 PTP priorities: 0 to 255, whole numbers; priority 1 follows the role like in BounceAES Master", () => {
+  for (const ok of ["0", "250", "255", " 128 "]) assert.equal(L.checkPtpPriority(ok, "P").ok, true, ok);
+  for (const bad of ["", "-1", "256", "1,5", "abc", "1000"]) {
+    const r = L.checkPtpPriority(bad, "Priorytet PTP 1");
+    assert.equal(r.ok, false, bad);
+    assert.equal(r.error, "Priorytet PTP 1: wpisz liczbę całkowitą od 0 do 255");
+  }
+  assert.equal(L.checkPtpPriority("42", "P").value, 42);
+  const good = L.ptpSettingsCheck({ role: "auto", prio1: "250", prio2: "128" });
+  assert.deepEqual(good, { values: { ptp_role: "auto", ptp_priority1: 250, ptp_priority2: 128 }, errors: [] });
+  const bad = L.ptpSettingsCheck({ role: "slave", prio1: "300", prio2: "x" });
+  assert.deepEqual(bad.errors, ["Priorytet PTP 1: wpisz liczbę całkowitą od 0 do 255", "Priorytet PTP 2: wpisz liczbę całkowitą od 0 do 255"]);
+  assert.equal(L.priority1ForRole("preferred", 250), 100);
+  assert.equal(L.priority1ForRole("auto", 100), 250);
+  assert.equal(L.priority1ForRole("preferred", 77), 77);
+  assert.equal(L.priority1ForRole("slave", 250), 250);
+});
+
+test("1.5 priority 1 on a role change: empty or invalid is unset and gets the role default, never 0", () => {
+  for (const unset of ["", "  ", "abc", "1,5", "-1", "256", NaN, null, undefined, 1.5]) {
+    assert.equal(L.priority1ForRole("slave", unset), 250, String(unset));
+    assert.equal(L.priority1ForRole("auto", unset), 250, String(unset));
+    assert.equal(L.priority1ForRole("preferred", unset), 100, String(unset));
+  }
+  assert.equal(L.priority1ForRole("preferred", ""), 100);
+  assert.equal(L.priority1ForRole("auto", "100"), 250);
+  assert.equal(L.priority1ForRole("preferred", " 250 "), 100);
+  assert.equal(L.priority1ForRole("auto", "0"), 0);  // a typed 0 is a real value
+  assert.equal(L.priority1ForRole("slave", 100), 100);  // preferred -> slave keeps 100 (a slave never sends)
+  assert.equal(L.priority1ForRole("slave", "100"), 100);
+});
+
+test("1.5 the settings control that a server error names", () => {
+  for (const [f, id] of [["ptp_priority1", "#set-prio1"], ["ptp_priority2", "#set-prio2"], ["icecast_interface_ip", "#set-icecast-iface"],
+    ["ptp_domain", "#set-domain"], ["interface_ip", "#set-iface"]]) assert.equal(L.settingsFieldControl(f), id, f);
+  assert.equal(L.settingsFieldControl(""), "");
+  assert.equal(L.settingsFieldControl("stations"), "");
+  assert.equal(L.settingsFieldControl("constructor"), "");
+});
+
+test("1.5 network settings defaults and the interface options", () => {
+  assert.deepEqual(L.networkSettingsDefaults({}), { ptp_role: "slave", ptp_priority1: 250, ptp_priority2: 128, icecast_interface_ip: "" });
+  assert.deepEqual(L.networkSettingsDefaults({ ptp_role: "preferred", ptp_priority1: 0, ptp_priority2: 0, icecast_interface_ip: "10.0.0.5" }),
+    { ptp_role: "preferred", ptp_priority1: 0, ptp_priority2: 0, icecast_interface_ip: "10.0.0.5" });  // 0 is a value, not "missing"
+  const ifs = [{ name: "en0", description: "Ethernet", ipv4: "192.168.1.10", up: true }, { name: "en1", ipv4: "10.0.0.2", up: false }, { name: "lo0", ipv4: "" }];
+  const opts = L.interfaceOptions(ifs, "", L.ICECAST_IFACE_AUTO);
+  assert.deepEqual(opts, [
+    { value: "", label: "automatycznie (system)" },
+    { value: "192.168.1.10", label: "192.168.1.10 · Ethernet" },
+    { value: "10.0.0.2", label: "10.0.0.2 · en1 (rozłączona)" },
+  ]);
+  // a configured address that is gone stays selectable
+  const gone = L.interfaceOptions(ifs, "172.16.0.9", L.ICECAST_IFACE_AUTO);
+  assert.deepEqual(gone[gone.length - 1], { value: "172.16.0.9", label: "172.16.0.9 (obecne ustawienie)" });
+  assert.equal(L.interfaceOptions(null, "", "auto").length, 1);
+});
+
+test("1.5 status mapping: ptp.role and ptp.master_self (the one place to adjust)", () => {
+  assert.deepEqual(L.ptpRoleStatus({ role: "preferred", master_self: true, enabled: true }), { role: "preferred", roleLabel: "preferowany master", isMaster: true });
+  assert.deepEqual(L.ptpRoleStatus({ role: "auto", master_self: false }), { role: "auto", roleLabel: "automatyczna", isMaster: false });
+  assert.deepEqual(L.ptpRoleStatus({}), { role: "slave", roleLabel: "tylko slave", isMaster: false });  // an older service
+  assert.deepEqual(L.ptpRoleStatus(null), { role: "slave", roleLabel: "tylko slave", isMaster: false });
+  assert.equal(L.ptpRoleStatus({ role: "auto", master_self: true, enabled: false }).isMaster, false);  // PTP off: never a master
+  assert.equal(L.ptpRoleStatus({ role: "auto", master_self: "yes" }).isMaster, false);  // only a real true
+});
+
+test("1.5 import preview: the PTP role is never listed as changed, the server's warning is shown", () => {
+  const lines = L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["icecast_interface_ip"] });
+  assert.match(lines.map((l) => l.text).join("\n"), /karta sieciowa Icecast/);
+  // an old service that still lists the role: no claim that the computer may start sending the clock
+  const old = L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["ptp_role", "ptp_priority1"] });
+  assert.equal(old.some((l) => /nadawa/.test(l.text)), false);
+  const msg = "Rola i priorytety PTP z pliku („preferowany master”, 100/128) nie zostały przeniesione — ten komputer zostaje „tylko slave” 250/128. Zmień je w Ustawieniach, jeśli trzeba.";
+  const withWarning = L.importPreviewLines({ ok: true, stations: {}, settings_changed: [], warnings: [{ field: "ptp_role", message: msg }] });
+  assert.deepEqual(withWarning.filter((l) => l.kind === "warn").map((l) => l.text), [msg]);
+});
+
+test("1.5 role warning asks for an AoIP card chosen by hand while the card is automatic", () => {
+  assert.equal(L.ptpRoleWarning("slave", true), "");
+  assert.equal(L.ptpRoleWarning("auto", false), L.PTP_ROLE_WARNING);
+  assert.equal(L.ptpRoleWarning("auto"), L.PTP_ROLE_WARNING);
+  assert.equal(L.ptpRoleWarning("preferred", true), `${L.PTP_ROLE_WARNING} Wybierz kartę sieciową AoIP ręcznie.`);
+  assert.equal(L.ptpRoleWarningVisible("preferred"), true);
+});
+
+test("1.5 statistics: the master line names this computer with its clock identity", () => {
+  assert.equal(L.ptpSelfLabel("3a-1c-9f-ff-fe-52-7b-e0"), "ten komputer (3a-1c-9f-ff-fe-52-7b-e0)");
+  assert.equal(L.ptpSelfLabel(""), "ten komputer");
+  assert.equal(L.ptpSelfLabel(undefined), "ten komputer");
+});

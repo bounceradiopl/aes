@@ -108,12 +108,12 @@ void AudioQueue::wake() {
 
 // ---- StreamWorker ----
 
-std::string stream_key(const StreamConfig& s, const std::string& station_name) {
+std::string stream_key(const StreamConfig& s, const std::string& station_name, const std::string& local_ip) {
   // everything but the gain (applied live); a lossless stream has no bitrate
   const bool lossless = codec_limits(s.codec).lossless;
   return std::string(codec_name(s.codec)) + '|' + (lossless ? std::string("-") : std::to_string(s.bitrate_kbps)) + '|' +
          std::to_string(s.sample_rate) + '|' + s.host + '|' + std::to_string(s.port) + '|' + s.mount + '|' + s.user + '|' +
-         s.password + '|' + station_name;
+         s.password + '|' + station_name + '|' + local_ip;
 }
 
 size_t icecast_queue_limit(const StreamConfig& s) {
@@ -122,9 +122,9 @@ size_t icecast_queue_limit(const StreamConfig& s) {
   return std::max(kMinIcecastQueue, five_s);
 }
 
-StreamWorker::StreamWorker(const StreamConfig& cfg, const std::string& station_name)
+StreamWorker::StreamWorker(const StreamConfig& cfg, const std::string& station_name, const std::string& local_ip)
     : cfg_(cfg),
-      key_(stream_key(cfg, station_name)),
+      key_(stream_key(cfg, station_name, local_ip)),
       started_ns_(platform::monotonic_ns()),
       queue_(kQueueFrames),
       gain_db_(cfg.gain_db) {
@@ -155,6 +155,7 @@ StreamWorker::StreamWorker(const StreamConfig& cfg, const std::string& station_n
   t.password = cfg.password;
   t.station_name = station_name;
   t.content_type = codec_content_type(cfg.codec);
+  t.local_ip = local_ip;
   client_ = std::make_unique<IcecastClient>(std::move(t), icecast_queue_limit(cfg));
   client_->on_reconnect([this] { restart_.store(true); });  // client thread: only the flag
   active_ = true;

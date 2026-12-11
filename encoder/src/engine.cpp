@@ -237,6 +237,7 @@ struct StationRuntime {
   std::shared_ptr<IcecastInput> ice;
   std::shared_ptr<DelayLine> ice_delay;
   std::string ice_url, ice_user, ice_password;  // as built (the password is a secret: compared, never logged)
+  std::string ice_local_ip;                     // the Icecast network card it was built with
   std::shared_ptr<const StationPlan::Icecast> ice_plan;
   // The failover (housekeeping, spec §6); the station thread crossfades to selector.playing().
   SourceSelector selector;
@@ -295,7 +296,7 @@ struct EncoderEngine::Impl {
 
   void apply(const EncoderConfig& next);
   void update_inputs(StationRuntime& rt, const StationConfig& sc);
-  void update_icecast(StationRuntime& rt, const StationConfig& sc);
+  void update_icecast(StationRuntime& rt, const StationConfig& sc, const std::string& local_ip);
   // Icecast inputs the engine let go of: ~IcecastInput joins its thread (up to ~0.2 s), so the last
   // reference is dropped here, outside the engine lock (drain_ice), once the station let go of its plan.
   std::vector<std::shared_ptr<IcecastInput>> ice_retired;  // under m
@@ -328,6 +329,12 @@ struct EncoderEngine::Impl {
   void update_aes67_sap();
   std::string build_aes67_sdp(const StationConfig& st) const;
   bool aes67_allowed() const { return ptp_ever_locked || !opts.aes67_require_ptp; }
+  // The media clock is good: locked to a master, or this computer is the master (role auto or preferred).
+  bool ptp_clock_ok() const {
+    if (!ptp) return false;
+    const PtpState st = ptp->status().state;
+    return st == PtpState::Locked || st == PtpState::Master;
+  }
   static uint32_t aes67_base(const StationRuntime& rt);  // the delay without the worker's own
   static uint32_t aes67_delay(const StationRuntime& rt);
   Aes67Status aes67_status(const StationConfig& sc, const StationRuntime* rt) const;
@@ -448,7 +455,7 @@ static bool keeps_worker(const EncoderConfig& next, const std::string& station_i
     if (sc.id != station_id) continue;
     if (!sc.enabled) return false;
     for (const StreamConfig& s : sc.streams)
-      if (s.id == w.config().id) return s.enabled && detail::stream_key(s, sc.name) == w.key();
+      if (s.id == w.config().id) return s.enabled && detail::stream_key(s, sc.name, next.icecast_interface_ip) == w.key();
     return false;
   }
   return false;
@@ -500,10 +507,10 @@ void EncoderEngine::Impl::update_inputs(StationRuntime& rt, const StationConfig&
 static const char* source_label(StationSource s) { return s == StationSource::Icecast ? "Icecast" : "AES67"; }
 
 // The station's Icecast input from sc.icecast_input (rt.cfg): built when switched on, rebuilt (with
-// a new delay line) for another address, login or password, dropped when switched off. Gain and
+// a new delay line) for another address, login, password or Icecast network card, dropped when switched off. Gain and
 // delay only change the plan. The selector gets the source settings; a switch of the main source
 // (or failover switched off) puts the main source on air at once, the station crossfades.
-void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig& sc) {
+void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig& sc, const std::string& local_ip) {
   const IcecastInputConfig& ic = sc.icecast_input;
   if (!ic.enabled) {
     retire_ice(std::move(rt.ice));
@@ -512,10 +519,12 @@ void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig
     rt.ice_url.clear();
     rt.ice_user.clear();
     rt.ice_password.clear();
+    rt.ice_local_ip.clear();
   } else {
-    if (!rt.ice || rt.ice_url != ic.url || rt.ice_user != ic.user || rt.ice_password != ic.password) {
+    if (!rt.ice || rt.ice_url != ic.url || rt.ice_user != ic.user || rt.ice_password != ic.password || rt.ice_local_ip != local_ip) {
       retire_ice(std::move(rt.ice));  // the old one stops outside the lock, once the station let go of it
-      rt.ice = std::make_shared<IcecastInput>(ic, encoder_user_agent());
+      rt.ice = std::make_shared<IcecastInput>(ic, encoder_user_agent(), local_ip);
+      rt.ice_local_ip = local_ip;
       rt.ice_delay = detail::make_delay_line();
       rt.ice_url = ic.url;
       rt.ice_user = ic.user;
@@ -919,10 +928,12 @@ void EncoderEngine::Impl::update_aes67_sender() {
 // Every kHousekeepingNs: the outputs send from the first PTP lock on (or at once when the test
 // option allows), and keep sending when the master is lost (holdover, logged).
 void EncoderEngine::Impl::aes67_housekeeping() {
-  const bool locked = ptp && ptp->status().state == PtpState::Locked;
+  const bool locked = ptp_clock_ok();
   if (locked && !ptp_ever_locked) {
     ptp_ever_locked = true;
-    if (aes67_sender && opts.aes67_require_ptp) log_info("Wyjście AES67: zegar PTP zsynchronizowany, wyjścia nadają");
+    if (aes67_sender && opts.aes67_require_ptp)
+      log_info(ptp->status().state == PtpState::Master ? "Wyjście AES67: ten komputer jest masterem PTP, wyjścia nadają"
+                                                       : "Wyjście AES67: zegar PTP zsynchronizowany, wyjścia nadają");
   }
   if (aes67_sender) aes67_sender->set_allowed(aes67_allowed());
   // a card that was not up yet at start: tried again like the inputs
@@ -1037,7 +1048,9 @@ void EncoderEngine::Impl::apply(const EncoderConfig& next) {
   iface = next_iface;
   if (opts.enable_ptp && (!ptp || ptp->domain() != next.ptp_domain || ptp->iface() != iface)) {
     ptp.reset();
-    ptp = std::make_unique<PtpClient>(clock, next.ptp_domain, iface);
+    ptp = std::make_unique<PtpClient>(clock, next.ptp_domain, iface, detail::ptp_local_from(next));
+  } else if (ptp) {
+    ptp->set_local(detail::ptp_local_from(next));  // role and priorities apply live (no-op when unchanged)
   }
 
   // Every stream that goes away or changes is stopped first, before any replacement connects:
@@ -1073,14 +1086,14 @@ void EncoderEngine::Impl::apply(const EncoderConfig& next) {
     }
     rt->cfg = sc;
     update_inputs(*rt, sc);
-    update_icecast(*rt, sc);
+    update_icecast(*rt, sc, next.icecast_interface_ip);
     for (const StreamConfig& s : sc.streams) {
       if (!s.enabled) continue;
       if (auto it = rt->streams.find(s.id); it != rt->streams.end()) {
         if (it->second->gain_db() != s.gain_db) it->second->set_gain_db(s.gain_db);  // live, ramped
         continue;
       }
-      auto w = std::make_shared<StreamWorker>(s, sc.name);
+      auto w = std::make_shared<StreamWorker>(s, sc.name, next.icecast_interface_ip);
       if (w->active()) {
         log_info("Stacja \"" + sc.name + "\": strumień " + s.mount + " uruchomiony");
       } else {
@@ -1541,7 +1554,7 @@ Aes67Status EncoderEngine::Impl::aes67_status(const StationConfig& sc, const Sta
   } else if (!aes67_allowed()) {
     a.state = Aes67State::WaitingForPtp;
     a.reason = opts.enable_ptp ? "czeka na zegar PTP" : "PTP wyłączony — wyjście AES67 wymaga zegara PTP";
-  } else if (ptp_ever_locked && !(ptp && ptp->status().state == PtpState::Locked)) {
+  } else if (ptp_ever_locked && !ptp_clock_ok()) {
     a.state = Aes67State::Holdover;
     a.reason = "zegar podtrzymany (brak mastera PTP)";
   } else {
@@ -1612,7 +1625,12 @@ EncoderStatus EncoderEngine::status() const {
     s.ptp = m.ptp->status();
     s.ptp_error = m.ptp->error();
   }
-  s.ptp_free_run = !m.ptp || s.ptp.state != PtpState::Locked;
+  s.ptp_role = m.config.ptp_role;
+  s.ptp_priority1 = m.config.ptp_priority1;
+  s.ptp_priority2 = m.config.ptp_priority2;
+  s.ptp_master_self = m.ptp && s.ptp.state == PtpState::Master;
+  // this computer's own clock is the network clock while it is the master: not free-running
+  s.ptp_free_run = !m.ptp || (s.ptp.state != PtpState::Locked && s.ptp.state != PtpState::Master);
   if (m.running) s.uptime_s = (platform::monotonic_ns() - m.started_ns) / 1'000'000'000;
   for (const StationConfig& sc : m.config.stations) s.stations.push_back(m.station_status(sc));
   s.stereotool = stereotool_peek();  // never loads the library for the status

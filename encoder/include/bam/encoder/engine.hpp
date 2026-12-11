@@ -5,7 +5,8 @@
 // Threads and handovers:
 //  - one network thread receives every input (an RxStream per input writing its own ring pair
 //    in process memory, 65536 frames);
-//  - the PTP thread runs a slave-only PtpPort (domain from the configuration); without a master
+//  - the PTP thread runs a PtpPort (domain, role and priorities from the configuration; the default
+//    role slave transmits only Delay_Req, auto/preferred may become the master); without a master
 //    the media clock free-runs on the local clock;
 //  - each enabled station runs a thread waking every 10 ms: it reads each input ring up to
 //    "now - receive latency", feeds the input's delay line, mixes, and copies the mix into the
@@ -272,7 +273,15 @@ struct EncoderStatus {
   bool ptp_enabled = true;
   // The media clock does not follow a PTP master right now: PTP is off or unavailable, no master
   // was found yet, it is still being acquired, or it was lost (holdover coasts on the last rate).
+  // (False while this computer is the PTP master: its clock is then the network clock.)
   bool ptp_free_run = true;
+  // The configured PTP role and priorities, and whether this computer is the master right now
+  // (ptp.state == Master); only the role slave never becomes one.
+  // Keep the explicit = PtpRole::Slave: the zero value of core's PtpRole is Auto, which is master-capable.
+  PtpRole ptp_role = PtpRole::Slave;
+  int ptp_priority1 = 250;
+  int ptp_priority2 = 128;
+  bool ptp_master_self = false;
   std::string ptp_error;     // Polish: PTP sockets unavailable, else empty
   PtpStatus ptp;
   int64_t uptime_s = 0;
