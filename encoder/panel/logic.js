@@ -636,6 +636,8 @@
     interface_ip: "karta sieciowa AoIP", ptp_domain: "domena PTP", http_bind: "adres panelu", http_port: "port panelu",
     meter_reference_dbfs: "poziom odniesienia mierników", stereotool_web_port_base: "port bazowy interfejsu WWW Stereo Tool",
     stereotool_default_key: "domyślny klucz licencji Stereo Tool",
+    ptp_role: "rola PTP", ptp_priority1: "priorytet PTP 1", ptp_priority2: "priorytet PTP 2",
+    icecast_interface_ip: "karta sieciowa Icecast",
   };
 
   const names = (list) => (list || []).map((n) => `„${n}”`).join(", ");
@@ -660,6 +662,8 @@
       out.push({ kind: "warn", text: "Zmienia się adres lub port panelu: nowy adres zadziała po ponownym uruchomieniu usługi, a panel pod starym adresem przestanie działać." });
     if (settings.includes("interface_ip"))
       out.push({ kind: "warn", text: "Zmienia się karta sieciowa AoIP: wejścia AES67 i zegar PTP przejdą na nią od razu." });
+    if (settings.includes("ptp_role"))
+      out.push({ kind: "warn", text: "Zmienia się rola PTP: komputer może zacząć nadawać zegar sieci AoIP. Jeśli masterem ma być inne urządzenie, rola musi pozostać „tylko slave”." });
     for (const d of p.streams_disabled || [])
       out.push({ kind: "warn", text: `Strumień ${d.mount ? `„${d.mount}” ` : ""}stacji „${d.station}” ${done ? "został wyłączony" : "zostanie wyłączony"}: brak hasła (wpisz je${done ? "" : " po imporcie"} i włącz strumień).` });
     for (const w of p.warnings || []) out.push({ kind: "warn", text: w.message });
@@ -675,6 +679,101 @@
     if (typeof data?.error === "string" && data.error) return [data.error];
     if (status === 413) return ["plik jest za duży (najwyżej 1 MB)"];
     return [`Błąd importu (HTTP ${status})`];
+  };
+
+  // ---------------------------------------------------------------- network and PTP clock (Bounce Encoder 1.5)
+  // The PTP roles of the settings (config key ptp_role), in the order of the select.
+  L.PTP_ROLES = [
+    { value: "slave", label: "tylko slave" },
+    { value: "auto", label: "automatyczna" },
+    { value: "preferred", label: "preferowany master" },
+  ];
+  L.PTP_ROLE_DEFAULT = "slave";
+  L.PTP_PRIORITY1_DEFAULT = 250;
+  L.PTP_PRIORITY2_DEFAULT = 128;
+  L.PTP_PRIORITY1_PREFERRED = 100;  // like BounceAES Master: a preferred master starts with a stronger priority 1
+
+  // The role as the settings and the statistics show it; an unknown or missing role is "slave" (an
+  // old configuration), a value this panel does not know is shown as it is.
+  L.ptpRoleValue = (role) => (role === undefined || role === null || role === "" ? L.PTP_ROLE_DEFAULT : String(role));
+  L.ptpRoleLabel = (role) => {
+    const v = L.ptpRoleValue(role);
+    const r = L.PTP_ROLES.find((x) => x.value === v);
+    return r ? r.label : v;
+  };
+
+  L.PTP_ROLE_HINTS = {
+    slave: "Komputer nigdy nie nadaje zegara PTP.",
+    auto: "Komputer zostaje masterem tylko wtedy, gdy w sieci nie ma lepszego zegara.",
+    preferred: "Uwaga: komputer może przejąć zegar całej sieci AoIP.",
+  };
+  L.ptpRoleHint = (role) => L.PTP_ROLE_HINTS[L.ptpRoleValue(role)] || "";
+
+  L.PTP_ROLE_WARNING = "Jeśli masterem zegara w sieci ma być Orban, zostaw „tylko slave” — inaczej enkoder może przejąć zegar całej sieci.";
+  // The warning is visible whenever the role is not "slave" (the text, "" when it is hidden).
+  L.ptpRoleWarning = (role) => (L.ptpRoleValue(role) === "slave" ? "" : L.PTP_ROLE_WARNING);
+  L.ptpRoleWarningVisible = (role) => L.ptpRoleWarning(role) !== "";
+
+  // The priorities mean nothing to a computer that is only a slave (the fields are disabled then).
+  L.ptpPrioritiesEnabled = (role) => L.ptpRoleValue(role) !== "slave";
+
+  // Priority 1 follows the role while the user has not changed it from the default of the other
+  // role (as in BounceAES Master). Returns the new priority 1.
+  L.priority1ForRole = (role, prio1) => {
+    if (role === "preferred" && prio1 === L.PTP_PRIORITY1_DEFAULT) return L.PTP_PRIORITY1_PREFERRED;
+    if (role === "auto" && prio1 === L.PTP_PRIORITY1_PREFERRED) return L.PTP_PRIORITY1_DEFAULT;
+    return prio1;
+  };
+
+  // A PTP priority field (text) checked: { ok, value, error }. A whole number from 0 to 255.
+  L.checkPtpPriority = (text, name) => {
+    const n = L.checkNumber(text, { integer: true });
+    if (!n.ok || n.value < 0 || n.value > 255)
+      return { ok: false, value: n.value, error: `${name}: wpisz liczbę całkowitą od 0 do 255` };
+    return { ok: true, value: n.value, error: "" };
+  };
+
+  // The values of the network and clock fields of a settings form (texts as typed) checked: { values, errors }.
+  L.ptpSettingsCheck = ({ role, prio1, prio2 }) => {
+    const errors = [];
+    const r = L.ptpRoleValue(role);
+    const a = L.checkPtpPriority(prio1, "Priorytet PTP 1");
+    const b = L.checkPtpPriority(prio2, "Priorytet PTP 2");
+    if (!a.ok) errors.push(a.error);
+    if (!b.ok) errors.push(b.error);
+    return { values: { ptp_role: r, ptp_priority1: a.value, ptp_priority2: b.value }, errors };
+  };
+
+  // The options of an interface select: a first "automatic" option ("" = the system chooses), then
+  // each interface that has an IPv4 address, then the configured address when no interface has it
+  // now (a missing interface stays visible and selectable). `interfaces` is GET /api/interfaces.
+  L.interfaceOptions = (interfaces, current, autoLabel) => {
+    const list = (interfaces || []).filter((i) => i && i.ipv4);
+    const out = [{ value: "", label: autoLabel }, ...list.map((i) => ({
+      value: i.ipv4, label: `${i.ipv4} · ${i.description || i.name}${i.up ? "" : " (rozłączona)"}`,
+    }))];
+    if (current && !list.some((i) => i.ipv4 === current)) out.push({ value: current, label: `${current} (obecne ustawienie)` });
+    return out;
+  };
+  L.ICECAST_IFACE_AUTO = "automatycznie (system)";
+
+  // The settings sent with a save: always every field of the section (rule R4), taken from the
+  // current config for anything missing (an old configuration has no ptp_role and the like).
+  L.networkSettingsDefaults = (c) => ({
+    ptp_role: L.ptpRoleValue(c?.ptp_role),
+    ptp_priority1: c?.ptp_priority1 ?? L.PTP_PRIORITY1_DEFAULT,
+    ptp_priority2: c?.ptp_priority2 ?? L.PTP_PRIORITY2_DEFAULT,
+    icecast_interface_ip: c?.icecast_interface_ip ?? "",
+  });
+
+  // THE ONE PLACE where the live status JSON (the "ptp" object) is read for the role. If the service
+  // names the fields differently, change only this function. Reads ptp.role (string) and
+  // ptp.is_master (bool). Returns { role, roleLabel, isMaster }; a computer with PTP off is never a master.
+  L.ptpRoleStatus = (ptp) => {
+    const p = ptp || {};
+    const role = L.ptpRoleValue(p.role);
+    const isMaster = p.is_master === true && p.enabled !== false;
+    return { role, roleLabel: L.ptpRoleLabel(role), isMaster };
   };
 
   // ---------------------------------------------------------------- meter wall (spec §3)
