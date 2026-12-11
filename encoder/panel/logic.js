@@ -768,11 +768,11 @@
 
   // THE ONE PLACE where the live status JSON (the "ptp" object) is read for the role. If the service
   // names the fields differently, change only this function. Reads ptp.role (string) and
-  // ptp.is_master (bool). Returns { role, roleLabel, isMaster }; a computer with PTP off is never a master.
+  // ptp.master_self (bool: this computer is the PTP master right now). Returns { role, roleLabel, isMaster }; a computer with PTP off is never a master.
   L.ptpRoleStatus = (ptp) => {
     const p = ptp || {};
     const role = L.ptpRoleValue(p.role);
-    const isMaster = p.is_master === true && p.enabled !== false;
+    const isMaster = p.master_self === true && p.enabled !== false;
     return { role, roleLabel: L.ptpRoleLabel(role), isMaster };
   };
 

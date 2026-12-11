@@ -822,13 +822,13 @@ test("1.5 network settings defaults and the interface options", () => {
   assert.equal(L.interfaceOptions(null, "", "auto").length, 1);
 });
 
-test("1.5 status mapping: ptp.role and ptp.is_master (the one place to adjust)", () => {
-  assert.deepEqual(L.ptpRoleStatus({ role: "preferred", is_master: true, enabled: true }), { role: "preferred", roleLabel: "preferowany master", isMaster: true });
-  assert.deepEqual(L.ptpRoleStatus({ role: "auto", is_master: false }), { role: "auto", roleLabel: "automatyczna", isMaster: false });
+test("1.5 status mapping: ptp.role and ptp.master_self (the one place to adjust)", () => {
+  assert.deepEqual(L.ptpRoleStatus({ role: "preferred", master_self: true, enabled: true }), { role: "preferred", roleLabel: "preferowany master", isMaster: true });
+  assert.deepEqual(L.ptpRoleStatus({ role: "auto", master_self: false }), { role: "auto", roleLabel: "automatyczna", isMaster: false });
   assert.deepEqual(L.ptpRoleStatus({}), { role: "slave", roleLabel: "tylko slave", isMaster: false });  // an older service
   assert.deepEqual(L.ptpRoleStatus(null), { role: "slave", roleLabel: "tylko slave", isMaster: false });
-  assert.equal(L.ptpRoleStatus({ role: "auto", is_master: true, enabled: false }).isMaster, false);  // PTP off: never a master
-  assert.equal(L.ptpRoleStatus({ role: "auto", is_master: "yes" }).isMaster, false);  // only a real true
+  assert.equal(L.ptpRoleStatus({ role: "auto", master_self: true, enabled: false }).isMaster, false);  // PTP off: never a master
+  assert.equal(L.ptpRoleStatus({ role: "auto", master_self: "yes" }).isMaster, false);  // only a real true
 });
 
 test("1.5 import preview names the new settings", () => {

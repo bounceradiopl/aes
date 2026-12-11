@@ -86,7 +86,7 @@ Osobny program z tego samego repozytorium (wspólny rdzeń AES67/PTP): **enkoder
 - **Wersja 1.5.0: sieć i zegar PTP, karta sieciowa Icecast.**
   - Sekcja **Sieć i zegar PTP** w Ustawieniach…: **Rola PTP** (tylko slave, automatyczna, preferowany master) oraz **Priorytet PTP 1** i **2**, tak jak w BounceAES Master. Domyślnie „tylko slave”, więc nic się nie zmienia. Rola i priorytety działają od razu, bez restartu usługi.
   - Gdy enkoder jest masterem, wyjścia AES67 nadają, a Statystyki i pasek stanu pokazują rolę. Uwaga: zła rola może przejąć zegar całej sieci; jeśli masterem ma być Orban, zostaw „tylko slave”.
-  - **Karta sieciowa Icecast**: strumienie Icecast i wejście Icecast łączą się z serwerem z wybranej karty (domyślnie „automatycznie (system)”). Brak karty daje błąd „karta sieciowa Icecast niedostępna (adres …)” i normalne ponawianie.
+  - **Karta sieciowa Icecast**: strumienie Icecast i wejście Icecast łączą się z serwerem z wybranej karty (domyślnie „automatycznie (system)”). Brak karty daje błąd „karta sieciowa Icecast niedostępna (adres …)” i normalne ponawianie. Import konfiguracji z innego komputera nie jest blokowany przez kartę, której tu nie ma: ustawienie wraca do „automatycznie” z ostrzeżeniem.
   - Stacje i pliki z 1.4 działają bez zmian.
 - **Wersja 1.4.0: wejście Icecast, źródło stacji, eksport i import.**
   - Stacja może odbierać strumień **Icecast** jako drugie źródło: MP3, AAC-LC, HE-AAC, HE-AACv2 albo FLAC w Ogg, tylko `http://`.
