@@ -3137,6 +3137,91 @@ TEST_CASE("encoder HTTP: import preview lists added, changed and removed station
   CHECK(f.engine.config().stations.size() == 3);
 }
 
+TEST_CASE("encoder HTTP: the Icecast network card: saved when it is on this computer, refused otherwise") {
+  Fixture f;
+  f.setup_and_login();
+  CHECK(f.get("/api/config")["icecast_interface_ip"] == "");
+  CHECK(f.file()["icecast_interface_ip"] == "");
+
+  // an address that no card here has (TEST-NET-1): refused in Polish, nothing changes
+  auto r = f.put("/api/config", {{"icecast_interface_ip", "192.0.2.1"}});
+  REQUIRE(r);
+  CHECK(r->status == 400);
+  json body = json::parse(r->body);
+  CHECK(body["ok"] == false);
+  REQUIRE(body["issues"].size() == 1);
+  CHECK(body["issues"][0]["field"] == "icecast_interface_ip");
+  CHECK(body["issues"][0]["message"].get<std::string>().find("192.0.2.1") != std::string::npos);
+  CHECK(body["issues"][0]["message"].get<std::string>().find("nie ma na tym komputerze") != std::string::npos);
+  CHECK(f.file()["icecast_interface_ip"] == "");
+  CHECK(f.engine.config().icecast_interface_ip.empty());
+
+  // not an IPv4 address: refused by the configuration's own validation
+  r = f.put("/api/config", {{"icecast_interface_ip", "eth0"}});
+  REQUIRE(r);
+  CHECK(r->status == 400);
+  CHECK(json::parse(r->body)["issues"][0]["field"] == "icecast_interface_ip");
+
+  // an address of this computer: saved, applied, and back to automatic
+  r = f.put("/api/config", {{"icecast_interface_ip", kLoopback}});
+  REQUIRE(r);
+  CHECK_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["icecast_interface_ip"] == kLoopback);
+  CHECK(f.get("/api/config")["icecast_interface_ip"] == kLoopback);
+  CHECK(f.engine.config().icecast_interface_ip == kLoopback);
+  // it is in the export, too
+  CHECK(f.get("/api/config/export")["icecast_interface_ip"] == kLoopback);
+  r = f.put("/api/config", {{"icecast_interface_ip", ""}});
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  CHECK(f.engine.config().icecast_interface_ip.empty());
+}
+
+TEST_CASE("encoder HTTP: an import carries the Icecast network card; one that is not on this computer comes in as automatic") {
+  Fixture f;
+  f.setup_and_login();
+  json file = json::parse(f.client->Get("/api/config/export?secrets=1", f.auth)->body);
+  CHECK(file.contains("icecast_interface_ip"));
+
+  file["icecast_interface_ip"] = kLoopback;
+  auto r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json p = json::parse(r->body);
+  CHECK(p["ok"] == true);
+  CHECK(p["settings_changed"] == json::array({"icecast_interface_ip"}));
+  CHECK(p["warnings"].empty());
+  CHECK(f.engine.config().icecast_interface_ip.empty());  // a dry run changes nothing
+  r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  CHECK_MESSAGE(r->status == 200, r->body);
+  CHECK(f.engine.config().icecast_interface_ip == kLoopback);
+
+  // another computer's card: no refusal, a warning, and the setting stays as it was here
+  file["icecast_interface_ip"] = "192.0.2.1";
+  r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  p = json::parse(r->body);
+  CHECK(p["ok"] == true);
+  REQUIRE(p["warnings"].size() == 1);
+  CHECK(p["warnings"][0]["field"] == "icecast_interface_ip");
+  CHECK(p["warnings"][0]["message"].get<std::string>().find("192.0.2.1") != std::string::npos);
+  CHECK(p["settings_changed"] == json::array({"icecast_interface_ip"}));  // 127.0.0.1 -> automatic
+  r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  CHECK(f.engine.config().icecast_interface_ip.empty());
+
+  // a malformed address is a plain error
+  file["icecast_interface_ip"] = "10.0.0";
+  r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  p = json::parse(r->body);
+  CHECK(p["ok"] == false);
+  CHECK(p["errors"][0]["field"] == "icecast_interface_ip");
+}
+
 TEST_CASE("encoder HTTP: a dry run writes nothing; a real import keeps a backup with the old content") {
   Fixture f;
   f.setup_and_login();

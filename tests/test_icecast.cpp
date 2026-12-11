@@ -813,4 +813,39 @@ TEST_CASE("Icecast: stop() returns promptly with a stalled server") {
   if (srv.joinable()) srv.join();
 }
 
+TEST_CASE("Icecast: the client connects from the configured local address (127.0.0.1)") {
+  auto server = FakeServer::make();
+  std::atomic<bool> release{false};
+  std::string head;
+  std::thread srv([&] {
+    auto c = server.accept();
+    if (!c) return;
+    if (auto h = c->read_head()) head = *h;
+    c->reply(k100);
+    wait_flag(release);
+  });
+  Joiner join_srv{srv};
+  auto t = target(server.port());
+  t.local_ip = "127.0.0.1";
+  be::IcecastClient client(t, 1 << 16);
+  CHECK(wait_for([&] { return client.status().state == be::IcecastState::Streaming; }));
+  CHECK(client.status().error.empty());
+  release = true;
+  client.stop();
+}
+
+TEST_CASE("Icecast: a local address that is not on this computer is the card error, retried, never sent to a server") {
+  ScheduleOverride fast({30});
+  auto server = FakeServer::make();
+  auto t = target(server.port());
+  t.local_ip = "192.0.2.1";  // TEST-NET-1: no card has it
+  be::IcecastClient client(t, 1 << 16);
+  CHECK(wait_for([&] { return client.status().reconnects >= 2; }));  // keeps trying on the schedule
+  const auto st = client.status();
+  CHECK(st.error == "karta sieciowa Icecast niedostępna (adres 192.0.2.1)");
+  CHECK(st.error.find("hackme") == std::string::npos);
+  CHECK_FALSE(server.listener.accept(100));  // nothing ever reached the server
+  client.stop();
+}
+
 #endif  // BAM_WITH_CODECS

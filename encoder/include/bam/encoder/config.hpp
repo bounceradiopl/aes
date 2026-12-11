@@ -166,6 +166,10 @@ struct StationConfig {
 
 struct EncoderConfig {
   std::string interface_ip;  // empty = first non-loopback IPv4 interface
+  // The local address the Icecast output streams and the Icecast input connect from (1.5);
+  // empty = automatic (the system picks the card). The HTTP save path refuses an address that
+  // is not on this computer (validate_config only checks the form).
+  std::string icecast_interface_ip;
   int ptp_domain = 0;
   std::string http_bind = "0.0.0.0";
   int http_port = kDefaultEncoderHttpPort;
