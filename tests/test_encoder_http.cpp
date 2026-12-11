@@ -685,6 +685,26 @@ TEST_CASE("encoder service: startup configuration") {
     CHECK(json::parse(read_file(path))["http_port"] == 70000);  // the file is not rewritten
     std::remove(path.c_str());
   }
+  SUBCASE("an unknown ptp_role in the file is read as slave with a warning; the rest of the file is kept") {
+    const std::string path = unique_path("start");
+    json j = json::parse(be::config_to_json(be::default_encoder_config()));
+    j["ptp_role"] = "master";  // a hand edit
+    j["ptp_priority1"] = 90;
+    j["http_port"] = 8123;
+    j["stations"] = json::array({station_json("Dobra", true, "haslo1", "/a.mp3")});
+    std::ofstream(path) << j.dump();
+    const be::EncoderConfig c = be::load_startup_config(path);
+    CHECK(c.ptp_role == bam::PtpRole::Slave);
+    CHECK(c.ptp_priority1 == 90);
+    CHECK(c.http_port == 8123);
+    CHECK(c.stations.size() == 1);
+    CHECK(read_file(path + ".bad").empty());  // not treated as a corrupt file
+    bool warned = false;
+    for (const bam::LogEntry& e : bam::Logger::instance().recent(500))
+      warned |= e.level == bam::LogLevel::Warning && e.message.find("ptp_role") != std::string::npos;
+    CHECK(warned);
+    std::remove(path.c_str());
+  }
   SUBCASE("an invalid panel address fails closed: 127.0.0.1, not every interface") {
     const std::string path = unique_path("start");
     json j = json::parse(be::config_to_json(be::default_encoder_config()));
@@ -3234,6 +3254,14 @@ TEST_CASE("encoder HTTP: PTP role and priorities are saved, validated, shown in 
   p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
   REQUIRE(p);
   CHECK_MESSAGE(p->status == 200, p->body);
+
+  // an unknown role in an imported file stays a hard error (only the service start is lenient)
+  file["ptp_role"] = "master";
+  p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  CHECK(p->status == 400);
+  CHECK(json::parse(p->body)["errors"][0]["message"].get<std::string>().find("ptp_role") != std::string::npos);
+  file["ptp_role"] = "preferred";
 
   // a file from an older version (no PTP keys) changes nothing and warns of nothing
   file.erase("ptp_role");

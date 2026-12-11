@@ -175,6 +175,7 @@ struct EncoderConfig {
   // PTP role (Bounce Encoder 1.5): Slave never transmits anything but Delay_Req (1.0-1.4 behaviour),
   // Auto and Preferred take part in the best master clock algorithm with the two priorities below
   // (0-255, lower wins) and become the master when this computer's dataset is the best.
+  // Keep the explicit = PtpRole::Slave: the zero value of core's PtpRole is Auto, which is master-capable.
   PtpRole ptp_role = PtpRole::Slave;
   int ptp_priority1 = 250;
   int ptp_priority2 = 128;
@@ -239,7 +240,10 @@ std::string config_to_api_json(const EncoderConfig& c);
 // smaller overshoot with the real limit). The error names the field, never its value (a JSON
 // syntax error is reported without the parser's echo of the text it last read, which could be
 // part of a password or a key).
-std::optional<EncoderConfig> config_from_json(std::string_view text, std::string* error);
+// `startup_warning`: only the service start passes it. A "ptp_role" text that names no role is then read
+// as "slave" (the safe role, and the rest of the file is kept) and the warning says so; without it
+// (the HTTP save and the import) an unknown role is an error like any other bad field.
+std::optional<EncoderConfig> config_from_json(std::string_view text, std::string* error, std::string* startup_warning = nullptr);
 
 // Every rule of spec §2, §5.2 and §7; empty = valid. Disabled inputs and streams are only
 // checked for their ranges (gain, delay, latency) and ids: they may be left half filled in.
@@ -304,7 +308,9 @@ EncoderConfig mask_passwords(const EncoderConfig& c);
 void merge_passwords(EncoderConfig& next, const EncoderConfig& previous);
 
 // Reads the configuration file; *missing = true when it does not exist (then nullopt, no error).
-std::optional<EncoderConfig> load_config_file(const std::string& path, std::string* error, bool* missing = nullptr);
+// `startup_warning`: see config_from_json.
+std::optional<EncoderConfig> load_config_file(const std::string& path, std::string* error, bool* missing = nullptr,
+                                              std::string* startup_warning = nullptr);
 // Writes the configuration atomically (a temporary file next to it, flushed to disk, then a rename
 // over it), creating the directory when needed. On failure the temporary file is removed.
 bool save_config_file(const std::string& path, const EncoderConfig& c, std::string* error);

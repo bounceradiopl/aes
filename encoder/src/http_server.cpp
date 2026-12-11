@@ -1814,8 +1814,10 @@ EncoderConfig startup_config(const std::string& path) {
   std::string err;
   bool missing = false;
   EncoderConfig cfg = default_encoder_config();
-  if (auto loaded = load_config_file(path, &err, &missing)) {
+  std::string role_warning;
+  if (auto loaded = load_config_file(path, &err, &missing, &role_warning)) {
     cfg = std::move(*loaded);
+    if (!role_warning.empty()) log_warning("Plik konfiguracji: " + role_warning);
   } else {
     if (missing) {
       log_info("Brak pliku konfiguracji, tworzę domyślny: " + path);

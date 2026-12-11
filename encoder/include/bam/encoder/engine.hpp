@@ -277,6 +277,7 @@ struct EncoderStatus {
   bool ptp_free_run = true;
   // The configured PTP role and priorities, and whether this computer is the master right now
   // (ptp.state == Master); only the role slave never becomes one.
+  // Keep the explicit = PtpRole::Slave: the zero value of core's PtpRole is Auto, which is master-capable.
   PtpRole ptp_role = PtpRole::Slave;
   int ptp_priority1 = 250;
   int ptp_priority2 = 128;

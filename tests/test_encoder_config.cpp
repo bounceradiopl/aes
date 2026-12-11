@@ -177,6 +177,21 @@ TEST_CASE("encoder config: PTP role and priorities default to slave 250/128, rou
   auto auto_role = be::config_from_json(R"({"version": 1, "ptp_role": "auto", "stations": []})", &err);
   REQUIRE_MESSAGE(auto_role, err);
   CHECK(auto_role->ptp_role == bam::PtpRole::Auto);
+  // an unknown role is an error, except at service start (the warning pointer): slave, with a warning
+  CHECK_FALSE(be::config_from_json(R"({"version": 1, "ptp_role": "master", "stations": []})", &err));
+  CHECK(contains(err, "ptp_role"));
+  std::string warning;
+  auto lenient = be::config_from_json(R"({"version": 1, "ptp_role": "Slave ", "ptp_priority1": 10, "stations": []})", &err, &warning);
+  REQUIRE_MESSAGE(lenient, err);
+  CHECK(lenient->ptp_role == bam::PtpRole::Slave);
+  CHECK(lenient->ptp_priority1 == 10);
+  CHECK(contains(warning, "ptp_role"));
+  warning.clear();
+  CHECK_FALSE(be::config_from_json(R"({"version": 1, "ptp_role": 3, "stations": []})", &err, &warning));  // wrong type stays an error
+  auto fine = be::config_from_json(R"({"version": 1, "ptp_role": "auto", "stations": []})", &err, &warning);
+  REQUIRE(fine);
+  CHECK(fine->ptp_role == bam::PtpRole::Auto);
+  CHECK(warning.empty());
   auto preferred = be::config_from_json(R"({"version": 1, "ptp_role": "preferred", "ptp_priority1": 10, "stations": []})", &err);
   REQUIRE_MESSAGE(preferred, err);
   CHECK(preferred->ptp_role == bam::PtpRole::Preferred);

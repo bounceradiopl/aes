@@ -403,7 +403,7 @@ std::string config_to_json(const EncoderConfig& c) { return to_json(c, false).du
 
 std::string config_to_api_json(const EncoderConfig& c) { return to_json(c, true).dump(2); }
 
-std::optional<EncoderConfig> config_from_json(std::string_view text, std::string* error) {
+std::optional<EncoderConfig> config_from_json(std::string_view text, std::string* error, std::string* startup_warning) {
   try {
     const json j = json::parse(text);
     if (!j.is_object()) throw std::runtime_error("oczekiwano obiektu JSON");
@@ -419,8 +419,15 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
     if (j.contains("ptp_role")) {
       if (!j.at("ptp_role").is_string()) bad_field("ptp_role", "oczekiwano tekstu");
       const auto role = parse_ptp_role(j.at("ptp_role").get<std::string>());
-      if (!role) bad_field("ptp_role", "nieznana rola PTP (dozwolone: slave, auto, preferred)");
-      c.ptp_role = *role;
+      if (role) {
+        c.ptp_role = *role;
+      } else if (startup_warning) {
+        // a hand-edited file at service start: the safe role, the rest of the file stays in use
+        c.ptp_role = PtpRole::Slave;
+        *startup_warning = "pole ptp_role: nieznana rola PTP (dozwolone: slave, auto, preferred) — użyto roli „tylko slave”";
+      } else {
+        bad_field("ptp_role", "nieznana rola PTP (dozwolone: slave, auto, preferred)");
+      }
     }
     read_field(j, "ptp_priority1", c.ptp_priority1, "");
     read_field(j, "ptp_priority2", c.ptp_priority2, "");
@@ -976,7 +983,8 @@ void merge_passwords(EncoderConfig& next, const EncoderConfig& previous) {
   }
 }
 
-std::optional<EncoderConfig> load_config_file(const std::string& path, std::string* error, bool* missing) {
+std::optional<EncoderConfig> load_config_file(const std::string& path, std::string* error, bool* missing,
+                                              std::string* startup_warning) {
   if (missing) *missing = false;
   std::FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) {
@@ -997,7 +1005,7 @@ std::optional<EncoderConfig> load_config_file(const std::string& path, std::stri
     if (error) *error = "błąd odczytu " + path;
     return std::nullopt;
   }
-  return config_from_json(text, error);
+  return config_from_json(text, error, startup_warning);
 }
 
 bool save_config_file(const std::string& path, const EncoderConfig& c, std::string* error) {
