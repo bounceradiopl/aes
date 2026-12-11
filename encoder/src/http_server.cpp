@@ -794,15 +794,23 @@ std::map<std::string, json> stations_by_id(const EncoderConfig& c) {
 
 std::string station_label(const std::string& name, const std::string& id) { return name.empty() ? id : name; }
 
-// The global settings an import changes (names of the configuration keys, never values).
+// The role as the panel's settings select names it.
+std::string ptp_role_label_pl(PtpRole r) {
+  switch (r) {
+    case PtpRole::Slave: return "tylko slave";
+    case PtpRole::Auto: return "automatyczna";
+    case PtpRole::Preferred: return "preferowany master";
+  }
+  return "tylko slave";
+}
+
+// The global settings an import changes (names of the configuration keys, never values). The PTP
+// role and priorities are never imported (ruling 1.5-R5), so they never appear here.
 json settings_changed(const EncoderConfig& prev, const EncoderConfig& next) {
   json out = json::array();
   if (next.interface_ip != prev.interface_ip) out.push_back("interface_ip");
   if (next.icecast_interface_ip != prev.icecast_interface_ip) out.push_back("icecast_interface_ip");
   if (next.ptp_domain != prev.ptp_domain) out.push_back("ptp_domain");
-  if (next.ptp_role != prev.ptp_role) out.push_back("ptp_role");
-  if (next.ptp_priority1 != prev.ptp_priority1) out.push_back("ptp_priority1");
-  if (next.ptp_priority2 != prev.ptp_priority2) out.push_back("ptp_priority2");
   if (next.http_bind != prev.http_bind) out.push_back("http_bind");
   if (next.http_port != prev.http_port) out.push_back("http_port");
   if (next.meter_reference_dbfs != prev.meter_reference_dbfs) out.push_back("meter_reference_dbfs");
@@ -1090,6 +1098,21 @@ struct EncoderHttpServer::Impl {
     merge_passwords(*next, prev);
 
     json warnings = json::array();
+    // The PTP role and priorities belong to this computer (ruling 1.5-R5): an import never changes
+    // them, so a file made on another computer cannot turn this one into a clock master. Export still
+    // writes them. Done before validation: priorities that are not imported cannot refuse the import.
+    if (file.contains("ptp_role") || file.contains("ptp_priority1") || file.contains("ptp_priority2")) {
+      if (next->ptp_role != prev.ptp_role || next->ptp_priority1 != prev.ptp_priority1 || next->ptp_priority2 != prev.ptp_priority2)
+        warnings.push_back({{"field", "ptp_role"},
+                            {"message", "Rola i priorytety PTP z pliku („" + ptp_role_label_pl(next->ptp_role) + "”, " +
+                                            std::to_string(next->ptp_priority1) + "/" + std::to_string(next->ptp_priority2) +
+                                            ") nie zostały przeniesione — ten komputer zostaje „" + ptp_role_label_pl(prev.ptp_role) + "” " +
+                                            std::to_string(prev.ptp_priority1) + "/" + std::to_string(prev.ptp_priority2) +
+                                            ". Zmień je w Ustawieniach, jeśli trzeba."}});
+    }
+    next->ptp_role = prev.ptp_role;
+    next->ptp_priority1 = prev.ptp_priority1;
+    next->ptp_priority2 = prev.ptp_priority2;
     std::vector<std::pair<size_t, std::string>> disabled_streams;  // station index, mount (the label needs the id normalize_config gives)
     for (size_t i = 0; i < next->stations.size(); ++i) {
       StationConfig& st = next->stations[i];

@@ -3137,7 +3137,7 @@ TEST_CASE("encoder HTTP: import preview lists added, changed and removed station
   CHECK(f.engine.config().stations.size() == 3);
 }
 
-TEST_CASE("encoder HTTP: PTP role and priorities are saved, validated, shown in the status and carried by import") {
+TEST_CASE("encoder HTTP: PTP role and priorities are saved, validated, shown in the status, exported and never changed by import") {
   Fixture f;
   f.setup_and_login();
   // defaults: slave 250/128, not the master
@@ -3174,32 +3174,75 @@ TEST_CASE("encoder HTTP: PTP role and priorities are saved, validated, shown in 
   CHECK(f.file()["ptp_role"] == "preferred");
   CHECK(f.file()["ptp_priority1"] == 100);
 
-  // export carries them, the import preview lists the changes
+  // export carries them; the import never changes them (ruling 1.5-R5): this computer keeps its
+  // role and priorities, and the preview and the result warn when the file's values differ
   json file = json::parse(f.client->Get("/api/config/export", f.auth)->body);
   CHECK(file["ptp_role"] == "preferred");
   CHECK(file["ptp_priority1"] == 100);
-  file["ptp_role"] = "auto";
-  file["ptp_priority1"] = 90;
-  file["ptp_priority2"] = 8;
+  auto has_ptp_warning = [](const json& body) {
+    for (const json& w : body["warnings"])
+      if (w["field"] == "ptp_role") return w["message"].get<std::string>();
+    return std::string();
+  };
+  // the same values as here: no warning, nothing listed
   auto p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
   REQUIRE(p);
   REQUIRE_MESSAGE(p->status == 200, p->body);
-  CHECK(json::parse(p->body)["settings_changed"] == json::array({"ptp_role", "ptp_priority1", "ptp_priority2"}));
+  CHECK(has_ptp_warning(json::parse(p->body)).empty());
+  CHECK(json::parse(p->body)["settings_changed"] == json::array());
+
+  // a file from a computer with other values
+  file["ptp_role"] = "auto";
+  file["ptp_priority1"] = 90;
+  file["ptp_priority2"] = 8;
+  p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  REQUIRE_MESSAGE(p->status == 200, p->body);
+  CHECK(json::parse(p->body)["settings_changed"] == json::array());
+  const std::string dry_warning = has_ptp_warning(json::parse(p->body));
+  CHECK(dry_warning ==
+        "Rola i priorytety PTP z pliku („automatyczna”, 90/8) nie zostały przeniesione — ten komputer zostaje „preferowany master” 100/7. "
+        "Zmień je w Ustawieniach, jeśli trzeba.");
   CHECK(f.engine.config().ptp_role == bam::PtpRole::Preferred);  // a dry run changes nothing
   auto done = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
   REQUIRE(done);
   REQUIRE_MESSAGE(done->status == 200, done->body);
-  CHECK(f.engine.config().ptp_role == bam::PtpRole::Auto);
-  CHECK(f.engine.config().ptp_priority1 == 90);
-  CHECK(f.engine.config().ptp_priority2 == 8);
+  CHECK(has_ptp_warning(json::parse(done->body)) == dry_warning);
+  CHECK(f.engine.config().ptp_role == bam::PtpRole::Preferred);
+  CHECK(f.engine.config().ptp_priority1 == 100);
+  CHECK(f.engine.config().ptp_priority2 == 7);
+  CHECK(f.file()["ptp_role"] == "preferred");
 
-  // a file from an older version (no PTP keys) brings the defaults
+  // the dangerous direction: a "slave" computer imports a file made by a master
+  CHECK(f.put("/api/config", {{"ptp_role", "slave"}, {"ptp_priority1", 250}, {"ptp_priority2", 128}})->status == 200);
+  file["ptp_role"] = "preferred";
+  file["ptp_priority1"] = 100;
+  file["ptp_priority2"] = 128;
+  done = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(done);
+  REQUIRE_MESSAGE(done->status == 200, done->body);
+  CHECK(f.engine.config().ptp_role == bam::PtpRole::Slave);
+  CHECK(f.engine.config().ptp_priority1 == 250);
+  CHECK(f.engine.config().ptp_priority2 == 128);
+  CHECK(f.file()["ptp_role"] == "slave");
+  CHECK(has_ptp_warning(json::parse(done->body)) ==
+        "Rola i priorytety PTP z pliku („preferowany master”, 100/128) nie zostały przeniesione — ten komputer zostaje „tylko slave” 250/128. "
+        "Zmień je w Ustawieniach, jeśli trzeba.");
+
+  // priorities in the file that are out of range cannot refuse the import: they are not imported
+  file["ptp_priority1"] = 999;
+  p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  CHECK_MESSAGE(p->status == 200, p->body);
+
+  // a file from an older version (no PTP keys) changes nothing and warns of nothing
   file.erase("ptp_role");
   file.erase("ptp_priority1");
   file.erase("ptp_priority2");
   p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
   REQUIRE(p);
-  CHECK(json::parse(p->body)["settings_changed"] == json::array({"ptp_role", "ptp_priority1", "ptp_priority2"}));
+  CHECK(json::parse(p->body)["settings_changed"] == json::array());
+  CHECK(has_ptp_warning(json::parse(p->body)).empty());
 }
 
 TEST_CASE("encoder HTTP: the Icecast network card: saved when it is on this computer, refused otherwise") {

@@ -853,8 +853,27 @@ test("1.5 status mapping: ptp.role and ptp.master_self (the one place to adjust)
   assert.equal(L.ptpRoleStatus({ role: "auto", master_self: "yes" }).isMaster, false);  // only a real true
 });
 
-test("1.5 import preview names the new settings", () => {
-  const lines = L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["ptp_role", "ptp_priority1", "icecast_interface_ip"] });
-  assert.match(lines.map((l) => l.text).join("\n"), /rola PTP, priorytet PTP 1, karta sieciowa Icecast/);
-  assert.equal(lines.some((l) => l.kind === "warn" && /rola PTP/.test(l.text)), true);
+test("1.5 import preview: the PTP role is never listed as changed, the server's warning is shown", () => {
+  const lines = L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["icecast_interface_ip"] });
+  assert.match(lines.map((l) => l.text).join("\n"), /karta sieciowa Icecast/);
+  // an old service that still lists the role: no claim that the computer may start sending the clock
+  const old = L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["ptp_role", "ptp_priority1"] });
+  assert.equal(old.some((l) => /nadawa/.test(l.text)), false);
+  const msg = "Rola i priorytety PTP z pliku („preferowany master”, 100/128) nie zostały przeniesione — ten komputer zostaje „tylko slave” 250/128. Zmień je w Ustawieniach, jeśli trzeba.";
+  const withWarning = L.importPreviewLines({ ok: true, stations: {}, settings_changed: [], warnings: [{ field: "ptp_role", message: msg }] });
+  assert.deepEqual(withWarning.filter((l) => l.kind === "warn").map((l) => l.text), [msg]);
+});
+
+test("1.5 role warning asks for an AoIP card chosen by hand while the card is automatic", () => {
+  assert.equal(L.ptpRoleWarning("slave", true), "");
+  assert.equal(L.ptpRoleWarning("auto", false), L.PTP_ROLE_WARNING);
+  assert.equal(L.ptpRoleWarning("auto"), L.PTP_ROLE_WARNING);
+  assert.equal(L.ptpRoleWarning("preferred", true), `${L.PTP_ROLE_WARNING} Wybierz kartę sieciową AoIP ręcznie.`);
+  assert.equal(L.ptpRoleWarningVisible("preferred"), true);
+});
+
+test("1.5 statistics: the master line names this computer with its clock identity", () => {
+  assert.equal(L.ptpSelfLabel("3a-1c-9f-ff-fe-52-7b-e0"), "ten komputer (3a-1c-9f-ff-fe-52-7b-e0)");
+  assert.equal(L.ptpSelfLabel(""), "ten komputer");
+  assert.equal(L.ptpSelfLabel(undefined), "ten komputer");
 });

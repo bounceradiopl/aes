@@ -662,8 +662,7 @@
       out.push({ kind: "warn", text: "Zmienia się adres lub port panelu: nowy adres zadziała po ponownym uruchomieniu usługi, a panel pod starym adresem przestanie działać." });
     if (settings.includes("interface_ip"))
       out.push({ kind: "warn", text: "Zmienia się karta sieciowa AoIP: wejścia AES67 i zegar PTP przejdą na nią od razu." });
-    if (settings.includes("ptp_role"))
-      out.push({ kind: "warn", text: "Zmienia się rola PTP: komputer może zacząć nadawać zegar sieci AoIP. Jeśli masterem ma być inne urządzenie, rola musi pozostać „tylko slave”." });
+    // the PTP role and priorities are never imported (the server warns when the file's differ, in `warnings`)
     for (const d of p.streams_disabled || [])
       out.push({ kind: "warn", text: `Strumień ${d.mount ? `„${d.mount}” ` : ""}stacji „${d.station}” ${done ? "został wyłączony" : "zostanie wyłączony"}: brak hasła (wpisz je${done ? "" : " po imporcie"} i włącz strumień).` });
     for (const w of p.warnings || []) out.push({ kind: "warn", text: w.message });
@@ -711,8 +710,17 @@
 
   L.PTP_ROLE_WARNING = "Jeśli masterem zegara w sieci ma być Orban, zostaw „tylko slave” — inaczej enkoder może przejąć zegar całej sieci.";
   // The warning is visible whenever the role is not "slave" (the text, "" when it is hidden).
-  L.ptpRoleWarning = (role) => (L.ptpRoleValue(role) === "slave" ? "" : L.PTP_ROLE_WARNING);
+  // `cardAuto`: the AoIP card is on "automatycznie"; with a role that can send the clock the warning
+  // then also asks for a card chosen by hand (the first card found may be the office network).
+  L.PTP_ROLE_WARNING_CARD = "Wybierz kartę sieciową AoIP ręcznie.";
+  L.ptpRoleWarning = (role, cardAuto = false) =>
+    L.ptpRoleValue(role) === "slave" ? "" : cardAuto === true ? `${L.PTP_ROLE_WARNING} ${L.PTP_ROLE_WARNING_CARD}` : L.PTP_ROLE_WARNING;
   L.ptpRoleWarningVisible = (role) => L.ptpRoleWarning(role) !== "";
+
+  // The name of the computer that is the master, as the statistics show it: "ten komputer" with its
+  // own clock identity (the service reports it as the grandmaster while it is the master) so it can be
+  // compared with what the other devices show.
+  L.ptpSelfLabel = (identity) => (identity ? `ten komputer (${identity})` : "ten komputer");
 
   // The priorities mean nothing to a computer that is only a slave (the fields are disabled then).
   L.ptpPrioritiesEnabled = (role) => L.ptpRoleValue(role) !== "slave";

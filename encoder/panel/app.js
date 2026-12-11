@@ -1793,11 +1793,12 @@ function renderSettingsRole() {
   const role = $("#set-role").value;
   $("#set-role-hint").textContent = L.ptpRoleHint(role);
   $("#set-role-hint").classList.toggle("warn-text", role === "preferred");
-  const warning = L.ptpRoleWarning(role);
+  const warning = L.ptpRoleWarning(role, $("#set-iface").value === "");
   $("#set-role-warning").textContent = warning;
   $("#set-role-warning").hidden = !warning;
   $("#set-prio1").disabled = $("#set-prio2").disabled = !L.ptpPrioritiesEnabled(role);
 }
+$("#set-iface").addEventListener("change", renderSettingsRole);  // the warning asks for a card by hand while it is "automatycznie"
 $("#set-role").addEventListener("change", () => {
   $("#set-prio1").value = L.priority1ForRole($("#set-role").value, $("#set-prio1").value);  // the text: empty = unset, never 0
   renderSettingsRole();
@@ -2152,8 +2153,8 @@ function renderStats() {
     ["Rola", ptpRole.roleLabel],
     ["Zegar", ptpRole.isMaster ? "PTP (nadaje ten komputer)" : p.free_run ? "własny (free-run)" : "PTP"],
     ["Domena", p.domain],
-    ["Grandmaster", ptpRole.isMaster ? "ten komputer" : p.grandmaster || "—"],
-    ["Master", ptpRole.isMaster ? "ten komputer" : p.master || "—"],
+    ["Grandmaster", ptpRole.isMaster ? L.ptpSelfLabel(p.grandmaster) : p.grandmaster || "—"],
+    ["Master", ptpRole.isMaster ? L.ptpSelfLabel(p.master) : p.master || "—"],
     ["Odchyłka", p.has_master ? fmtUs(p.offset_us) : "—"],
     ["Opóźnienie ścieżki", p.has_master ? fmtUs(p.path_delay_us) : "—"],
     ["Korekta częstotliwości", `${L.fmtNum(p.rate_ppm, 3)} ppm`],
