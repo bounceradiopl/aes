@@ -134,15 +134,23 @@ class RxThread {
   std::thread thread_;
 };
 
-// ---- PTP slave (ptp_client.cpp) ----
+// ---- PTP (ptp_client.cpp) ----
 
-// Slave-only PTP on the configured domain and interface; steers `clock` once it follows a
-// master. Without a master the clock is left as it is (free-running on the local clock).
+// The PTP dataset of a configuration: role and announce priorities, like BounceAES Master's.
+PtpLocal ptp_local_from(const EncoderConfig& cfg);
+
+// PTP on the configured domain and interface; steers `clock` once it follows a master. In the
+// default role (slave) it transmits nothing but Delay_Req. In role auto or preferred it takes part
+// in the best master clock algorithm and, when this computer's dataset is the best, becomes the
+// master (Announce, Sync, Follow_Up, Delay_Resp), exactly like BounceAES Master's PTP worker.
+// Without a master the clock is left as it is (free-running on the local clock).
 class PtpClient {
  public:
-  PtpClient(ClockSource& clock, int domain, std::string iface);
+  PtpClient(ClockSource& clock, int domain, std::string iface, PtpLocal local = {});
   ~PtpClient();  // stop()
   void stop();
+  // Role and priorities change live (the PTP thread picks them up within ~10 ms); no restart.
+  void set_local(const PtpLocal& local);
   PtpStatus status() const;
   std::string error() const;
   int domain() const { return domain_; }
@@ -157,6 +165,8 @@ class PtpClient {
   mutable std::mutex m_;
   PtpStatus status_;
   std::string error_;
+  PtpLocal local_;                    // under m_
+  std::atomic<uint64_t> local_version_{0};
   std::atomic<bool> running_{true};
   std::thread thread_;
 };

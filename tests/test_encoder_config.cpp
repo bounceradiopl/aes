@@ -135,6 +135,73 @@ TEST_CASE("encoder config: defaults and JSON round trip") {
   CHECK(st.streams[0].mount == "/radio.mp3");
 }
 
+TEST_CASE("encoder config: PTP role and priorities default to slave 250/128, round trip and old files get the defaults") {
+  const auto d = be::default_encoder_config();
+  CHECK(d.ptp_role == bam::PtpRole::Slave);
+  CHECK(d.ptp_priority1 == 250);
+  CHECK(d.ptp_priority2 == 128);
+  const std::string text = be::config_to_json(d);
+  CHECK(contains(text, "\"ptp_role\": \"slave\""));
+  CHECK(contains(text, "\"ptp_priority1\": 250"));
+  CHECK(contains(text, "\"ptp_priority2\": 128"));
+  CHECK(contains(be::config_to_api_json(d), "\"ptp_role\": \"slave\""));
+
+  // an old file (1.0-1.4) has none of the keys: no behaviour change
+  std::string err;
+  auto old = be::config_from_json(R"({"version": 1, "interface_ip": "", "ptp_domain": 4, "stations": []})", &err);
+  REQUIRE_MESSAGE(old, err);
+  CHECK(old->ptp_role == bam::PtpRole::Slave);
+  CHECK(old->ptp_priority1 == 250);
+  CHECK(old->ptp_priority2 == 128);
+  CHECK(old->ptp_domain == 4);
+
+  for (const auto role : {bam::PtpRole::Slave, bam::PtpRole::Auto, bam::PtpRole::Preferred}) {
+    auto c = sample();
+    c.ptp_role = role;
+    c.ptp_priority1 = 0;
+    c.ptp_priority2 = 255;
+    CHECK_MESSAGE(be::validate_config(c).empty(), dump(be::validate_config(c)));
+    auto back = be::config_from_json(be::config_to_json(c), &err);
+    REQUIRE_MESSAGE(back, err);
+    CHECK(back->ptp_role == role);
+    CHECK(back->ptp_priority1 == 0);
+    CHECK(back->ptp_priority2 == 255);
+    CHECK(be::config_to_json(*back) == be::config_to_json(c));
+    auto api = be::config_from_json(be::config_to_api_json(c), &err);
+    REQUIRE_MESSAGE(api, err);
+    CHECK(api->ptp_role == role);
+  }
+  auto auto_role = be::config_from_json(R"({"version": 1, "ptp_role": "auto", "stations": []})", &err);
+  REQUIRE_MESSAGE(auto_role, err);
+  CHECK(auto_role->ptp_role == bam::PtpRole::Auto);
+  auto preferred = be::config_from_json(R"({"version": 1, "ptp_role": "preferred", "ptp_priority1": 10, "stations": []})", &err);
+  REQUIRE_MESSAGE(preferred, err);
+  CHECK(preferred->ptp_role == bam::PtpRole::Preferred);
+  CHECK(preferred->ptp_priority1 == 10);
+}
+
+TEST_CASE("encoder config: PTP role names and priorities are validated") {
+  std::string err;
+  CHECK_FALSE(be::config_from_json(R"({"version": 1, "ptp_role": "master", "stations": []})", &err));
+  CHECK(contains(err, "ptp_role"));
+  CHECK_FALSE(be::config_from_json(R"({"version": 1, "ptp_role": 3, "stations": []})", &err));
+  CHECK(contains(err, "ptp_role"));
+  CHECK_FALSE(be::config_from_json(R"({"version": 1, "ptp_priority1": "x", "stations": []})", &err));
+  CHECK(contains(err, "ptp_priority1"));
+
+  auto c = sample();
+  c.ptp_priority1 = 256;
+  c.ptp_priority2 = -1;
+  const auto issues = be::validate_config(c);
+  CHECK(find_issue(issues, "ptp_priority1"));
+  CHECK(find_issue(issues, "ptp_priority2"));
+  c.ptp_priority1 = 255;
+  c.ptp_priority2 = 0;
+  CHECK(be::validate_config(c).empty());
+  c.ptp_priority1 = -1;
+  CHECK(find_issue(be::validate_config(c), "ptp_priority1"));
+}
+
 TEST_CASE("encoder config: the spec example parses") {
   const std::string text = R"({
     "version": 1,

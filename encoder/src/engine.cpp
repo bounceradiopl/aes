@@ -328,6 +328,12 @@ struct EncoderEngine::Impl {
   void update_aes67_sap();
   std::string build_aes67_sdp(const StationConfig& st) const;
   bool aes67_allowed() const { return ptp_ever_locked || !opts.aes67_require_ptp; }
+  // The media clock is good: locked to a master, or this computer is the master (role auto or preferred).
+  bool ptp_clock_ok() const {
+    if (!ptp) return false;
+    const PtpState st = ptp->status().state;
+    return st == PtpState::Locked || st == PtpState::Master;
+  }
   static uint32_t aes67_base(const StationRuntime& rt);  // the delay without the worker's own
   static uint32_t aes67_delay(const StationRuntime& rt);
   Aes67Status aes67_status(const StationConfig& sc, const StationRuntime* rt) const;
@@ -919,10 +925,12 @@ void EncoderEngine::Impl::update_aes67_sender() {
 // Every kHousekeepingNs: the outputs send from the first PTP lock on (or at once when the test
 // option allows), and keep sending when the master is lost (holdover, logged).
 void EncoderEngine::Impl::aes67_housekeeping() {
-  const bool locked = ptp && ptp->status().state == PtpState::Locked;
+  const bool locked = ptp_clock_ok();
   if (locked && !ptp_ever_locked) {
     ptp_ever_locked = true;
-    if (aes67_sender && opts.aes67_require_ptp) log_info("Wyjście AES67: zegar PTP zsynchronizowany, wyjścia nadają");
+    if (aes67_sender && opts.aes67_require_ptp)
+      log_info(ptp->status().state == PtpState::Master ? "Wyjście AES67: ten komputer jest masterem PTP, wyjścia nadają"
+                                                       : "Wyjście AES67: zegar PTP zsynchronizowany, wyjścia nadają");
   }
   if (aes67_sender) aes67_sender->set_allowed(aes67_allowed());
   // a card that was not up yet at start: tried again like the inputs
@@ -1037,7 +1045,9 @@ void EncoderEngine::Impl::apply(const EncoderConfig& next) {
   iface = next_iface;
   if (opts.enable_ptp && (!ptp || ptp->domain() != next.ptp_domain || ptp->iface() != iface)) {
     ptp.reset();
-    ptp = std::make_unique<PtpClient>(clock, next.ptp_domain, iface);
+    ptp = std::make_unique<PtpClient>(clock, next.ptp_domain, iface, detail::ptp_local_from(next));
+  } else if (ptp) {
+    ptp->set_local(detail::ptp_local_from(next));  // role and priorities apply live (no-op when unchanged)
   }
 
   // Every stream that goes away or changes is stopped first, before any replacement connects:
@@ -1541,7 +1551,7 @@ Aes67Status EncoderEngine::Impl::aes67_status(const StationConfig& sc, const Sta
   } else if (!aes67_allowed()) {
     a.state = Aes67State::WaitingForPtp;
     a.reason = opts.enable_ptp ? "czeka na zegar PTP" : "PTP wyłączony — wyjście AES67 wymaga zegara PTP";
-  } else if (ptp_ever_locked && !(ptp && ptp->status().state == PtpState::Locked)) {
+  } else if (ptp_ever_locked && !ptp_clock_ok()) {
     a.state = Aes67State::Holdover;
     a.reason = "zegar podtrzymany (brak mastera PTP)";
   } else {
@@ -1612,7 +1622,12 @@ EncoderStatus EncoderEngine::status() const {
     s.ptp = m.ptp->status();
     s.ptp_error = m.ptp->error();
   }
-  s.ptp_free_run = !m.ptp || s.ptp.state != PtpState::Locked;
+  s.ptp_role = m.config.ptp_role;
+  s.ptp_priority1 = m.config.ptp_priority1;
+  s.ptp_priority2 = m.config.ptp_priority2;
+  s.ptp_master_self = m.ptp && s.ptp.state == PtpState::Master;
+  // this computer's own clock is the network clock while it is the master: not free-running
+  s.ptp_free_run = !m.ptp || (s.ptp.state != PtpState::Locked && s.ptp.state != PtpState::Master);
   if (m.running) s.uptime_s = (platform::monotonic_ns() - m.started_ns) / 1'000'000'000;
   for (const StationConfig& sc : m.config.stations) s.stations.push_back(m.station_status(sc));
   s.stereotool = stereotool_peek();  // never loads the library for the status

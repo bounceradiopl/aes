@@ -249,6 +249,9 @@ json to_json(const EncoderConfig& c, bool api) {
   j["version"] = kEncoderConfigVersion;
   j["interface_ip"] = c.interface_ip;
   j["ptp_domain"] = c.ptp_domain;
+  j["ptp_role"] = ptp_role_name(c.ptp_role);
+  j["ptp_priority1"] = c.ptp_priority1;
+  j["ptp_priority2"] = c.ptp_priority2;
   j["meter_reference_dbfs"] = c.meter_reference_dbfs;
   j["http_bind"] = c.http_bind;
   j["http_port"] = c.http_port;
@@ -411,6 +414,14 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
     EncoderConfig c = default_encoder_config();
     read_field(j, "interface_ip", c.interface_ip, "");
     read_field(j, "ptp_domain", c.ptp_domain, "");
+    if (j.contains("ptp_role")) {
+      if (!j.at("ptp_role").is_string()) bad_field("ptp_role", "oczekiwano tekstu");
+      const auto role = parse_ptp_role(j.at("ptp_role").get<std::string>());
+      if (!role) bad_field("ptp_role", "nieznana rola PTP (dozwolone: slave, auto, preferred)");
+      c.ptp_role = *role;
+    }
+    read_field(j, "ptp_priority1", c.ptp_priority1, "");
+    read_field(j, "ptp_priority2", c.ptp_priority2, "");
     read_field(j, "meter_reference_dbfs", c.meter_reference_dbfs, "");
     read_field(j, "http_bind", c.http_bind, "");
     read_field(j, "http_port", c.http_port, "");
@@ -542,6 +553,8 @@ std::vector<EncoderConfigIssue> validate_config(const EncoderConfig& c) {
   if (!c.interface_ip.empty() && !parse_ipv4(c.interface_ip))
     add("interface_ip", "Nieprawidłowy adres karty sieciowej: „" + c.interface_ip + "”");
   if (c.ptp_domain < 0 || c.ptp_domain > 127) add("ptp_domain", "Domena PTP musi być w zakresie 0–127");
+  if (c.ptp_priority1 < 0 || c.ptp_priority1 > 255) add("ptp_priority1", "Priorytet PTP 1 musi być w zakresie 0–255");
+  if (c.ptp_priority2 < 0 || c.ptp_priority2 > 255) add("ptp_priority2", "Priorytet PTP 2 musi być w zakresie 0–255");
   if (c.meter_reference_dbfs < kMinMeterReferenceDbfs || c.meter_reference_dbfs > kMaxMeterReferenceDbfs)
     add("meter_reference_dbfs", "Poziom odniesienia mierników: od −24 do 0 dBFS");
   if (!parse_ipv4(c.http_bind)) add("http_bind", "Nieprawidłowy adres panelu: „" + c.http_bind + "”");

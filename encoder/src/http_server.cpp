@@ -162,14 +162,15 @@ json meter_levels_json(const MeterLevels& l) {
 
 int64_t uptime_s(int64_t started_ns, int64_t now_ns) { return started_ns > 0 ? (now_ns - started_ns) / 1'000'000'000 : 0; }
 
-// "locked" | "holdover" | "listening" (acquiring a master) | "freerun" (no master) | "disabled"
+// "locked" | "master" (this computer is the PTP master) | "holdover" | "listening" (acquiring a master)
+// | "freerun" (no master) | "disabled"
 const char* ptp_state_code(const EncoderStatus& s) {
   if (!s.ptp_enabled) return "disabled";
   switch (s.ptp.state) {
     case PtpState::Locked: return "locked";
     case PtpState::Holdover: return "holdover";
     case PtpState::Listening: return s.ptp.steps > 0 ? "listening" : "freerun";
-    case PtpState::Master: return "master";  // not used: the encoder is slave only
+    case PtpState::Master: return "master";
   }
   return "freerun";
 }
@@ -297,6 +298,10 @@ json ptp_json(const EncoderStatus& s) {
   return {{"enabled", s.ptp_enabled},
           {"state", ptp_state_code(s)},
           {"free_run", s.ptp_free_run},
+          {"role", ptp_role_name(s.ptp_role)},  // "slave" | "auto" | "preferred" (the configured one)
+          {"priority1", s.ptp_priority1},
+          {"priority2", s.ptp_priority2},
+          {"master_self", s.ptp_master_self},  // this computer is the PTP master right now
           {"error", s.ptp_error},
           {"has_master", s.ptp.has_master},
           {"grandmaster", s.ptp.has_master ? s.ptp.grandmaster.to_string() : ""},
@@ -780,6 +785,9 @@ json settings_changed(const EncoderConfig& prev, const EncoderConfig& next) {
   json out = json::array();
   if (next.interface_ip != prev.interface_ip) out.push_back("interface_ip");
   if (next.ptp_domain != prev.ptp_domain) out.push_back("ptp_domain");
+  if (next.ptp_role != prev.ptp_role) out.push_back("ptp_role");
+  if (next.ptp_priority1 != prev.ptp_priority1) out.push_back("ptp_priority1");
+  if (next.ptp_priority2 != prev.ptp_priority2) out.push_back("ptp_priority2");
   if (next.http_bind != prev.http_bind) out.push_back("http_bind");
   if (next.http_port != prev.http_port) out.push_back("http_port");
   if (next.meter_reference_dbfs != prev.meter_reference_dbfs) out.push_back("meter_reference_dbfs");
@@ -1716,6 +1724,8 @@ void reset_global(EncoderConfig& c, const std::string& field) {
   const EncoderConfig d = default_encoder_config();
   if (field == "interface_ip") c.interface_ip = d.interface_ip;
   if (field == "ptp_domain") c.ptp_domain = d.ptp_domain;
+  if (field == "ptp_priority1") c.ptp_priority1 = d.ptp_priority1;
+  if (field == "ptp_priority2") c.ptp_priority2 = d.ptp_priority2;
   if (field == "http_bind") {
     // fail closed: a mistyped address must not open the panel on every interface
     c.http_bind = "127.0.0.1";

@@ -31,6 +31,7 @@
 #include <string_view>
 #include <vector>
 
+#include "bam/config.hpp"  // PtpRole, ptp_role_name, parse_ptp_role
 #include "bam/encoder/audio_encoder.hpp"
 
 namespace bam::encoder {
@@ -167,6 +168,12 @@ struct StationConfig {
 struct EncoderConfig {
   std::string interface_ip;  // empty = first non-loopback IPv4 interface
   int ptp_domain = 0;
+  // PTP role (Bounce Encoder 1.5): Slave never transmits anything but Delay_Req (1.0-1.4 behaviour),
+  // Auto and Preferred take part in the best master clock algorithm with the two priorities below
+  // (0-255, lower wins) and become the master when this computer's dataset is the best.
+  PtpRole ptp_role = PtpRole::Slave;
+  int ptp_priority1 = 250;
+  int ptp_priority2 = 128;
   std::string http_bind = "0.0.0.0";
   int http_port = kDefaultEncoderHttpPort;
   std::string password_hash;  // panel login (bam/auth.hpp make_password_hash)

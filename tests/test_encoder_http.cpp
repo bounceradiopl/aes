@@ -3137,6 +3137,71 @@ TEST_CASE("encoder HTTP: import preview lists added, changed and removed station
   CHECK(f.engine.config().stations.size() == 3);
 }
 
+TEST_CASE("encoder HTTP: PTP role and priorities are saved, validated, shown in the status and carried by import") {
+  Fixture f;
+  f.setup_and_login();
+  // defaults: slave 250/128, not the master
+  json cfg = f.get("/api/config");
+  CHECK(cfg["ptp_role"] == "slave");
+  CHECK(cfg["ptp_priority1"] == 250);
+  CHECK(cfg["ptp_priority2"] == 128);
+  json s = f.get("/api/status");
+  CHECK(s["ptp"]["role"] == "slave");
+  CHECK(s["ptp"]["priority1"] == 250);
+  CHECK(s["ptp"]["priority2"] == 128);
+  CHECK(s["ptp"]["master_self"] == false);
+
+  auto r = f.put("/api/config", {{"ptp_role", "preferred"}, {"ptp_priority1", 100}, {"ptp_priority2", 7}});
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["ptp_role"] == "preferred");
+  CHECK(f.file()["ptp_priority1"] == 100);
+  CHECK(f.file()["ptp_priority2"] == 7);
+  CHECK(f.engine.config().ptp_role == bam::PtpRole::Preferred);
+  s = f.get("/api/status");
+  CHECK(s["ptp"]["role"] == "preferred");
+  CHECK(s["ptp"]["priority1"] == 100);
+  CHECK(s["ptp"]["priority2"] == 7);
+
+  // refused with nothing changed
+  r = f.put("/api/config", {{"ptp_role", "szef"}});
+  CHECK(r->status == 400);
+  CHECK(json::parse(r->body)["error"].get<std::string>().find("ptp_role") != std::string::npos);
+  r = f.put("/api/config", {{"ptp_priority1", 256}});
+  CHECK(r->status == 400);
+  CHECK(json::parse(r->body)["issues"][0]["field"] == "ptp_priority1");
+  r = f.put("/api/config", {{"ptp_priority2", -1}});
+  CHECK(r->status == 400);
+  CHECK(f.file()["ptp_role"] == "preferred");
+  CHECK(f.file()["ptp_priority1"] == 100);
+
+  // export carries them, the import preview lists the changes
+  json file = json::parse(f.client->Get("/api/config/export", f.auth)->body);
+  CHECK(file["ptp_role"] == "preferred");
+  CHECK(file["ptp_priority1"] == 100);
+  file["ptp_role"] = "auto";
+  file["ptp_priority1"] = 90;
+  file["ptp_priority2"] = 8;
+  auto p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  REQUIRE_MESSAGE(p->status == 200, p->body);
+  CHECK(json::parse(p->body)["settings_changed"] == json::array({"ptp_role", "ptp_priority1", "ptp_priority2"}));
+  CHECK(f.engine.config().ptp_role == bam::PtpRole::Preferred);  // a dry run changes nothing
+  auto done = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(done);
+  REQUIRE_MESSAGE(done->status == 200, done->body);
+  CHECK(f.engine.config().ptp_role == bam::PtpRole::Auto);
+  CHECK(f.engine.config().ptp_priority1 == 90);
+  CHECK(f.engine.config().ptp_priority2 == 8);
+
+  // a file from an older version (no PTP keys) brings the defaults
+  file.erase("ptp_role");
+  file.erase("ptp_priority1");
+  file.erase("ptp_priority2");
+  p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  CHECK(json::parse(p->body)["settings_changed"] == json::array({"ptp_role", "ptp_priority1", "ptp_priority2"}));
+}
+
 TEST_CASE("encoder HTTP: a dry run writes nothing; a real import keeps a backup with the old content") {
   Fixture f;
   f.setup_and_login();
