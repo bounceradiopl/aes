@@ -102,6 +102,7 @@ TEST_CASE("encoder config: defaults and JSON round trip") {
 
   auto c = sample();
   c.interface_ip = "127.0.0.1";
+  c.icecast_interface_ip = "10.1.2.3";
   c.ptp_domain = 3;
   c.password_hash = "pbkdf2-sha256$1$aa$bb";
   c.stations[0].inputs[0].gain_db = -6.5;
@@ -115,6 +116,8 @@ TEST_CASE("encoder config: defaults and JSON round trip") {
   REQUIRE_MESSAGE(back, err);
   CHECK(be::config_to_json(*back) == be::config_to_json(c));
   CHECK(back->interface_ip == "127.0.0.1");
+  CHECK(back->icecast_interface_ip == "10.1.2.3");
+  CHECK(contains(be::config_to_json(c), "\"icecast_interface_ip\": \"10.1.2.3\""));
   CHECK(back->ptp_domain == 3);
   CHECK(back->password_hash == c.password_hash);
   REQUIRE(back->stations.size() == 1);
@@ -555,6 +558,23 @@ TEST_CASE("encoder config: station ids, names and global settings") {
   CHECK(find_issue(be::validate_config(c), "stations[0].name"));
   c.stations[0].name = std::string(65, 'x');
   CHECK(find_issue(be::validate_config(c), "stations[0].name"));
+
+  // the Icecast network card: empty (automatic) or an IPv4 literal; an old file has none
+  c = sample();
+  CHECK(c.icecast_interface_ip.empty());
+  CHECK(be::validate_config(c).empty());
+  c.icecast_interface_ip = "192.168.1.20";
+  CHECK(be::validate_config(c).empty());
+  for (const char* bad : {"10.0.0", "eth0", "256.1.1.1", "10.0.0.1 ", "::1"}) {
+    c.icecast_interface_ip = bad;
+    CHECK_MESSAGE(find_issue(be::validate_config(c), "icecast_interface_ip"), bad);
+  }
+  {
+    std::string old_err;
+    auto old = be::config_from_json(R"({"version": 1, "interface_ip": ""})", &old_err);
+    REQUIRE_MESSAGE(old, old_err);
+    CHECK(old->icecast_interface_ip.empty());
+  }
 
   c = sample();
   c.interface_ip = "10.0.0";

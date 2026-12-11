@@ -5233,4 +5233,113 @@ TEST_CASE("encoder engine: a repeating warning is logged first, then at most eve
   CHECK_FALSE(w.recovered());  // gone by itself: no recovery line
 }
 
+// ---- the Icecast network card (1.5): a changed icecast_interface_ip reconnects the streams and
+// the Icecast input, AES67 stays as it is ----
+
+TEST_CASE("encoder engine: a changed Icecast network card reconnects the streams, AES67 is untouched") {
+  be::testing::set_icecast_retry_schedule_ms({100});
+  struct Restore {
+    ~Restore() { be::testing::set_icecast_retry_schedule_ms({}); }
+  } restore;
+  FakeIcecast server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st;
+  st.id = "s1";
+  st.name = "Radio Karta";
+  be::InputConfig in;
+  in.sdp = make_sdp("Szum", "239.69.221.3", 15223);
+  in.latency_us = 20000;
+  st.inputs = {in};
+  st.streams = {stream("str1", be::Codec::Flac, 0, 48000, server.port(), "/k.ogg")};
+  cfg.stations = {st};
+  cfg = ready(cfg);
+
+  be::EncoderEngine engine(no_ptp());
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender sender(engine, "239.69.221.3", 15223, sig_a);
+  auto stream_status = [&] { return engine.status().stations[0].streams[0]; };
+  auto streaming = [&] { return stream_status().icecast.state == be::IcecastState::Streaming && stream_status().icecast.bytes_sent > 0; };
+  REQUIRE(wait_for(streaming, 10000));
+  const auto c1 = server.latest("/k.ogg");
+  REQUIRE(c1);
+  const be::EncoderStatus before = engine.status();
+
+  // another card (this computer's own loopback address): the stream goes over a new connection
+  cfg.icecast_interface_ip = kLoopback;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] {
+    const auto c = server.latest("/k.ogg");
+    return c && c->id != c1->id && streaming();
+  }, 10000));
+  CHECK_FALSE(c1->open.load());
+  CHECK(stream_status().started_ns != before.stations[0].streams[0].started_ns);
+  // AES67 side: the station and its input are the same ones
+  const be::EncoderStatus after = engine.status();
+  CHECK(after.stations[0].started_ns == before.stations[0].started_ns);
+  CHECK(after.stations[0].inputs[0].receiver_id == before.stations[0].inputs[0].receiver_id);
+
+  // the same card again: nothing restarts
+  const auto c2 = server.latest("/k.ogg");
+  const int64_t started = stream_status().started_ns;
+  engine.apply_config(ready(cfg));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CHECK(server.latest("/k.ogg")->id == c2->id);
+  CHECK(stream_status().started_ns == started);
+
+  // a card that is not there: the Polish error, and it keeps trying
+  cfg.icecast_interface_ip = "192.0.2.1";
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return stream_status().icecast.error == "karta sieciowa Icecast niedostępna (adres 192.0.2.1)"; }, 10000));
+  REQUIRE(wait_for([&] { return stream_status().icecast.reconnects >= 2; }, 10000));
+  CHECK(stream_status().icecast.error.find("hackme") == std::string::npos);
+  CHECK(engine.status().stations[0].inputs[0].receiver_id == before.stations[0].inputs[0].receiver_id);
+
+  // back to automatic: it streams again
+  cfg.icecast_interface_ip.clear();
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return streaming() && stream_status().icecast.error.empty(); }, 10000));
+}
+
+TEST_CASE("encoder engine: a changed Icecast network card reconnects the Icecast input, AES67 is untouched") {
+  const std::string group = "239.69.190.9";
+  constexpr uint16_t kInPort = 15298;
+  IceRetry retry(100);
+  ToneServer server;
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  cfg.stations = {source_station(group, kInPort, server.url())};
+  cfg = ready(cfg);
+  be::EncoderEngine engine(aes67_options(no_ptp()));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  AesSender in(engine, group, kInPort, tone_aes);
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+  const auto before = status_of(engine, "s1");
+  const int connections = server.connections();
+
+  cfg.icecast_interface_ip = kLoopback;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return server.connections() > connections && ice_playing(engine, "s1"); }, 20000));
+  const auto after = status_of(engine, "s1");
+  CHECK(after.started_ns == before.started_ns);
+  CHECK(after.inputs[0].receiver_id == before.inputs[0].receiver_id);
+
+  // not on this computer: the input's error and retries
+  cfg.icecast_interface_ip = "192.0.2.1";
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] {
+    const auto s = status_of(engine, "s1").icecast_input;
+    return s.state == be::IcecastInputStatus::State::Error && s.error == "karta sieciowa Icecast niedostępna (adres 192.0.2.1)" &&
+           s.reconnects >= 2;
+  }, 10000));
+  CHECK(status_of(engine, "s1").inputs[0].receiver_id == before.inputs[0].receiver_id);
+
+  // automatic again
+  cfg.icecast_interface_ip.clear();
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return ice_playing(engine, "s1"); }, 20000));
+}
+
 #endif  // BAM_WITH_CODECS

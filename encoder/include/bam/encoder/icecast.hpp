@@ -49,6 +49,9 @@ struct IcecastTarget {
   std::string password;
   std::string station_name;  // Ice-Name
   std::string content_type;  // e.g. "audio/mpeg" (codec_content_type)
+  // Local IPv4 address to connect from (the Icecast network card, 1.5); empty = the system's
+  // choice. An address that is not on this computer is the error kIcecastErrNoCardFormat.
+  std::string local_ip;
 };
 
 enum class IcecastState { Idle, Connecting, Streaming, Error };
@@ -69,6 +72,8 @@ struct IcecastStatus {
 inline constexpr std::string_view kIcecastErrAuth = "złe hasło lub użytkownik";            // 401
 inline constexpr std::string_view kIcecastErrForbidden = "mountpoint zajęty lub zabroniony";  // 403
 inline constexpr std::string_view kIcecastErrUnreachable = "serwer nieosiągalny";          // no connection
+// "karta sieciowa Icecast niedostępna (adres <ip>)": the configured local address cannot be used.
+std::string icecast_card_error(const std::string& local_ip);
 
 // RFC 4648 base64 with padding: the payload of an HTTP Basic Authorization header
 // ("user:password"). Shared by the output client and the Icecast input.

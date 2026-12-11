@@ -209,6 +209,8 @@ std::vector<int> icecast_retry_schedule_ms() { return {1000, 2000, 5000, 10000};
 
 std::string icecast_base64(std::string_view data) { return base64_encode(data); }
 
+std::string icecast_card_error(const std::string& local_ip) { return "karta sieciowa Icecast niedostępna (adres " + header_value(local_ip) + ")"; }
+
 namespace testing {
 void set_icecast_retry_schedule_ms(std::vector<int> schedule) {
   std::lock_guard lk(g_schedule_m);
@@ -327,14 +329,14 @@ void IcecastClient::fire_restart_if_pending() {
 
 bool IcecastClient::connect(platform::TcpStream& out, std::string& error) {
   auto job = std::make_shared<ConnectJob>();
-  auto work = [job, host = target_.host, port = target_.port, delay = g_connect_delay_ms.load()] {
+  auto work = [job, host = target_.host, port = target_.port, local_ip = target_.local_ip, delay = g_connect_delay_ms.load()] {
     if (delay > 0) {
       // the test hook's slow lookup; a connect the client gave up on never reaches the server
       std::unique_lock lk(job->m);
       if (job->cv.wait_for(lk, milliseconds(delay), [&] { return job->abandoned; })) return;
     }
     std::string err;
-    auto s = platform::TcpStream::connect(host, port, kConnectTimeoutMs, &err);
+    auto s = platform::TcpStream::connect(host, port, kConnectTimeoutMs, &err, local_ip);
     std::lock_guard lk(job->m);
     job->stream = std::move(s);
     job->error = std::move(err);
@@ -364,9 +366,11 @@ bool IcecastClient::connect(platform::TcpStream& out, std::string& error) {
                                                               deadline - Clock::now() + milliseconds(1))));
   }
   if (!job->stream) {
-    // TcpStream::connect reports a failed name lookup with this prefix (platform/tcp_*.cpp)
-    error = job->error.rfind("nie można rozwiązać", 0) == 0 ? kErrNoName + header_value(target_.host)
-                                                            : std::string(kIcecastErrUnreachable);
+    // TcpStream::connect reports a failed name lookup and an unusable local address with these
+    // prefixes (platform/tcp_*.cpp, tcp.hpp)
+    if (job->error.rfind("nie można rozwiązać", 0) == 0) error = kErrNoName + header_value(target_.host);
+    else if (job->error.rfind(platform::kTcpBindErrorPrefix, 0) == 0) error = icecast_card_error(target_.local_ip);
+    else error = std::string(kIcecastErrUnreachable);
     return false;
   }
   out = std::move(*job->stream);

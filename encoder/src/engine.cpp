@@ -237,6 +237,7 @@ struct StationRuntime {
   std::shared_ptr<IcecastInput> ice;
   std::shared_ptr<DelayLine> ice_delay;
   std::string ice_url, ice_user, ice_password;  // as built (the password is a secret: compared, never logged)
+  std::string ice_local_ip;                     // the Icecast network card it was built with
   std::shared_ptr<const StationPlan::Icecast> ice_plan;
   // The failover (housekeeping, spec §6); the station thread crossfades to selector.playing().
   SourceSelector selector;
@@ -295,7 +296,7 @@ struct EncoderEngine::Impl {
 
   void apply(const EncoderConfig& next);
   void update_inputs(StationRuntime& rt, const StationConfig& sc);
-  void update_icecast(StationRuntime& rt, const StationConfig& sc);
+  void update_icecast(StationRuntime& rt, const StationConfig& sc, const std::string& local_ip);
   // Icecast inputs the engine let go of: ~IcecastInput joins its thread (up to ~0.2 s), so the last
   // reference is dropped here, outside the engine lock (drain_ice), once the station let go of its plan.
   std::vector<std::shared_ptr<IcecastInput>> ice_retired;  // under m
@@ -454,7 +455,7 @@ static bool keeps_worker(const EncoderConfig& next, const std::string& station_i
     if (sc.id != station_id) continue;
     if (!sc.enabled) return false;
     for (const StreamConfig& s : sc.streams)
-      if (s.id == w.config().id) return s.enabled && detail::stream_key(s, sc.name) == w.key();
+      if (s.id == w.config().id) return s.enabled && detail::stream_key(s, sc.name, next.icecast_interface_ip) == w.key();
     return false;
   }
   return false;
@@ -506,10 +507,10 @@ void EncoderEngine::Impl::update_inputs(StationRuntime& rt, const StationConfig&
 static const char* source_label(StationSource s) { return s == StationSource::Icecast ? "Icecast" : "AES67"; }
 
 // The station's Icecast input from sc.icecast_input (rt.cfg): built when switched on, rebuilt (with
-// a new delay line) for another address, login or password, dropped when switched off. Gain and
+// a new delay line) for another address, login, password or Icecast network card, dropped when switched off. Gain and
 // delay only change the plan. The selector gets the source settings; a switch of the main source
 // (or failover switched off) puts the main source on air at once, the station crossfades.
-void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig& sc) {
+void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig& sc, const std::string& local_ip) {
   const IcecastInputConfig& ic = sc.icecast_input;
   if (!ic.enabled) {
     retire_ice(std::move(rt.ice));
@@ -518,10 +519,12 @@ void EncoderEngine::Impl::update_icecast(StationRuntime& rt, const StationConfig
     rt.ice_url.clear();
     rt.ice_user.clear();
     rt.ice_password.clear();
+    rt.ice_local_ip.clear();
   } else {
-    if (!rt.ice || rt.ice_url != ic.url || rt.ice_user != ic.user || rt.ice_password != ic.password) {
+    if (!rt.ice || rt.ice_url != ic.url || rt.ice_user != ic.user || rt.ice_password != ic.password || rt.ice_local_ip != local_ip) {
       retire_ice(std::move(rt.ice));  // the old one stops outside the lock, once the station let go of it
-      rt.ice = std::make_shared<IcecastInput>(ic, encoder_user_agent());
+      rt.ice = std::make_shared<IcecastInput>(ic, encoder_user_agent(), local_ip);
+      rt.ice_local_ip = local_ip;
       rt.ice_delay = detail::make_delay_line();
       rt.ice_url = ic.url;
       rt.ice_user = ic.user;
@@ -1083,14 +1086,14 @@ void EncoderEngine::Impl::apply(const EncoderConfig& next) {
     }
     rt->cfg = sc;
     update_inputs(*rt, sc);
-    update_icecast(*rt, sc);
+    update_icecast(*rt, sc, next.icecast_interface_ip);
     for (const StreamConfig& s : sc.streams) {
       if (!s.enabled) continue;
       if (auto it = rt->streams.find(s.id); it != rt->streams.end()) {
         if (it->second->gain_db() != s.gain_db) it->second->set_gain_db(s.gain_db);  // live, ramped
         continue;
       }
-      auto w = std::make_shared<StreamWorker>(s, sc.name);
+      auto w = std::make_shared<StreamWorker>(s, sc.name, next.icecast_interface_ip);
       if (w->active()) {
         log_info("Stacja \"" + sc.name + "\": strumień " + s.mount + " uruchomiony");
       } else {

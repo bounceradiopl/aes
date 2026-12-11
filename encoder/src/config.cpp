@@ -248,6 +248,7 @@ json to_json(const EncoderConfig& c, bool api) {
   json j;
   j["version"] = kEncoderConfigVersion;
   j["interface_ip"] = c.interface_ip;
+  j["icecast_interface_ip"] = c.icecast_interface_ip;
   j["ptp_domain"] = c.ptp_domain;
   j["ptp_role"] = ptp_role_name(c.ptp_role);
   j["ptp_priority1"] = c.ptp_priority1;
@@ -413,6 +414,7 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
 
     EncoderConfig c = default_encoder_config();
     read_field(j, "interface_ip", c.interface_ip, "");
+    read_field(j, "icecast_interface_ip", c.icecast_interface_ip, "");
     read_field(j, "ptp_domain", c.ptp_domain, "");
     if (j.contains("ptp_role")) {
       if (!j.at("ptp_role").is_string()) bad_field("ptp_role", "oczekiwano tekstu");
@@ -552,6 +554,8 @@ std::vector<EncoderConfigIssue> validate_config(const EncoderConfig& c) {
 
   if (!c.interface_ip.empty() && !parse_ipv4(c.interface_ip))
     add("interface_ip", "Nieprawidłowy adres karty sieciowej: „" + c.interface_ip + "”");
+  if (!c.icecast_interface_ip.empty() && !parse_ipv4(c.icecast_interface_ip))
+    add("icecast_interface_ip", "Nieprawidłowy adres karty sieciowej Icecast: „" + c.icecast_interface_ip + "”");
   if (c.ptp_domain < 0 || c.ptp_domain > 127) add("ptp_domain", "Domena PTP musi być w zakresie 0–127");
   if (c.ptp_priority1 < 0 || c.ptp_priority1 > 255) add("ptp_priority1", "Priorytet PTP 1 musi być w zakresie 0–255");
   if (c.ptp_priority2 < 0 || c.ptp_priority2 > 255) add("ptp_priority2", "Priorytet PTP 2 musi być w zakresie 0–255");

@@ -65,8 +65,17 @@ void TcpStream::close() {
   }
 }
 
-std::optional<TcpStream> TcpStream::connect(const std::string& host, uint16_t port, int timeout_ms, std::string* error) {
+std::optional<TcpStream> TcpStream::connect(const std::string& host, uint16_t port, int timeout_ms, std::string* error,
+                                            const std::string& local_ip) {
   net_init();
+  sockaddr_in local{};
+  if (!local_ip.empty()) {
+    local.sin_family = AF_INET;
+    if (inet_pton(AF_INET, local_ip.c_str(), &local.sin_addr) != 1) {
+      if (error) *error = std::string(kTcpBindErrorPrefix) + " " + local_ip + ": to nie jest adres IPv4";
+      return std::nullopt;
+    }
+  }
   addrinfo hints{};
   hints.ai_family = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
@@ -85,6 +94,11 @@ std::optional<TcpStream> TcpStream::connect(const std::string& host, uint16_t po
       continue;
     }
     set_nonblocking(s);
+    if (!local_ip.empty() && ::bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) {
+      last_error = std::string(kTcpBindErrorPrefix) + " " + local_ip + ": " + wsa_error("bind");
+      closesocket(s);
+      continue;
+    }
     const int cr = ::connect(s, a->ai_addr, static_cast<int>(a->ai_addrlen));
     if (cr == 0) {
       freeaddrinfo(res);

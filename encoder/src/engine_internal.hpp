@@ -217,7 +217,7 @@ class AudioQueue {
   size_t jump_first_ = 0, jumps_n_ = 0;
 };
 
-std::string stream_key(const StreamConfig& s, const std::string& station_name);
+std::string stream_key(const StreamConfig& s, const std::string& station_name, const std::string& local_ip = {});
 // Icecast queue limit: about 5 s of the stream, at least 64 KB (ruling E6).
 size_t icecast_queue_limit(const StreamConfig& s);
 
@@ -226,7 +226,8 @@ size_t icecast_queue_limit(const StreamConfig& s);
 class StreamWorker {
  public:
   static constexpr size_t kQueueFrames = size_t(kStationRate) * 5;  // 5 s
-  StreamWorker(const StreamConfig& cfg, const std::string& station_name);
+  // local_ip: the Icecast network card (EncoderConfig::icecast_interface_ip; empty = automatic).
+  StreamWorker(const StreamConfig& cfg, const std::string& station_name, const std::string& local_ip = {});
   ~StreamWorker();  // stop()
   StreamWorker(const StreamWorker&) = delete;
   StreamWorker& operator=(const StreamWorker&) = delete;

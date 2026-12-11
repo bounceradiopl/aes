@@ -769,6 +769,20 @@ std::string export_file_name() {
   return "bounce-encoder-" + computer + "-" + format_time(local_time(now_time()), "%Y-%m-%d") + ".json";
 }
 
+// Whether `ip` is an IPv4 address of one of this computer's network cards (loopback included).
+bool address_on_this_computer(const std::string& ip) {
+  for (const auto& i : platform::list_interfaces())
+    if (i.ipv4 == ip) return true;
+  return false;
+}
+
+// The Icecast network card is checked when it changes (a card that is gone later does not block
+// other saves; the streams just report it). Empty = automatic, always fine.
+bool icecast_interface_missing(const EncoderConfig& next, const EncoderConfig& prev) {
+  return !next.icecast_interface_ip.empty() && next.icecast_interface_ip != prev.icecast_interface_ip &&
+         !address_on_this_computer(next.icecast_interface_ip);
+}
+
 // The stations of a configuration in the file form, by id (compared field by field, secrets included,
 // in memory only).
 std::map<std::string, json> stations_by_id(const EncoderConfig& c) {
@@ -784,6 +798,7 @@ std::string station_label(const std::string& name, const std::string& id) { retu
 json settings_changed(const EncoderConfig& prev, const EncoderConfig& next) {
   json out = json::array();
   if (next.interface_ip != prev.interface_ip) out.push_back("interface_ip");
+  if (next.icecast_interface_ip != prev.icecast_interface_ip) out.push_back("icecast_interface_ip");
   if (next.ptp_domain != prev.ptp_domain) out.push_back("ptp_domain");
   if (next.ptp_role != prev.ptp_role) out.push_back("ptp_role");
   if (next.ptp_priority1 != prev.ptp_priority1) out.push_back("ptp_priority1");
@@ -965,6 +980,9 @@ struct EncoderHttpServer::Impl {
     merge_passwords(*next, prev);
     std::vector<std::string> notices = normalize_config(*next);
     std::vector<EncoderConfigIssue> issues = validate_config(*next);
+    if (issues.empty() && icecast_interface_missing(*next, prev))
+      issues.push_back({"icecast_interface_ip", "Karta sieciowa Icecast: adresu " + next->icecast_interface_ip +
+                                                    " nie ma na tym komputerze — wybierz kartę z listy albo „automatycznie”"});
     if (issues.empty()) issues = missing_presets(*next, prev);
     if (!issues.empty()) {
       explain_dropped_passwords(issues, *next, prev);
@@ -1097,6 +1115,13 @@ struct EncoderHttpServer::Impl {
                           {"message", "Stacja " + station_name(st, i) + ": processing Stereo Tool zaimportowano jako wyłączony, bo brakuje klucza licencji (wpisz go i włącz processing)"}});
     }
     std::vector<EncoderConfigIssue> issues = validate_config(*next);
+    // the card of another computer does not stop an import either: Icecast goes back to "automatically"
+    if (issues.empty() && icecast_interface_missing(*next, prev)) {
+      warnings.push_back({{"field", "icecast_interface_ip"},
+                          {"message", "Karta sieciowa Icecast: adresu " + next->icecast_interface_ip +
+                                          " nie ma na tym komputerze — zaimportowano wybór „automatycznie”"}});
+      next->icecast_interface_ip.clear();
+    }
     // a preset that is not on this computer does not stop an import (R13): processing comes in off
     if (issues.empty())
       for (const size_t i : stations_missing_preset(*next, prev)) {
@@ -1723,6 +1748,7 @@ std::optional<IssuePlace> issue_place(const std::string& field) {
 void reset_global(EncoderConfig& c, const std::string& field) {
   const EncoderConfig d = default_encoder_config();
   if (field == "interface_ip") c.interface_ip = d.interface_ip;
+  if (field == "icecast_interface_ip") c.icecast_interface_ip = d.icecast_interface_ip;
   if (field == "ptp_domain") c.ptp_domain = d.ptp_domain;
   if (field == "ptp_priority1") c.ptp_priority1 = d.ptp_priority1;
   if (field == "ptp_priority2") c.ptp_priority2 = d.ptp_priority2;
