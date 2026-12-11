@@ -72,6 +72,11 @@ void PtpClient::stop() {
 void PtpClient::set_local(const PtpLocal& local) {
   {
     std::lock_guard lock(m_);
+    // Every configuration save comes here: an unchanged role and priorities must not restart the
+    // 3 s master qualification of the port or log the role line again.
+    if (local_.role == local.role && local_.announce.priority1 == local.announce.priority1 &&
+        local_.announce.priority2 == local.announce.priority2)
+      return;
     local_ = local;
   }
   local_version_.fetch_add(1);

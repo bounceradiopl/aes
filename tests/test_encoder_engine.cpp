@@ -1609,6 +1609,61 @@ TEST_CASE("encoder engine: the PTP role and priorities change live and the encod
   CHECK(engine.status().ptp.grandmaster == identity);
 }
 
+namespace {
+size_t ptp_role_log_lines() {
+  size_t n = 0;
+  for (const bam::LogEntry& e : bam::Logger::instance().recent(500))
+    if (e.message.rfind("PTP: rola ", 0) == 0) ++n;
+  return n;
+}
+}  // namespace
+
+TEST_CASE("encoder engine: a save that leaves the PTP role and priorities alone does not touch the PTP port") {
+  constexpr int kDomain = 97;
+  be::EncoderConfig cfg = ptp_config(kDomain, bam::PtpRole::Auto, 250);
+  be::EncoderEngine engine{be::EncoderEngineOptions{}};
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(ready(cfg), &err), err);
+  bp::sleep_ns(500'000'000);
+  const size_t before = ptp_role_log_lines();
+
+  // saves that change something else (the meter reference): no role line, so the port was told nothing
+  cfg.meter_reference_dbfs = -16;
+  engine.apply_config(ready(cfg));
+  cfg.meter_reference_dbfs = -14;
+  engine.apply_config(ready(cfg));
+  bp::sleep_ns(500'000'000);
+  CHECK(ptp_role_log_lines() == before);
+
+  // a real change goes through once
+  cfg.ptp_priority2 = 77;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return ptp_role_log_lines() == before + 1; }, 3000));
+  bp::sleep_ns(300'000'000);
+  CHECK(ptp_role_log_lines() == before + 1);
+  CHECK(engine.status().ptp_priority2 == 77);
+}
+
+TEST_CASE("encoder engine: in role slave even priority 1 = 0 sends only Delay_Req next to a weaker master") {
+  constexpr int kDomain = 98;
+  PtpNode master(kDomain, PtpNode::local_of(bam::PtpRole::Preferred, 250), 6);  // weaker than the encoder's 0 on paper
+  be::EncoderEngine engine{be::EncoderEngineOptions{}};
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(ready(ptp_config(kDomain, bam::PtpRole::Slave, 0)), &err), err);
+  REQUIRE(wait_for([&] { return engine.status().ptp.state == bam::PtpState::Locked; }, 40000));
+  CHECK(engine.status().ptp.grandmaster == master.id);  // the role decides, not the priority
+  CHECK_FALSE(engine.status().ptp_master_self);
+  master.clear();
+  bp::sleep_ns(5'000'000'000);  // longer than the 3 s an own dataset would need to qualify
+  CHECK_FALSE(engine.status().ptp_master_self);
+  CHECK(engine.status().ptp.grandmaster == master.id);
+  CHECK(master.count(bam::PtpMsgType::DelayReq) > 0);
+  CHECK(master.count(bam::PtpMsgType::Announce) == 0);
+  CHECK(master.count(bam::PtpMsgType::Sync) == 0);
+  CHECK(master.count(bam::PtpMsgType::FollowUp) == 0);
+  CHECK(master.others_except_delay_req() == 0);
+}
+
 TEST_CASE("encoder engine: an encoder with a worse priority than the network master stays a slave") {
   constexpr int kDomain = 95;
   PtpNode hard(kDomain, PtpNode::local_of(bam::PtpRole::Preferred, 100), 5);  // the studio master, already running
