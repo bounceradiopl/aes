@@ -287,6 +287,7 @@
     <form method="dialog" id="settings-form" autocomplete="off">
       <h3>Ustawienia <small>wspólne dla wszystkich stacji</small></h3>
       <div class="settings-grid">
+        <h4 class="settings-section wide">Sieć i zegar PTP</h4>
         <label class="wide">Karta sieciowa AoIP
           <select id="set-iface"></select>
           <small>Na tej karcie usługa odbiera strumienie AES67 i zegar PTP.</small>
@@ -294,6 +295,22 @@
         <label>Domena PTP
           <input type="number" id="set-domain" min="0" max="127" step="1">
         </label>
+        <label>Rola PTP
+          <select id="set-role"></select>
+          <small id="set-role-hint"></small>
+        </label>
+        <label>Priorytet PTP 1
+          <input type="number" id="set-prio1" min="0" max="255" step="1">
+        </label>
+        <label>Priorytet PTP 2
+          <input type="number" id="set-prio2" min="0" max="255" step="1">
+        </label>
+        <p class="wide hint warn-text" id="set-role-warning" role="status" hidden></p>
+        <label class="wide">Karta sieciowa Icecast
+          <select id="set-icecast-iface"></select>
+          <small>Połączenia do serwerów Icecast i wejście Icecast wychodzą z tej karty; karta musi mieć trasę do serwera.</small>
+        </label>
+        <h4 class="settings-section wide">Panel i Stereo Tool</h4>
         <label>Port panelu
           <input type="number" id="set-port" min="1" max="65535" step="1">
         </label>
