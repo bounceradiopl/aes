@@ -50,7 +50,7 @@ struct IcecastTarget {
   std::string station_name;  // Ice-Name
   std::string content_type;  // e.g. "audio/mpeg" (codec_content_type)
   // Local IPv4 address to connect from (the Icecast network card, 1.5); empty = the system's
-  // choice. An address that is not on this computer is the error kIcecastErrNoCardFormat.
+  // choice. An address that is not on this computer is the error icecast_card_error().
   std::string local_ip;
 };
 

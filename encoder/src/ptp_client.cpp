@@ -3,6 +3,7 @@
 // Role slave (the default, spec §4.1) never transmits anything but Delay_Req; role auto or preferred
 // (Bounce Encoder 1.5) may become the master. Until it follows a master the media clock keeps
 // free-running on the local clock.
+#include <algorithm>
 #include <random>
 
 #include "bam/constants.hpp"
@@ -46,8 +47,8 @@ bool sleep_while(const std::atomic<bool>& running, int64_t ns) {
 PtpLocal ptp_local_from(const EncoderConfig& cfg) {
   PtpLocal l;
   l.role = cfg.ptp_role;
-  l.announce.priority1 = static_cast<uint8_t>(cfg.ptp_priority1);
-  l.announce.priority2 = static_cast<uint8_t>(cfg.ptp_priority2);
+  l.announce.priority1 = static_cast<uint8_t>(std::clamp(cfg.ptp_priority1, 0, 255));  // validation already ran; defensive
+  l.announce.priority2 = static_cast<uint8_t>(std::clamp(cfg.ptp_priority2, 0, 255));
   l.announce.clock_class = 248;  // default, not traceable
   l.announce.clock_accuracy = 0xFE;
   l.announce.variance = 0xFFFF;
