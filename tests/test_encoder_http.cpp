@@ -180,7 +180,7 @@ TEST_CASE("encoder HTTP: login, sessions and 401 without a session") {
   const json h = json::parse(health->body);
   CHECK(h["service"] == "ok");
   CHECK(h["product"] == "Bounce Encoder");
-  CHECK(h["version"] == "1.4.0");
+  CHECK(h["version"] == "1.5.0");
 
   const json state = json::parse(f.client->Get("/api/auth-state")->body);
   CHECK(state["password_set"] == false);
@@ -590,7 +590,7 @@ TEST_CASE("encoder HTTP: status of stations, inputs, streams and PTP") {
       },
       10000));
   CHECK(s["running"] == true);
-  CHECK(s["version"] == "1.4.0");
+  CHECK(s["version"] == "1.5.0");
   CHECK(s["ptp"]["enabled"] == false);
   CHECK(s["ptp"]["state"] == "disabled");
   CHECK(s["ptp"]["free_run"] == true);
@@ -3484,7 +3484,7 @@ TEST_CASE("encoder HTTP: an import never changes the panel password, whatever th
   json file = {{"version", 1},
                {"password_hash", bam::make_password_hash("wlasnehaslo99")},
                {"next_station_number", 9999},
-               {"export", {{"version", "1.4.0"}, {"computer", "INNY"}}},
+               {"export", {{"version", "1.5.0"}, {"computer", "INNY"}}},
                {"stations", json::array()}};
   auto r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
   REQUIRE(r);

@@ -1,6 +1,6 @@
 # Bounce Encoder: instalacja i konfiguracja
 
-Bounce Encoder to osobny program Windows, który odbiera strumienie **AES67**, sumuje je w sygnał stacji i wysyła do serwerów **Icecast** w wybranych kodekach (MP3, AAC-LC, HE-AAC, HE-AACv2, FLAC). Obsługuje do 16 stacji naraz. Od wersji 1.1 każda stacja może mieć własny **processing Stereo Tool** (Thimeo): kompresję, limiter, AGC i resztę toru z presetu Stereo Tool (rozdział 11). Bez processingu stacja wysyła swój miks bez zmian. Od wersji 1.2 stacja może też nadawać swój gotowy sygnał jako strumień **AES67** do sieci AoIP, np. do nadajnika FM albo kodeka linku (rozdział 12). Od wersji 1.3 panel ma też publiczny **ekran mierników** wybranych wejść i wyjść stacji, np. na monitor w studiu (rozdział 13). Od wersji 1.4 stacja może odbierać strumień **Icecast** jako drugie źródło (główne albo zapasowe, z automatycznym przełączaniem; rozdział 7), processing wybiera, które źródło przetwarza (rozdział 11), a całą konfigurację można **wyeksportować i zaimportować** (rozdział 4). Bounce Encoder nie wysyła metadanych ani RDS.
+Bounce Encoder to osobny program Windows, który odbiera strumienie **AES67**, sumuje je w sygnał stacji i wysyła do serwerów **Icecast** w wybranych kodekach (MP3, AAC-LC, HE-AAC, HE-AACv2, FLAC). Obsługuje do 16 stacji naraz. Od wersji 1.1 każda stacja może mieć własny **processing Stereo Tool** (Thimeo): kompresję, limiter, AGC i resztę toru z presetu Stereo Tool (rozdział 11). Bez processingu stacja wysyła swój miks bez zmian. Od wersji 1.2 stacja może też nadawać swój gotowy sygnał jako strumień **AES67** do sieci AoIP, np. do nadajnika FM albo kodeka linku (rozdział 12). Od wersji 1.3 panel ma też publiczny **ekran mierników** wybranych wejść i wyjść stacji, np. na monitor w studiu (rozdział 13). Od wersji 1.4 stacja może odbierać strumień **Icecast** jako drugie źródło (główne albo zapasowe, z automatycznym przełączaniem; rozdział 7), processing wybiera, które źródło przetwarza (rozdział 11), a całą konfigurację można **wyeksportować i zaimportować** (rozdział 4). Od wersji 1.5 enkoder może też **nadawać zegar PTP** (rola „automatyczna” albo „preferowany master”, rozdział 4) i wysyłać strumienie Icecast przez **wybraną kartę sieciową** (rozdział 4). Bounce Encoder nie wysyła metadanych ani RDS.
 
 ```
 AES67 ─► wejście 1 (gain, opóźnienie) ─┐
@@ -23,7 +23,7 @@ BounceAES Master (sterownik ASIO) i Bounce Encoder to dwa niezależne programy. 
 
 - Windows 10 lub 11, **64-bit**.
 - Karta sieciowa podłączona do sieci AoIP (najlepiej osobna, w VLAN-ie AoIP), a na przełączniku IGMP snooping z querierem.
-- Zegar PTPv2 w sieci (Orban, Omnia, konsola albo BounceAES Master w roli mastera), w tej samej domenie co źródła. Bez zsynchronizowanego PTP Bounce Encoder odbiera tylko źródła, które liczą czas tym samym zegarem co on, w praktyce prawie żadne (rozdział 15).
+- Zegar PTPv2 w sieci (Orban, Omnia, konsola, BounceAES Master w roli mastera albo sam enkoder w roli „preferowany master”, rozdział 15), w tej samej domenie co źródła. Bez zsynchronizowanego PTP Bounce Encoder odbiera tylko źródła, które liczą czas tym samym zegarem co on, w praktyce prawie żadne (rozdział 15).
 - Dostęp do serwera Icecast 2.4 (albo nowszego) z hasłem źródła.
 - Dla wejścia Icecast stacji (rozdział 7): adres `http://` strumienia (MP3, AAC albo FLAC w Ogg) dostępny z komputera enkodera; HTTPS nie jest obsługiwane.
 - Dla wyjścia AES67 stacji (rozdział 12): zegar PTP zsynchronizowany co najmniej raz od startu usługi i przełącznik przenoszący multicast (IGMP snooping z querierem); odbiornik (nadajnik, kodek linku, Axia, Orban) z opóźnieniem linku co najmniej 3 × czas pakietu.
@@ -112,8 +112,7 @@ Podpowiedź ikony pokazuje liczbę nadających strumieni, wejść z sygnałem i 
 
 | Pole | Opis |
 |---|---|
-| Karta sieciowa AoIP | karta, na której usługa odbiera strumienie AES67 i zegar PTP. „Automatycznie” wybiera pierwszą aktywną kartę i sprawdza ją co około 2 s: jeśli karta dostanie adres dopiero po starcie usługi albo go zmieni, wejścia i PTP same przechodzą na nowy adres (strumienie nadają dalej). Przy kilku kartach wybierz właściwą ręcznie. Zmiana działa od razu |
-| Domena PTP | taka jak w grandmasterze (w SDP z Orbana: `a=clock-domain:PTPv2 0`). Zmiana działa od razu |
+| Sieć i zegar PTP | sekcja z kartą AoIP, domeną i rolą PTP, priorytetami i kartą Icecast (opis niżej) |
 | Adres panelu | `0.0.0.0`: panel dostępny ze wszystkich kart sieciowych; `127.0.0.1`: tylko z tego komputera; adres jednej karty: tylko z tej sieci |
 | Port panelu | domyślnie 8070 |
 | Domyślny klucz licencji Stereo Tool | klucz używany przez stacje z processingiem, które nie mają własnego klucza (rozdział 11). Pole jak hasło: zapisany klucz nigdy nie jest wyświetlany, puste pole oznacza „bez zmian”, **Usuń klucz** go kasuje |
@@ -124,6 +123,38 @@ Podpowiedź ikony pokazuje liczbę nadających strumieni, wejść z sygnałem i 
 Adres i port panelu zmieniają się po ponownym uruchomieniu usługi (`services.msc` → Bounce Encoder → Uruchom ponownie). Ikona w zasobniku i skrót *Panel Bounce Encoder* w menu Start same odczytają nowy adres (z `public\panel.json`). Link na ostatniej stronie instalatora prowadzi zawsze do `http://127.0.0.1:8070`.
 
 **Zalecenie:** ustaw adres panelu na kartę sieci administracyjnej (biurowej), a nie na kartę AoIP ani `0.0.0.0`. Panel ma logowanie, ale powinien być dostępny tylko z zaufanej sieci (rozdział 17).
+
+### Sieć i zegar PTP
+
+Sekcja **Sieć i zegar PTP** w oknie **Ustawienia…** zbiera ustawienia karty sieciowej i zegara:
+
+| Pole | Opis |
+|---|---|
+| Karta sieciowa AoIP | karta, na której usługa odbiera strumienie AES67, nadaje wyjścia AES67 i obsługuje zegar PTP. „Automatycznie” wybiera pierwszą aktywną kartę i sprawdza ją co około 2 s: jeśli karta dostanie adres dopiero po starcie usługi albo go zmieni, wejścia i PTP same przechodzą na nowy adres (strumienie nadają dalej). Przy kilku kartach wybierz właściwą ręcznie. Zmiana działa od razu |
+| Domena PTP | taka jak w grandmasterze (w SDP z Orbana: `a=clock-domain:PTPv2 0`). Zmiana działa od razu |
+| Rola PTP | kto w sieci nadaje zegar: **tylko slave**, **automatyczna** albo **preferowany master** (niżej). Domyślnie **tylko slave**. Zmiana działa od razu, bez restartu usługi |
+| Priorytet PTP 1 | 0–255, domyślnie 250. Im niższy, tym ważniejszy zegar |
+| Priorytet PTP 2 | 0–255, domyślnie 128. Im niższy, tym ważniejszy zegar. Rozstrzyga dopiero wtedy, gdy Priorytet 1, klasa i dokładność zegara są równe |
+| Karta sieciowa Icecast | karta, przez którą enkoder łączy się z serwerami Icecast (niżej). Domyślnie „automatycznie (system)” |
+
+**Role PTP:**
+- **tylko slave** (domyślna i zalecana): komputer tylko podąża za zegarem z sieci i **nigdy go nie nadaje**. Wybierz ją zawsze wtedy, gdy masterem sieci ma być Orban, Omnia albo konsola. Konfiguracje z wersji 1.4 mają tę rolę, więc po aktualizacji nic się nie zmienia.
+- **automatyczna**: komputer słucha sieci i **zostaje masterem tylko wtedy, gdy nie ma w niej lepszego zegara**. Jeśli w sieci jest Orban (albo inny master z lepszymi parametrami), enkoder ustępuje i jest slave'em. Gdy tamten zegar zniknie, enkoder może przejąć rolę mastera po kilku sekundach, a gdy wróci, oddaje ją.
+- **preferowany master**: komputer **zgłasza się jako master i ma wygrać z innymi zegarami**, jeśli jego priorytety są lepsze. Ta rola jest dla sieci bez sprzętowego grandmastera, a w sieci ma być jeden taki komputer.
+
+**Priorytet PTP 1 i 2.** Urządzenia w sieci porównują ogłoszenia zegarów (algorytm BMCA, *Best Master Clock Algorithm*) i grandmasterem zostaje zegar z **niższym** priorytetem: najpierw porównywany jest Priorytet 1, potem klasa i dokładność zegara, potem Priorytet 2, a na końcu identyfikator zegara. Typowy sprzęt AoIP (Orban, Omnia, konsole) ma priorytet 128, więc komputer z domyślnym Priorytetem 1 równym 250 przegrywa z nim, a priorytet niższy niż 128 wygrywa. Priorytety działają tylko w rolach „automatyczna” i „preferowany master”.
+
+**Uwaga:** panel pokazuje ostrzeżenie, gdy rola nie jest „tylko slave”. **Zła rola albo zbyt niski priorytet może przejąć zegar całej sieci AoIP**: wszystkie odbiorniki przejdą wtedy na zegar komputera z Windows (mniej dokładny niż sprzęt) i na antenie mogą pojawić się trzaski albo przerwy. Jeśli masterem ma być Orban, zostaw **tylko slave**. Nie zmieniaj roli ani priorytetów na działającej sieci antenowej bez uzgodnienia z obsługą sieci. Rolę i priorytety przetestuj najpierw na odizolowanej sieci próbnej.
+
+Gdy komputer jest masterem, wyjścia AES67 mogą nadawać (zegar liczy się jako zsynchronizowany), a **Statystyki → Zegar PTP** i pasek stanu pokazują rolę oraz to, że ten komputer jest masterem (rozdział 15).
+
+**Karta sieciowa Icecast.**
+- **automatycznie (system)** (domyślnie): system sam wybiera kartę po swojej tablicy tras, tak jak w wersji 1.4. Przy jednej karcie to wystarczy.
+- **Wybrana karta** (lista kart komputera, zapisywana jako jej adres IP): strumienie Icecast stacji i wejście Icecast łączą się z serwerem **z adresu tej karty**. Użyj tego, gdy komputer ma osobną kartę AoIP bez dostępu do Internetu i drugą kartę do sieci z serwerem Icecast (albo gdy serwer jest dostępny tylko z jednej z kart).
+- Wybrana karta **musi mieć trasę (bramę) do serwera Icecast**. Ruch do Icecasta nie pójdzie przez inną kartę.
+- Gdy karty nie ma w komputerze (rozłączona, wyłączona, zmieniony adres), strumień i wejście Icecast zgłaszają błąd **„karta sieciowa Icecast niedostępna (adres …)”** i ponawiają próbę jak przy każdym innym błędzie połączenia (1, 2, 5, potem co 10 s). Po powrocie karty łączą się same.
+- Zapis adresu, którego nie ma na tym komputerze, panel odrzuca komunikatem po polsku.
+- Zmiana karty Icecast **łączy od nowa** strumienie Icecast i wejście Icecast (krótka przerwa w odbiorniku). **Wejścia i wyjścia AES67 oraz PTP nie są ruszane.**
 
 ### Eksport i import konfiguracji
 
@@ -360,6 +391,7 @@ Po błędzie strumień próbuje ponownie po 1, 2, 5 i 10 s, potem co 10 s, bez k
 | łączenie… | trwa łączenie z serwerem | — |
 | złe hasło lub użytkownik | Icecast odpowiedział 401 | hasło i użytkownik źródła w `icecast.xml` (także w sekcji `<mount>`), wielkość liter |
 | mountpoint zajęty lub zabroniony | Icecast odpowiedział 403 | czy inny enkoder nie nadaje na ten mountpoint; limit `<sources>`; czy mountpoint jest dozwolony w konfiguracji serwera. Po zmianie strumienia Icecast bywa, że zwalnia mountpoint chwilę później: kolejna próba się uda |
+| karta sieciowa Icecast niedostępna (adres …) | w Ustawieniach… wybrano kartę Icecast, której adresu nie ma teraz w komputerze | karta jest podłączona i ma ten adres; albo wybierz „automatycznie (system)” (rozdział 4); strumień łączy się sam, gdy karta wróci |
 | serwer nieosiągalny | brak połączenia TCP w ciągu ~10 s | nazwa i port serwera, zapora (wychodzące połączenia), czy Icecast działa |
 | nie można znaleźć serwera … | nazwa serwera nie istnieje w DNS | pisownia nazwy, DNS komputera; można wpisać adres IP |
 | serwer nie odpowiada | połączenie jest, ale serwer nie odpowiedział w ciągu 5 s | czy pod tym portem działa Icecast, obciążenie serwera |
@@ -505,7 +537,7 @@ Wyjście niesie dźwięk ze stałym opóźnieniem względem miksu stacji: opóź
 **Zalecane opóźnienie linku odbiornika (link offset): co najmniej 3 × czas pakietu**, czyli 3 ms przy 1 ms, 4 ms przy 1,333 ms i 12 ms przy 4 ms. Enkoder pracuje w Windows, a jego wątek wysyłający ma jitter większy niż sprzęt AoIP; zbyt małe opóźnienie linku w odbiorniku daje trzaski albo „spóźnione pakiety” po stronie odbiornika.
 
 ### Zegar PTP
-- Enkoder jest zawsze **slave'em PTP** (rozdział 15); wyjście używa tego samego zegara co wejścia. Nie zostaje masterem.
+- Wyjście używa tego samego zegara co wejścia. W roli **tylko slave** (domyślnej) enkoder podąża za zegarem z sieci i nie nadaje go; w rolach „automatyczna” i „preferowany master” może zostać masterem (rozdziały 4 i 15). Gdy komputer jest masterem, zegar liczy się jako zsynchronizowany i wyjście nadaje.
 - **Zanim zegar PTP zsynchronizuje się po raz pierwszy od startu usługi, wyjście nie nadaje i nie ogłasza się** (stan „czeka na zegar PTP”). Zwykle trwa to kilka sekund po starcie.
 - **Po pierwszej synchronizacji wyjście nadaje dalej, także gdy master zniknie** (np. Orban wyłączony albo przerwa w sieci): zegar jest podtrzymywany na ostatniej częstotliwości, stan to „zegar podtrzymany (brak mastera PTP)” w kolorze ostrzeżenia, a log ma wpis. Odbiornik zsynchronizowany z innym zegarem może po dłuższym czasie odpłynąć. Po powrocie mastera wyjście wraca na jego zegar (z jednym krótkim ponownym ustawieniem, niżej).
 - **PTP wyłączony** w Ustawieniach…: wyjście nie nadaje (stan „PTP wyłączony — wyjście AES67 wymaga zegara PTP”).
@@ -533,7 +565,7 @@ Wyjście nadaje przez kartę AoIP wybraną w Ustawieniach…. **Przy włączonym
 ### Rozwiązywanie problemów
 | Objaw | Sprawdź |
 |---|---|
-| „czeka na zegar PTP”, brak pakietów | PTP musi zsynchronizować się choć raz od startu usługi: pasek stanu „PTP: zsynchronizowany”, domena PTP i karta AoIP (rozdział 15), master w sieci (Orban), zapora UDP 319/320 |
+| „czeka na zegar PTP”, brak pakietów | PTP musi zsynchronizować się choć raz od startu usługi (albo komputer musi zostać masterem): pasek stanu „PTP: zsynchronizowany”, domena PTP i karta AoIP (rozdział 15), master w sieci (Orban), zapora UDP 319/320 |
 | „PTP wyłączony — wyjście AES67 wymaga zegara PTP” | włącz PTP w Ustawieniach… |
 | „błąd: nie można nadawać multicastu przez kartę …” albo „nie można otworzyć gniazda nadawczego AES67” | karta AoIP w Ustawieniach… (rozłączona, zły adres); usługa ponawia sama; adres karty w Statystykach (Usługa → Karta sieciowa) |
 | Enkoder nadaje (rosną pakiety), odbiornik cichy | adres i port w SDP odbiornika (Kopiuj SDP / Pobierz SDP, albo **Dodaj źródło…** w BounceAES Master przez SAP); czas pakietu obsługiwany przez odbiornik (spróbuj 1 ms); IGMP snooping z querierem na przełączniku (multicast dociera tylko do portów, które go zażądały); zapora odbiornika; odbiornik na tej samej podsieci i karcie |
@@ -592,7 +624,7 @@ Otwórz ekran pod **adresem IP** enkodera albo pod **nazwą tego komputera**, np
 ## 14. Statystyki i logi
 
 **Statystyki** (także z menu ikony w zasobniku):
-- **Zegar PTP**: stan, zegar (PTP albo własny), domena, grandmaster, odchyłka, opóźnienie ścieżki, korekta częstotliwości, utraty synchronizacji;
+- **Zegar PTP**: stan, rola komputera i to, czy jest masterem, zegar (PTP albo własny), domena, grandmaster, odchyłka, opóźnienie ścieżki, korekta częstotliwości, utraty synchronizacji, korekty skokowe;
 - **Usługa**: wersja, czas działania, karta sieciowa, liczby stacji, wejść i strumieni;
 - **Stacje**: stan, czas działania, pominięte ramki (powinny zostać na 0);
 - **Wejścia**: pakiety, bajty, niedobory, przepełnienia (pakiety odrzucone, m.in. spoza okna czasu: bez synchronizacji PTP rosną stale, rozdział 15), błędy sekwencji, jitter, sygnał;
@@ -603,8 +635,10 @@ Otwórz ekran pod **adresem IP** enkodera albo pod **nazwą tego komputera**, np
 
 ## 15. PTP, sieć i strojenie Windows
 
-- Bounce Encoder jest zawsze **PTP slave**: podąża za grandmasterem w wybranej domenie i nigdy nie nadaje zegara. Pasek stanu na dole panelu pokazuje „PTP: zsynchronizowany”, „synchronizacja…” albo „zegar własny”.
-- **Bez synchronizacji PTP odbiór zwykle nie działa.** Bez mastera (albo zanim zegar się zsynchronizuje) program liczy czas mediów z własnego zegara komputera (czas systemowy w skali TAI, „zegar własny”). Pakiety AES67 niosą znaczniki czasu na zegarze nadawcy, a wejście przyjmuje tylko pakiety, których czas wypada w oknie od „teraz − opóźnienie odbioru” do „teraz + 0,5 s”. Nadawca na innym zegarze (urządzenie zsynchronizowane z grandmasterem, którego Bounce Encoder nie widzi, albo z własnym zegarem) jest więc odrzucany w całości: w Statystykach rosną **Przepełnienia**, wejście ma stan „brak sygnału”, a stacja nadaje ciszę.
+- Rola komputera zależy od ustawienia **Rola PTP** (rozdział 4). W roli **tylko slave** (domyślnej) Bounce Encoder podąża za grandmasterem w wybranej domenie i nigdy nie nadaje zegara. W roli **automatycznej** zostaje masterem tylko wtedy, gdy w sieci nie ma lepszego zegara, a w roli **preferowany master** zgłasza się jako master i wygrywa z zegarami o gorszych priorytetach. O tym, kto jest grandmasterem, decydują priorytety i algorytm BMCA (niższy priorytet wygrywa). **Jeśli masterem sieci ma być Orban, zostaw „tylko slave”**: zła rola albo zbyt niski priorytet może przejąć zegar całej sieci AoIP. Rolę i priorytety zmienia się bez restartu usługi. Pasek stanu na dole panelu pokazuje „PTP: zsynchronizowany”, „synchronizacja…” albo „zegar własny”; gdy komputer jest masterem, pokazuje rolę i to, że komputer nadaje zegar.
+- **Kto jest grandmasterem:** otwórz **Statystyki → Zegar PTP**: pole *Grandmaster* pokazuje identyfikator zegara (*clock identity*) aktualnego grandmastera, a rola i stan pokazują, czy ten komputer jest masterem czy slave'em. Jeśli grandmaster to nie urządzenie, które powinno nim być (np. nie Orban), rola albo priorytety w sieci są złe.
+- **Rozwiązywanie problemów z zegarem.** Gdy w Statystykach rosną **Korekty skokowe** (albo **Utraty synchronizacji**), korekta częstotliwości jest duża (kilkaset ppm i więcej) albo opóźnienie ścieżki wynosi **milisekundy** (w sieci lokalnej powinno być w mikrosekundach), grandmaster jest niestabilny albo to nie ten zegar, który miał być. Znajdź to urządzenie po identyfikatorze zegara: **ostatnie 6 cyfr szesnastkowych to koniec jego adresu MAC**. Wyszukaj ten MAC w tablicy MAC przełącznika albo w komputerze poleceniem `arp -a` (przy urządzeniu z tej samej podsieci). Sprawdź w tym urządzeniu rolę, priorytety i domenę PTP (częsty błąd: drugi komputer z rolą „preferowany master”).
+- **Bez synchronizacji PTP odbiór zwykle nie działa.** Bez mastera w sieci (w roli „tylko slave”) albo zanim zegar się zsynchronizuje program liczy czas mediów z własnego zegara komputera (czas systemowy w skali TAI, „zegar własny”). Pakiety AES67 niosą znaczniki czasu na zegarze nadawcy, a wejście przyjmuje tylko pakiety, których czas wypada w oknie od „teraz − opóźnienie odbioru” do „teraz + 0,5 s”. Nadawca na innym zegarze (urządzenie zsynchronizowane z grandmasterem, którego Bounce Encoder nie widzi, albo z własnym zegarem) jest więc odrzucany w całości: w Statystykach rosną **Przepełnienia**, wejście ma stan „brak sygnału”, a stacja nadaje ciszę.
 - Zegar własny działa tylko wtedy, gdy nadawca liczy czas tym samym zegarem, np. BounceAES Master bez PTP (też na zegarze własnym) na komputerze z czasem z NTP, a różnica czasu obu komputerów stale mieści się w tym oknie: nadawca najwyżej o opóźnienie odbioru za Bounce Encoderem i najwyżej 0,5 s przed nim. Nawet wtedy przy długiej pracy mogą się zdarzyć pojedyncze uzupełnienia albo odrzucenia pakietów (widoczne w Statystykach). Do pracy na antenie potrzebny jest PTP.
 - Gdy pasek pokazuje „zegar własny”, choć master jest w sieci, sprawdź: domenę PTP (Ustawienia… i grandmaster muszą mieć tę samą), wybraną kartę sieciową AoIP (Ustawienia…: zła karta to brak komunikatów PTP), klienta PTP Windows (w32time, poniżej) i zaporę dla portów UDP 319/320.
 - **Klient PTP Windows** (w32time) zająłby porty 319/320. Instalator ostrzega, jeśli jest włączony. Wyłączenie (wiersz poleceń jako administrator):
@@ -624,6 +658,8 @@ Otwórz ekran pod **adresem IP** enkodera albo pod **nazwą tego komputera**, np
 | Wejście z błędem „nieprawidłowy SDP” | SDP musi opisywać L16/L24, 48 kHz, 1–2 kanały, adres multicast; wklej cały plik |
 | Wejście z błędem „dołączenie do grupy …” albo „gniazdo odbiorcze: …” | karta sieciowa AoIP (Ustawienia…) jest rozłączona albo ma inny adres; usługa ponawia próbę sama |
 | Trzaski, rośnie licznik niedoborów | zwiększ opóźnienie odbioru wejścia; ustawienia karty sieciowej (rozdział 15) |
+| Komputer sam zostaje masterem, a nie ma być albo zegar sieci jest niestabilny (dużo korekt skokowych, korekta częstotliwości, opóźnienie ścieżki w ms) | **Statystyki → Zegar PTP**: rola i grandmaster; ustaw **tylko slave**, jeśli masterem ma być Orban; urządzenie z grandmasterem znajdziesz po końcu identyfikatora zegara (to koniec MAC; rozdział 15) |
+| Strumień albo wejście Icecast „karta sieciowa Icecast niedostępna (adres …)” | karta wybrana w Ustawieniach… → **Karta sieciowa Icecast** nie ma teraz tego adresu: podłącz ją albo wybierz „automatycznie (system)” (rozdział 4); wybrana karta musi mieć trasę do serwera |
 | PTP „zegar własny”, choć master jest w sieci | domena PTP (ta sama co w grandmasterze), karta AoIP (Ustawienia…), w32time zajmujący porty 319/320 (rozdział 15), zapora (UDP 319/320) |
 | Strumień z komunikatem błędu | tabela w rozdziale 10 |
 | Wyjście AES67 nie nadaje, odbiornik cichy, rosną „Luki”, konflikt adresu | tabela „Rozwiązywanie problemów” w rozdziale 12 |
@@ -657,7 +693,8 @@ Przy zatrzymaniu usługi ze stacjami z processingiem log ma wpis „Processing: 
 - **Wejście Icecast:** jedno na stację; formaty MP3, AAC/HE-AAC w ADTS i FLAC w Ogg (bez Ogg Vorbis, Opus i AAC w MP4); nie jest miksowane z wejściami AES67; ma zwykle kilka sekund opóźnienia względem AES67, a opóźnienia źródeł nie są wyrównywane (rozdział 7). Przełączenie źródeł to przejście między dwoma różnymi programami.
 - **Import konfiguracji** zastępuje całą konfigurację (bez importu pojedynczych stacji), nie przenosi presetów Stereo Tool ani hasła do panelu, a kopie `config.json.bak-…` zawierają hasła i klucze i nie są usuwane automatycznie (rozdział 4).
 - Stereo Tool: tylko processing audio stacji (bez wyjścia FM/MPX, RDS, UECP i okna Stereo Tool), tylko wersja 11.08 dołączona do pełnego instalatora (rozdział 11), tylko na stacji (nie na pojedynczym strumieniu). Interfejs WWW Stereo Tool działa tylko na komputerze enkodera (rozdział 11). Po awarii Stereo Tool trzeba uruchomić ponownie usługę.
-- Serwer Icecast: nazwa albo adres IPv4 (bez IPv6).
+- Serwer Icecast: nazwa albo adres IPv4 (bez IPv6). **Karta sieciowa Icecast** to adres IPv4 jednej karty (bez wyboru według nazwy karty).
+- **PTP master** (role „automatyczna” i „preferowany master”) to zegar komputera z Windows: jest mniej dokładny niż sprzętowy grandmaster. Do pracy na antenie masterem powinno być urządzenie sprzętowe (rozdział 15).
 - Adres i port panelu zmieniają się dopiero po restarcie usługi.
 - Brak kodeka AAC (pliku `libfdk-aac-2.dll`) wyłącza tylko strumienie AAC (rozdział 9) i odbiór AAC na wejściu Icecast.
 
@@ -682,6 +719,8 @@ Pełne teksty licencji i nota Stereo Tool (`StereoTool-NOTICE.txt`, tylko z peł
 ## 19. Aktualizacja, odinstalowanie, podpisywanie
 
 **Aktualizacja:** uruchom nowy instalator. Zatrzyma usługę i ikonę, wymieni pliki i uruchomi usługę ponownie. Konfiguracja zostaje.
+
+**Co nowego w 1.5.0:** **sieć i zegar PTP** (rozdział 4): sekcja **Sieć i zegar PTP** w Ustawieniach… ma teraz **Rolę PTP** (**tylko slave** domyślnie, **automatyczna**, **preferowany master**) oraz **Priorytet PTP 1** i **2** (0–255, domyślnie 250 i 128; niższy wygrywa). Enkoder może więc sam nadawać zegar PTP, np. w sieci bez sprzętowego grandmastera; gdy jest masterem, wyjścia AES67 nadają, a Statystyki i pasek stanu pokazują rolę. Rola i priorytety zmieniają się bez restartu usługi. **Uwaga:** zła rola może przejąć zegar całej sieci; jeśli masterem ma być Orban, zostaw „tylko slave” (rozdział 15). Nowe ustawienie **Karta sieciowa Icecast** („automatycznie (system)” albo wybrana karta): strumienie Icecast i wejście Icecast łączą się z serwerem z jej adresu; brak karty daje błąd „karta sieciowa Icecast niedostępna (adres …)” i normalne ponawianie; zmiana łączy od nowa tylko Icecast, bez ruszania AES67. Rozdział 15 opisuje role, sprawdzanie grandmastera w Statystykach i rozwiązywanie problemów z zegarem. Konfiguracje z 1.4 działają bez zmian (rola „tylko slave”, karta Icecast „automatycznie”). Numery rozdziałów bez zmian.
 
 **Co nowego w 1.4.0:** **wejście Icecast i źródło stacji** (rozdział 7): stacja może odbierać strumień Icecast (MP3, AAC-LC, HE-AAC, HE-AACv2 albo FLAC w Ogg, tylko `http://`) jako drugie źródło, dekodowany w programie, z buforem około 1 s i dopasowaniem do zegara stacji. Źródło główne wybiera się ręcznie, a **przełączanie awaryjne** (domyślnie wyłączone) samo przechodzi na drugie źródło po utracie sygnału (około 2,4 s) albo ciszy (próg −50 dBFS przez 10 s) i wraca, gdy główne gra przez 10 s; progi i czasy są do ustawienia. Wybrane źródło trafia na wszystkie strumienie i na wyjście AES67. **Processing według źródła** (rozdział 11): pole **Przetwarzaj** wybiera, które źródło przetwarza Stereo Tool stacji (AES67, Icecast, oba albo żadne), z płynnym przejściem na strumieniach Icecast przy zmianie źródła (wyjście AES67 ma wtedy jedną krótką przerwę, jak przy włączaniu i wyłączaniu processingu). **Eksport i import konfiguracji** (rozdział 4): cała konfiguracja do pliku JSON, domyślnie bez haseł i kluczy (opcja „Razem z hasłami i kluczami” z ostrzeżeniem), z podglądem przed importem i kopią `config.json.bak-…` (zawiera hasła i klucze, nie jest usuwana automatycznie); hasło do panelu nigdy nie jest eksportowane ani zmieniane. Wejście Icecast ma opcję pokazania na ekranie mierników (rozdział 13). Znaczek wyjścia AES67 na liście stacji nazywa się teraz **Wyjście AES67**, a źródło pokazuje znaczek **Źródło: …**. Stacje i pliki z 1.3 działają bez zmian (wejście Icecast jest wyłączone, processing przetwarza wejścia AES67). Rozdziały od „Strumieni Icecast” w górę mają numery o jeden większe niż w 1.3 (nowy rozdział 7).
 

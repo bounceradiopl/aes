@@ -78,11 +78,16 @@ Osobny program z tego samego repozytorium (wspólny rdzeń AES67/PTP): **enkoder
 - Do **16 stacji**, każda z do **3 wejściami AES67** (SDP wklejony albo z pliku; gain −60…+12 dB; opóźnienie 0–60 s co 0,1 s), sumowanymi w sygnał stacji.
 - Do **8 strumieni Icecast** na stację: **MP3** (LAME), **AAC-LC**, **HE-AAC**, **HE-AACv2** (Fraunhofer FDK AAC), **FLAC** (Ogg); 48 / 44,1 / 32 / 24 / 22,05 kHz; każdy z własnym serwerem, mountpointem, gainem i ponawianiem połączenia.
 - Panel WWW z logowaniem (port **8070**): stacje z miernikami, edycja, odpowiedniki bitrate'ów AAC ↔ MP3, statystyki, logi. Usługa Windows `BounceEncoder`, ikona w zasobniku, instalator `BounceEncoder-setup.exe`.
-- Opcjonalny **processing Stereo Tool** (Thimeo 11.08) na stacji, od wersji 1.1; opcjonalne **wyjście AES67** stacji, od wersji 1.2; bez RDS i metadanych; PTP tylko jako slave.
+- Opcjonalny **processing Stereo Tool** (Thimeo 11.08) na stacji, od wersji 1.1; opcjonalne **wyjście AES67** stacji, od wersji 1.2; bez RDS i metadanych; PTP jako slave (domyślnie) albo, od wersji 1.5, także jako master.
 - Wersja 1.0.1: blokada logowania działa też przy równoległych próbach (wspólna poprawka z BounceAES Master 1.2.2).
 - Wersja 1.0.2: nowy wygląd panelu, wspólny z BounceAES Master 1.2.3 (lampka „NA ANTENIE” przy nadającym strumieniu, mierniki LED, pasek stanu na dole); bez zmian w działaniu.
 - Wersja 1.0.3: własna ikona z literami **BE** (BounceAES Master ma **BA**), w zasobniku, na skrótach, w instalatorze i w karcie przeglądarki; bez zmian w działaniu.
 - Wersja 1.0.4: poprawki bezpieczeństwa panelu (wspólne z BounceAES Master 1.2.5): złośliwie zbudowane zapytania są odrzucane przed logowaniem, bardzo długie hasła nie obciążają procesora.
+- **Wersja 1.5.0: sieć i zegar PTP, karta sieciowa Icecast.**
+  - Sekcja **Sieć i zegar PTP** w Ustawieniach…: **Rola PTP** (tylko slave, automatyczna, preferowany master) oraz **Priorytet PTP 1** i **2**, tak jak w BounceAES Master. Domyślnie „tylko slave”, więc nic się nie zmienia. Rola i priorytety działają od razu, bez restartu usługi.
+  - Gdy enkoder jest masterem, wyjścia AES67 nadają, a Statystyki i pasek stanu pokazują rolę. Uwaga: zła rola może przejąć zegar całej sieci; jeśli masterem ma być Orban, zostaw „tylko slave”.
+  - **Karta sieciowa Icecast**: strumienie Icecast i wejście Icecast łączą się z serwerem z wybranej karty (domyślnie „automatycznie (system)”). Brak karty daje błąd „karta sieciowa Icecast niedostępna (adres …)” i normalne ponawianie.
+  - Stacje i pliki z 1.4 działają bez zmian.
 - **Wersja 1.4.0: wejście Icecast, źródło stacji, eksport i import.**
   - Stacja może odbierać strumień **Icecast** jako drugie źródło: MP3, AAC-LC, HE-AAC, HE-AACv2 albo FLAC w Ogg, tylko `http://`.
   - Strumień jest dekodowany w programie, tymi samymi bibliotekami co kodowanie (LAME, fdk-aac, libFLAC), bez nowej zależności. Ma bufor około 1 s i jest dopasowywany do zegara stacji.
