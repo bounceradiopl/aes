@@ -1799,7 +1799,7 @@ function renderSettingsRole() {
   $("#set-prio1").disabled = $("#set-prio2").disabled = !L.ptpPrioritiesEnabled(role);
 }
 $("#set-role").addEventListener("change", () => {
-  $("#set-prio1").value = L.priority1ForRole($("#set-role").value, Number($("#set-prio1").value));
+  $("#set-prio1").value = L.priority1ForRole($("#set-role").value, $("#set-prio1").value);  // the text: empty = unset, never 0
   renderSettingsRole();
 });
 
@@ -1821,13 +1821,28 @@ function renderSettingsKey() {
 $("#set-st-key-clear").addEventListener("click", () => { state.settingsKeyClear = !state.settingsKeyClear; renderSettingsKey(); });
 $("#dlg-settings").addEventListener("close", () => { $("#set-st-key").value = ""; });
 
+// Shows the errors of a refused save, scrolls them into view and focuses the first field that
+// the server names (issue.field) when the settings form has a control for it.
+function showSettingsErrors(messages, fields = []) {
+  $("#set-error").replaceChildren(...messages.map((m) => el("li", {}, m)));
+  $("#set-error").hidden = false;
+  $("#set-error").scrollIntoView({ block: "nearest" });
+  for (const f of fields) {
+    const sel = L.settingsFieldControl(f);
+    const ctl = sel && $(sel);
+    if (!ctl) continue;
+    // a disabled priority field (role "tylko slave") cannot take the focus: show the role instead
+    (ctl.disabled && f.startsWith("ptp_priority") ? $("#set-role") : ctl).focus();
+    break;
+  }
+}
+
 $("#settings-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const c = state.config;
   const net = L.ptpSettingsCheck({ role: $("#set-role").value, prio1: $("#set-prio1").value, prio2: $("#set-prio2").value });
   if (net.errors.length) {
-    $("#set-error").replaceChildren(...net.errors.map((m) => el("li", {}, m)));
-    $("#set-error").hidden = false;
+    showSettingsErrors(net.errors, [!L.checkPtpPriority($("#set-prio1").value, "").ok ? "ptp_priority1" : "ptp_priority2"]);
     return;
   }
   const next = {
@@ -1850,9 +1865,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
   } else if (keyText.trim()) {
     const why = L.keyShapeError(keyText);
     if (why) {
-      $("#set-error").replaceChildren(el("li", {}, `Domyślny klucz Stereo Tool ${why}`));
-      $("#set-error").hidden = false;
-      $("#set-st-key").focus();
+      showSettingsErrors([`Domyślny klucz Stereo Tool ${why}`], ["stereotool_default_key"]);
       return;
     }
     body.stereotool_default_key = keyText.trim();
@@ -1865,8 +1878,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
   const r = await api("/api/config", { method: "PUT", body: JSON.stringify(body) });
   if (!r.ok) {
     const list = r.data?.issues?.length ? r.data.issues.map((x) => x.message) : [r.data?.error || "Błąd zapisu"];
-    $("#set-error").replaceChildren(...list.map((m) => el("li", {}, m)));
-    $("#set-error").hidden = false;
+    showSettingsErrors(list, (r.data?.issues || []).map((x) => x.field));
     return;
   }
   $("#dlg-settings").close();

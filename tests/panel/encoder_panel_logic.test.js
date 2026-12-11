@@ -805,6 +805,28 @@ test("1.5 PTP priorities: 0 to 255, whole numbers; priority 1 follows the role l
   assert.equal(L.priority1ForRole("slave", 250), 250);
 });
 
+test("1.5 priority 1 on a role change: empty or invalid is unset and gets the role default, never 0", () => {
+  for (const unset of ["", "  ", "abc", "1,5", "-1", "256", NaN, null, undefined, 1.5]) {
+    assert.equal(L.priority1ForRole("slave", unset), 250, String(unset));
+    assert.equal(L.priority1ForRole("auto", unset), 250, String(unset));
+    assert.equal(L.priority1ForRole("preferred", unset), 100, String(unset));
+  }
+  assert.equal(L.priority1ForRole("preferred", ""), 100);
+  assert.equal(L.priority1ForRole("auto", "100"), 250);
+  assert.equal(L.priority1ForRole("preferred", " 250 "), 100);
+  assert.equal(L.priority1ForRole("auto", "0"), 0);  // a typed 0 is a real value
+  assert.equal(L.priority1ForRole("slave", 100), 100);  // preferred -> slave keeps 100 (a slave never sends)
+  assert.equal(L.priority1ForRole("slave", "100"), 100);
+});
+
+test("1.5 the settings control that a server error names", () => {
+  for (const [f, id] of [["ptp_priority1", "#set-prio1"], ["ptp_priority2", "#set-prio2"], ["icecast_interface_ip", "#set-icecast-iface"],
+    ["ptp_domain", "#set-domain"], ["interface_ip", "#set-iface"]]) assert.equal(L.settingsFieldControl(f), id, f);
+  assert.equal(L.settingsFieldControl(""), "");
+  assert.equal(L.settingsFieldControl("stations"), "");
+  assert.equal(L.settingsFieldControl("constructor"), "");
+});
+
 test("1.5 network settings defaults and the interface options", () => {
   assert.deepEqual(L.networkSettingsDefaults({}), { ptp_role: "slave", ptp_priority1: 250, ptp_priority2: 128, icecast_interface_ip: "" });
   assert.deepEqual(L.networkSettingsDefaults({ ptp_role: "preferred", ptp_priority1: 0, ptp_priority2: 0, icecast_interface_ip: "10.0.0.5" }),

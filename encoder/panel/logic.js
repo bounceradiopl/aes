@@ -718,12 +718,29 @@
   L.ptpPrioritiesEnabled = (role) => L.ptpRoleValue(role) !== "slave";
 
   // Priority 1 follows the role while the user has not changed it from the default of the other
-  // role (as in BounceAES Master). Returns the new priority 1.
+  // role (as in BounceAES Master). `prio1` is the field as typed (text or number). An empty or
+  // invalid value (not a whole number from 0 to 255) counts as "unset" and gets the default of the
+  // role (slave/auto 250, preferred 100) - never 0, the strongest priority. Returns the new priority 1.
+  // Leaving "preferred" for "slave" keeps the typed value (100): a slave never sends announces.
   L.priority1ForRole = (role, prio1) => {
-    if (role === "preferred" && prio1 === L.PTP_PRIORITY1_DEFAULT) return L.PTP_PRIORITY1_PREFERRED;
-    if (role === "auto" && prio1 === L.PTP_PRIORITY1_PREFERRED) return L.PTP_PRIORITY1_DEFAULT;
-    return prio1;
+    const text = typeof prio1 === "string" ? prio1.trim() : prio1;
+    const n = text === "" || text === null || text === undefined || typeof text === "boolean" ? NaN : Number(text);
+    const set = Number.isInteger(n) && n >= 0 && n <= 255;
+    if (!set) return role === "preferred" ? L.PTP_PRIORITY1_PREFERRED : L.PTP_PRIORITY1_DEFAULT;
+    if (role === "preferred" && n === L.PTP_PRIORITY1_DEFAULT) return L.PTP_PRIORITY1_PREFERRED;
+    if (role === "auto" && n === L.PTP_PRIORITY1_PREFERRED) return L.PTP_PRIORITY1_DEFAULT;
+    return n;
   };
+
+  // The control of the settings form that a server validation error names (issue.field), or "" when
+  // the field has no control. Used to focus the field after a refused save.
+  L.SETTINGS_FIELD_CONTROLS = {
+    interface_ip: "#set-iface", ptp_domain: "#set-domain", ptp_role: "#set-role",
+    ptp_priority1: "#set-prio1", ptp_priority2: "#set-prio2", icecast_interface_ip: "#set-icecast-iface",
+    http_bind: "#set-bind", http_port: "#set-port", stereotool_web_port_base: "#set-st-port",
+    meter_reference_dbfs: "#set-meter-ref", stereotool_default_key: "#set-st-key",
+  };
+  L.settingsFieldControl = (field) => Object.hasOwn(L.SETTINGS_FIELD_CONTROLS, field) ? L.SETTINGS_FIELD_CONTROLS[field] : "";
 
   // A PTP priority field (text) checked: { ok, value, error }. A whole number from 0 to 255.
   L.checkPtpPriority = (text, name) => {
