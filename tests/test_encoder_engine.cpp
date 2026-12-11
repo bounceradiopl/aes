@@ -1428,13 +1428,16 @@ struct PtpNode {
     auto ev = bp::UdpSocket::open(bam::kPtpEventPort, &err);
     auto gen = ev ? bp::UdpSocket::open(bam::kPtpGeneralPort, &err) : std::nullopt;
     if (ev && gen && (!ev->join(bam::kPtpGroup, kLoopback, "", &err) || !gen->join(bam::kPtpGroup, kLoopback, "", &err))) ev.reset();
+    // Send only via loopback: if that cannot be set, send nothing (never the default card).
+    if (ev && gen && (!ev->set_multicast_out(kLoopback, 1, true) || !gen->set_multicast_out(kLoopback, 1, true))) {
+      err = "set_multicast_out(127.0.0.1) failed";
+      ev.reset();
+    }
     if (!ev || !gen) {
       std::lock_guard lock(m);
       error = err;
       return;
     }
-    ev->set_multicast_out(kLoopback, 1, true);
-    gen->set_multicast_out(kLoopback, 1, true);
     bam::MediaClock clock;
     clock.set_mapping(bp::monotonic_ns(), bp::realtime_ns() + 37LL * 1'000'000'000, 1.0);
     bam::PtpPort port(domain, id, clock, local);
