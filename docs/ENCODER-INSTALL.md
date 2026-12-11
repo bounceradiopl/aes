@@ -108,7 +108,7 @@ Podpowiedź ikony pokazuje liczbę nadających strumieni, wejść z sygnałem i 
 
 ## 4. Ustawienia wspólne (przycisk „Ustawienia…”)
 
-![Okno Ustawienia: karta sieciowa AoIP, domena PTP, port i adres panelu, domyślny klucz i port bazowy Stereo Tool](images/encoder/ustawienia.png)
+![Okno Ustawienia: sekcja Sieć i zegar PTP (karta sieciowa AoIP, domena, rola i priorytety PTP, karta sieciowa Icecast), port i adres panelu, domyślny klucz i port bazowy Stereo Tool](images/encoder/ustawienia.png)
 
 | Pole | Opis |
 |---|---|
