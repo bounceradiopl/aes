@@ -333,6 +333,9 @@
 
   // The label of an input's processing toggle: „AES 1 · name” (the name as the station list shows it).
   L.processingInputLabel = (input, j) => `AES ${j + 1} · ${input?.name || L.sdpInfo(input?.sdp || "")?.name || `Wejście ${j + 1}`}`;
+  // The toggle of a disabled input: saved with the station, but the input does not play (dimmed in the panel).
+  L.processingToggleAria = (input, j) => `Przetwarzaj ${L.processingInputLabel(input, j)}${input?.enabled ? "" : " (wyłączone)"}`;
+  L.processingToggleTitle = (input) => (input?.enabled ? "" : "Wejście wyłączone — zapisane, ale nie gra");
 
   // Switching processing on with nothing selected: every AES input (as before 1.6). Returns true when it changed something.
   L.selectAllInputsIfNone = (p, inputs) => {
@@ -352,8 +355,10 @@
   };
 
   // „przetwarza: AES 1, Icecast” from status processing.processed_inputs; "" when the list is empty or missing.
-  L.processedInputsText = (p) => (Array.isArray(p?.processed_inputs) && p.processed_inputs.length
-    ? `przetwarza: ${p.processed_inputs.join(", ")}` : "");
+  L.processedInputsText = (p) => {
+    const names = Array.isArray(p?.processed_inputs) ? p.processed_inputs.filter(Boolean) : [];
+    return names.length ? `przetwarza: ${names.join(", ")}` : "";
+  };
 
   // ---------------------------------------------------------------- Icecast input address
   // parse_icecast_url of the server: { host, port, path } or { error } (Polish). The messages are the
@@ -636,13 +641,20 @@
     return { kind: "err", text: p.reason || "nie działa", title };
   };
 
-  // The line of a station's "Processing" row in the station list: what is processed, the CPU and the
-  // delay, while Stereo Tool runs ("" otherwise).
+  // The line of a station's "Processing" row in the station list while Stereo Tool runs ("" otherwise):
+  // the CPU and the delay first, then what is processed. The cell has a fixed width with an ellipsis,
+  // which then cuts the list of inputs and never the numbers.
   L.processingSetText = (p) => {
     if (p?.state !== "running") return "";
     const base = `CPU ${L.fmtPct(p.cpu_pct)}${cpuHigh(p) ? ` (ponad ${L.CPU_WARN_PCT} %)` : ""} · opóźnienie ${L.fmtMs(p.latency_ms)}`;
     const what = L.processedInputsText(p);
-    return what ? `${what} · ${base}` : base;
+    return what ? `${base} · ${what}` : base;
+  };
+
+  // The title (tooltip) of that cell: the whole text, then the CPU warning when there is one.
+  L.processingSetTitle = (p) => {
+    const text = L.processingSetText(p), warn = L.cpuWarning(p);
+    return warn ? (text ? `${text} — ${warn}` : warn) : text;
   };
 
   // The processing cell of a station in Statistics: what is processed while Stereo Tool runs,

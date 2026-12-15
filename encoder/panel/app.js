@@ -782,7 +782,7 @@ function updateProcLabels() {
     const j = Number(lab.dataset.procInput);
     const text = L.processingInputLabel(d.inputs[j], j);
     lab.querySelector(".proc-input-label").textContent = text;
-    lab.querySelector("input").setAttribute("aria-label", `Przetwarzaj ${text}`);
+    lab.querySelector("input").setAttribute("aria-label", L.processingToggleAria(d.inputs[j], j));
   }
 }
 
@@ -1429,8 +1429,8 @@ function processingBlock() {
 
   // which source of the station the processing works on (Bounce Encoder 1.4)
   // (1.6: one toggle per AES input, bound to the input's own flag, and one for the Icecast input)
-  const sourcesWarn = el("small", { class: "warn-text" }, L.processingSourcesWarning(p, d.inputs));
-  const mixedHint = el("small", { class: "hint proc-mixed-hint" }, L.processingMixedHint(p, d.inputs));
+  const sourcesWarn = el("small", { class: "warn-text", role: "status" }, L.processingSourcesWarning(p, d.inputs));
+  const mixedHint = el("small", { class: "hint proc-mixed-hint", role: "status" }, L.processingMixedHint(p, d.inputs));
   mixedHint.hidden = !mixedHint.textContent;
   const sourcesChanged = () => {
     markDirty();
@@ -1438,12 +1438,13 @@ function processingBlock() {
     mixedHint.textContent = L.processingMixedHint(p, d.inputs);
     mixedHint.hidden = !mixedHint.textContent;
   };
-  const inputToggle = (inp, j) => el("label", { class: "toggle" + (inp.enabled ? "" : " off"), dataset: { procInput: j } },
+  const inputToggle = (inp, j) => el("label", { class: "toggle" + (inp.enabled ? "" : " off"), dataset: { procInput: j }, title: L.processingToggleTitle(inp) },
     el("input", { type: "checkbox", checked: !!inp.processing, dataset: { field: `proc_input_${j}` },
-      "aria-label": `Przetwarzaj ${L.processingInputLabel(inp, j)}`, onchange: (e) => { inp.processing = e.target.checked; sourcesChanged(); } }),
+      "aria-label": L.processingToggleAria(inp, j), onchange: (e) => { inp.processing = e.target.checked; sourcesChanged(); } }),
     el("span", { class: "proc-input-label" }, L.processingInputLabel(inp, j)));
-  const iceToggle = el("label", { class: "toggle" }, el("input", { type: "checkbox", checked: !!p.sources.icecast, dataset: { field: "proc_icecast" },
-    "aria-label": "Przetwarzaj wejście Icecast", onchange: (e) => { p.sources.icecast = e.target.checked; sourcesChanged(); } }), "wejście Icecast");
+  const iceOn = !!d.icecast_input?.enabled;  // flagged but disabled: dimmed like a disabled AES input
+  const iceToggle = el("label", { class: "toggle" + (iceOn ? "" : " off"), title: L.processingToggleTitle({ enabled: iceOn }) }, el("input", { type: "checkbox", checked: !!p.sources.icecast, dataset: { field: "proc_icecast" },
+    "aria-label": `Przetwarzaj wejście Icecast${iceOn ? "" : " (wyłączone)"}`, onchange: (e) => { p.sources.icecast = e.target.checked; sourcesChanged(); } }), "wejście Icecast");
   const body = el("div", { class: "block-body proc-body" },
     el("div", { class: "s6 proc-sources", role: "group", "aria-label": "Przetwarzaj" },
       el("span", { class: "proc-sources-label" }, "Przetwarzaj:"), ...d.inputs.map(inputToggle),
@@ -2119,7 +2120,7 @@ function applyLive() {
     const lp = st?.enabled ? st.processing : null;
     const cpuWarn = L.cpuWarning(lp);
     td.textContent = L.processingSetText(lp);
-    td.title = cpuWarn || td.textContent;
+    td.title = L.processingSetTitle(lp);
     td.classList.toggle("warn-text", !!cpuWarn);
   }
   for (const td of $$("[data-procaddr]")) {

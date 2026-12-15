@@ -976,16 +976,33 @@ test("1.6 the warning for no selected source counts the inputs' own flags", () =
   assert.equal(L.processingSourcesWarning({ ...p, enabled: false }, [{ processing: false }]), "");
 });
 
+test("1.6 a disabled input's toggle says so for a screen reader and in a tooltip", () => {
+  assert.equal(L.processingToggleAria({ name: "Studio A", enabled: true }, 0), "Przetwarzaj AES 1 · Studio A");
+  assert.equal(L.processingToggleAria({ name: "Studio B", enabled: false }, 1), "Przetwarzaj AES 2 · Studio B (wyłączone)");
+  assert.equal(L.processingToggleTitle({ enabled: true }), "");
+  assert.equal(L.processingToggleTitle({ enabled: false }), "Wejście wyłączone — zapisane, ale nie gra");
+});
+
 test("1.6 the processing line names the processed inputs from the status", () => {
   assert.equal(L.processedInputsText({ processed_inputs: ["AES 1", "Icecast"] }), "przetwarza: AES 1, Icecast");
   assert.equal(L.processedInputsText({ processed_inputs: ["Studio A"] }), "przetwarza: Studio A");
   assert.equal(L.processedInputsText({ processed_inputs: [] }), "");
   assert.equal(L.processedInputsText({}), "");
   assert.equal(L.processedInputsText(null), "");
+  assert.equal(L.processedInputsText({ processed_inputs: ["", "Icecast"] }), "przetwarza: Icecast");  // an empty name is left out
+  assert.equal(L.processedInputsText({ processed_inputs: [""] }), "");
   const run = { enabled: true, state: "running", cpu_pct: 12.3, latency_ms: 40 };
   // station list: without the list the text is as before 1.6
   assert.equal(L.processingSetText(run), `CPU ${L.fmtPct(12.3)} · opóźnienie ${L.fmtMs(40)}`);
-  assert.equal(L.processingSetText({ ...run, processed_inputs: ["AES 1", "Icecast"] }), `przetwarza: AES 1, Icecast · CPU ${L.fmtPct(12.3)} · opóźnienie ${L.fmtMs(40)}`);
+  // the numbers come first: in a narrow cell the ellipsis cuts the list of inputs, never the CPU and the delay
+  assert.equal(L.processingSetText({ ...run, processed_inputs: ["AES 1", "Icecast"] }), `CPU ${L.fmtPct(12.3)} · opóźnienie ${L.fmtMs(40)} · przetwarza: AES 1, Icecast`);
+  // the row's title: the whole text, then the CPU warning when there is one
+  const hot = { ...run, cpu_pct: 90, processed_inputs: ["AES 1"] };
+  assert.equal(L.processingSetTitle(run), L.processingSetText(run));
+  assert.equal(L.processingSetTitle({ ...run, processed_inputs: ["AES 1"] }), `CPU ${L.fmtPct(12.3)} · opóźnienie ${L.fmtMs(40)} · przetwarza: AES 1`);
+  assert.equal(L.processingSetTitle(hot), `${L.processingSetText(hot)} — ${L.cpuWarning(hot)}`);
+  assert.equal(L.processingSetTitle(null), "");
+  assert.equal(L.processingSetTitle({ ...run, state: "bypass" }), "");
   assert.equal(L.processingSetText({ ...run, state: "bypass", processed_inputs: ["AES 1"] }), "");
   // statistics: the line while running, the state otherwise
   assert.equal(L.processingStatsText({ ...run, processed_inputs: ["AES 1", "Icecast"] }, true), "przetwarza: AES 1, Icecast");
