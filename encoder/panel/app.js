@@ -683,7 +683,7 @@ $("#edit-meter-output").addEventListener("change", (e) => { state.draft.meter_ou
 
 $("#add-input").addEventListener("click", () => {
   if (state.draft.inputs.length >= LIM.inputs) return;
-  state.draft.inputs.push(L.newInput());
+  state.draft.inputs.push(L.newInput(state.draft));
   renderEditor();
   markDirty();
   $(`#edit-inputs .block:last-child textarea`)?.focus();
@@ -719,13 +719,14 @@ function inputBlock(j) {
   const info = L.sdpInfo(inp.sdp);
   const infoLine = el("span", { class: "hint sdp-info" }, info ? L.sdpSummary(info) : "brak SDP");
   const name = checkField(el("input", { type: "text", value: inp.name, maxLength: 64, placeholder: info?.name ? `z SDP: ${info.name}` : "nazwa (domyślnie z SDP)",
-    "aria-label": `Nazwa wejścia ${j + 1}`, dataset: { field: "name" }, oninput: (e) => set("name", e.target.value) }), `${p}.name`);
+    "aria-label": `Nazwa wejścia ${j + 1}`, dataset: { field: "name" }, oninput: (e) => { set("name", e.target.value); updateProcLabels(); } }), `${p}.name`);
   const sdp = checkField(el("textarea", { rows: 7, spellcheck: false, value: inp.sdp, placeholder: "v=0\no=- … IN IP4 …\ns=…\nc=IN IP4 239.69.…/32\nm=audio 5004 RTP/AVP 98\na=rtpmap:98 L24/48000/2",
     "aria-label": `SDP wejścia ${j + 1}`, dataset: { field: "sdp" } }), `${p}.sdp`);
   const updateSdp = () => {
     const i2 = L.sdpInfo(inp.sdp);
     infoLine.textContent = i2 ? L.sdpSummary(i2) : "brak SDP";
     name.placeholder = i2?.name ? `z SDP: ${i2.name}` : "nazwa (domyślnie z SDP)";
+    updateProcLabels();
   };
   sdp.addEventListener("input", () => { set("sdp", sdp.value); updateSdp(); });
   const file = el("input", { type: "file", accept: ".sdp,application/sdp,text/plain", hidden: true, "aria-label": `Plik SDP wejścia ${j + 1}` });
@@ -773,6 +774,18 @@ function inputBlock(j) {
   return block;
 }
 
+// The names of the inputs changed (typed, or from the SDP): the labels of the processing toggles follow.
+function updateProcLabels() {
+  const d = state.draft;
+  if (!d) return;
+  for (const lab of $$("#edit-processing [data-proc-input]")) {
+    const j = Number(lab.dataset.procInput);
+    const text = L.processingInputLabel(d.inputs[j], j);
+    lab.querySelector(".proc-input-label").textContent = text;
+    lab.querySelector("input").setAttribute("aria-label", `Przetwarzaj ${text}`);
+  }
+}
+
 async function removeInput(j) {
   const inp = state.draft.inputs[j];
   if (inp.sdp && !(await confirmDialog(`Usunąć wejście ${j + 1}?`, "Wejście zniknie z edytowanej stacji; zmiana zadziała po zapisaniu.", "Usuń wejście"))) return;
@@ -798,6 +811,7 @@ function rangedField(value, { rel, label, min, max, unit, onvalue }) {
 function sourceRulesChanged() {
   L.fixSource(state.draft);
   $("#edit-source").replaceChildren(sourceBlock());
+  renderProcessing();  // the dimmed toggles of the inputs and the Icecast toggle follow
   applyLive();
   markDirty();
 }
@@ -1342,8 +1356,8 @@ function processingBlock() {
   const enabled = el("input", { type: "checkbox", checked: p.enabled, "aria-label": "Processing Stereo Tool włączony",
     onchange: (e) => {
       set("enabled", e.target.checked);
-      // switching processing on without a source chosen: the AES67 inputs, as processing always ran on them before 1.4
-      if (e.target.checked && !p.sources.aes67 && !p.sources.icecast) p.sources.aes67 = true;
+      // switching processing on without a source chosen: every AES input, as processing always ran on them before 1.4
+      if (e.target.checked) L.selectAllInputsIfNone(p, d.inputs);
       rerender();
       if (e.target.checked) refreshStereoTool();
     } });
@@ -1414,13 +1428,27 @@ function processingBlock() {
         : "Bez klucza stacji i bez domyślnego klucza (Ustawienia…) processing nie zadziała.";
 
   // which source of the station the processing works on (Bounce Encoder 1.4)
-  const sourcesWarn = el("small", { class: "warn-text" }, L.processingSourcesWarning(p));
-  const sourceToggle = (key, text) => el("label", { class: "toggle" }, el("input", { type: "checkbox", checked: !!p.sources[key], dataset: { field: `proc_${key}` },
-    "aria-label": `Przetwarzaj ${text}`, onchange: (e) => { p.sources[key] = e.target.checked; markDirty(); sourcesWarn.textContent = L.processingSourcesWarning(p); } }), text);
+  // (1.6: one toggle per AES input, bound to the input's own flag, and one for the Icecast input)
+  const sourcesWarn = el("small", { class: "warn-text" }, L.processingSourcesWarning(p, d.inputs));
+  const mixedHint = el("small", { class: "hint proc-mixed-hint" }, L.processingMixedHint(p, d.inputs));
+  mixedHint.hidden = !mixedHint.textContent;
+  const sourcesChanged = () => {
+    markDirty();
+    sourcesWarn.textContent = L.processingSourcesWarning(p, d.inputs);
+    mixedHint.textContent = L.processingMixedHint(p, d.inputs);
+    mixedHint.hidden = !mixedHint.textContent;
+  };
+  const inputToggle = (inp, j) => el("label", { class: "toggle" + (inp.enabled ? "" : " off"), dataset: { procInput: j } },
+    el("input", { type: "checkbox", checked: !!inp.processing, dataset: { field: `proc_input_${j}` },
+      "aria-label": `Przetwarzaj ${L.processingInputLabel(inp, j)}`, onchange: (e) => { inp.processing = e.target.checked; sourcesChanged(); } }),
+    el("span", { class: "proc-input-label" }, L.processingInputLabel(inp, j)));
+  const iceToggle = el("label", { class: "toggle" }, el("input", { type: "checkbox", checked: !!p.sources.icecast, dataset: { field: "proc_icecast" },
+    "aria-label": "Przetwarzaj wejście Icecast", onchange: (e) => { p.sources.icecast = e.target.checked; sourcesChanged(); } }), "wejście Icecast");
   const body = el("div", { class: "block-body proc-body" },
     el("div", { class: "s6 proc-sources", role: "group", "aria-label": "Przetwarzaj" },
-      el("span", { class: "proc-sources-label" }, "Przetwarzaj:"), sourceToggle("aes67", "wejścia AES67"), sourceToggle("icecast", "wejście Icecast"),
-      sourcesWarn, fieldError("processing.sources")),
+      el("span", { class: "proc-sources-label" }, "Przetwarzaj:"), ...d.inputs.map(inputToggle),
+      ...(d.icecast_input?.enabled || p.sources.icecast ? [iceToggle] : []),
+      sourcesWarn, mixedHint, fieldError("processing.sources")),
     el("label", { class: "s3" }, "Preset", presetField, presetTools, fieldError("processing.preset")),
     el("label", { class: "s3" }, "Klucz licencji stacji", el("span", { class: "field-row" }, key, keyClear),
       el("small", {}, keyHint), fieldError("processing.license_key")));
@@ -1492,6 +1520,7 @@ function processingBlock() {
       ["Stan", lp?.state === "running" ? "działa"
         : warn ? lp.reason || shown.text  // the features are in the warning below
           : (shown.title || shown.text) + (on && lp?.reason_code === "too_slow" && lp.retry_in_s >= 0 ? ` (ponowna próba za ${L.fmtWait(lp.retry_in_s)})` : "")],
+      ...(on && lp?.state === "running" && L.processedInputsText(lp) ? [["Przetwarza", L.processedInputsText(lp).replace(/^przetwarza: /, "")]] : []),
       ["Procesor", on && lp?.state === "running" ? L.fmtPct(lp.cpu_pct) + (cpuWarn ? ` — ponad ${L.CPU_WARN_PCT} %` : "") : "—"],
       ["Opóźnienie", up && lp.latency_ms > 0 ? L.fmtMs(lp.latency_ms) : "—"],
       ["Interfejs WWW", webUrl ? `127.0.0.1:${lp.web_port}` : "—"],
@@ -2089,8 +2118,7 @@ function applyLive() {
     const st = stations.get(td.dataset.procset);
     const lp = st?.enabled ? st.processing : null;
     const cpuWarn = L.cpuWarning(lp);
-    td.textContent = lp?.state === "running"
-      ? `CPU ${L.fmtPct(lp.cpu_pct)}${cpuWarn ? ` (ponad ${L.CPU_WARN_PCT} %)` : ""} · opóźnienie ${L.fmtMs(lp.latency_ms)}` : "";
+    td.textContent = L.processingSetText(lp);
     td.title = cpuWarn || td.textContent;
     td.classList.toggle("warn-text", !!cpuWarn);
   }
@@ -2177,8 +2205,9 @@ function renderStats() {
   const name = (st, i) => el("td", { class: "l name" }, st.name || `Stacja ${i + 1}`);
   const stateCell = (s, tally = false) => { const b = stateBox(null); setState(b, s, tally); return el("td", { class: "l" }, b); };
   $("#stats-station-rows").replaceChildren(...live.stations.map((st, i) => el("tr", {},
-    name(st, i), stateCell(L.stationState(st)), el("td", {}, st.running ? L.fmtUptime(st.uptime_s) : "—"), num(st.skipped_frames, st.skipped_frames > 0))));
-  if (!live.stations.length) $("#stats-station-rows").append(el("tr", {}, el("td", { class: "l hint", colSpan: 4 }, "Brak stacji.")));
+    name(st, i), stateCell(L.stationState(st)), el("td", { class: "l" }, L.processingStatsText(st.processing, st.enabled)),
+    el("td", {}, st.running ? L.fmtUptime(st.uptime_s) : "—"), num(st.skipped_frames, st.skipped_frames > 0))));
+  if (!live.stations.length) $("#stats-station-rows").append(el("tr", {}, el("td", { class: "l hint", colSpan: 5 }, "Brak stacji.")));
   const outs = live.stations.map((st, i) => ({ st, i })).filter(({ st }) => st.aes67 && st.aes67.state !== "off");
   $("#stats-aes67-rows").replaceChildren(...outs.map(({ st, i }) => {
     const v = st.aes67;
