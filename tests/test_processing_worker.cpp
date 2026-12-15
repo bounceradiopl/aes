@@ -112,12 +112,13 @@ struct Input {
   std::vector<float> in;
   explicit Input(size_t max_frames = 48000 * 20) { in.reserve(max_frames * 2); }
   float dc = -1;  // >= 0: a constant signal instead of the sine
+  double hz = 997.0;  // the sine's frequency
   size_t frames() const { return in.size() / 2; }
   void extend(size_t frames) {
     for (size_t k = 0; k < frames; ++k) {
       const size_t j = frames_now();
       for (int c = 0; c < 2; ++c) {
-        const double ph = 2.0 * 3.14159265358979 * 997.0 * double(j) / 48000.0 + c;
+        const double ph = 2.0 * 3.14159265358979 * hz * double(j) / 48000.0 + c;
         in.push_back(dc >= 0 ? dc : float(0.4 * std::sin(ph) + 0.05));
       }
     }
@@ -136,6 +137,21 @@ void feed(PW& w, Input& input, size_t frames, int64_t ns_per_block = 2'000'000, 
     const size_t from = input.frames();
     input.extend(n);
     w.push(input.in.data() + from * 2, n, kFeedBase + from);
+    done += n;
+    next += ns_per_block;
+    bp::sleep_until_ns(next);
+  }
+}
+
+// The same with a dry block pushed beside each wet one (1.6, processing per input).
+void feed2(PW& w, Input& wet, Input& dry, size_t frames, int64_t ns_per_block = 2'000'000, size_t block = 480) {
+  int64_t next = bp::monotonic_ns();
+  for (size_t done = 0; done < frames;) {
+    const size_t n = std::min(block, frames - done);
+    const size_t from = wet.frames();
+    wet.extend(n);
+    dry.extend(n);
+    w.push(wet.in.data() + from * 2, dry.in.data() + from * 2, n, kFeedBase + from);
     done += n;
     next += ns_per_block;
     bp::sleep_until_ns(next);
@@ -176,8 +192,10 @@ struct Path {
 };
 
 // `gains`: the fake's gain in each stretch of processing, in order (the last one stays).
+// `dry_in`: a dry signal added to each frame after the wet part (the processed signal, the unprocessed one,
+// or a crossfade of the two), on the same delay.
 Path analyse(const std::vector<float>& in, const std::vector<float>& out, const std::vector<float>& gains,
-             bool start_processed = false) {
+             bool start_processed = false, const std::vector<float>* dry_in = nullptr) {
   Path p;
   bool processed = start_processed;
   size_t episode = start_processed ? 0 : size_t(-1);
@@ -196,7 +214,11 @@ Path analyse(const std::vector<float>& in, const std::vector<float>& out, const 
     if (p.first_mismatch == SIZE_MAX) p.first_mismatch = j;
   };
   for (size_t j = 0; j < frames;) {
-    auto is = [&](size_t f, auto&& value) { return out[f * 2] == value(f, 0) && out[f * 2 + 1] == value(f, 1); };
+    auto side = [&](size_t f, int c) { return dry_in ? (*dry_in)[f * 2 + c] : 0.0f; };
+    auto is = [&](size_t f, auto&& value) {
+      return out[f * 2] == static_cast<float>(value(f, 0) + side(f, 0)) &&
+             out[f * 2 + 1] == static_cast<float>(value(f, 1) + side(f, 1));
+    };
     if (processed ? is(j, proc) : is(j, dry)) {
       ++j;
       continue;
@@ -514,6 +536,122 @@ TEST_CASE("processing: switching processed <-> bypass crossfades over 240 frames
   CHECK(step <= 0.25f / kRamp + 1e-6f);
   CHECK(between == 4 * (kRamp - 1));  // each switch is kRamp frames, the last one at the new level
   CHECK(fake().value("created") == 1);
+}
+
+TEST_CASE("processing: the dry signal is delayed with the processed one and added to it, crossfades touch only the wet part") {
+  UseFake use;
+  fake().set("gain", 0.5);
+  fake().set("latency", 300);
+  Collector col;
+  Input wet, dry;
+  wet.dc = 0.5f;  // processed 0.25, unprocessed 0.5: every step of the wet part is a crossfade's
+  dry.hz = 311.0;  // never silent, and told apart from the wet part by its shape
+  PW w(settings(col), "s2");
+  auto feed_until_running = [&] {
+    for (size_t fed = 0; fed < 48000 * 4; fed += 4800) {
+      if (w.status().state == be::ProcessingState::Running) return true;
+      feed2(w, wet, dry, 4800);
+    }
+    return w.status().state == be::ProcessingState::Running;
+  };
+  REQUIRE(feed_until_running());
+  feed2(w, wet, dry, 9600);
+  w.restart();  // out of processing and back in
+  REQUIRE(status_when(w, [](auto& s) { return s.state != be::ProcessingState::Running; }).state ==
+          be::ProcessingState::Bypass);
+  REQUIRE(feed_until_running());
+  feed2(w, wet, dry, 9600);
+  fake().set("process_throws", 1);  // and out of processing on a failure
+  feed2(w, wet, dry, 9600);
+  CHECK(status_when(w, [](auto& s) { return s.state == be::ProcessingState::Bypass; }).state == be::ProcessingState::Bypass);
+  feed2(w, wet, dry, 9600);
+  REQUIRE(drained(w, col, wet));
+  const auto out = col.copy();
+  // every frame is (processed | unprocessed | a crossfade of them) + the dry frame of the same input frame
+  const Path p = analyse(wet.in, out, std::vector<float>{0.5f}, false, &dry.in);
+  CHECK_MESSAGE(p.mismatches == 0, "first mismatch at frame " << p.first_mismatch);
+  REQUIRE(p.switches.size() == 4);
+  CHECK(p.switches[0].second);
+  CHECK_FALSE(p.switches[1].second);
+  CHECK(p.switches[2].second);
+  CHECK_FALSE(p.switches[3].second);
+  // no step beyond the crossfade and the dry signal's own slope (0.4 * 2 pi * 311 / 48000 = 0.0163 per frame at most)
+  float step = 0;
+  for (size_t i = 2; i < out.size(); ++i) step = std::max(step, std::abs(out[i] - out[i - 2]));
+  CHECK(step <= 0.25f / kRamp + 0.4f * 2.0f * 3.14159265f * 311.0f / 48000.0f + 1e-5f);
+  CHECK(silent_blocks(out) == 0);
+  CHECK(fake().value("created") == 1);
+}
+
+TEST_CASE("processing: before Stereo Tool is ready the output is the wet and the dry signal, with no delay") {
+  UseFake use;
+  fake().set("create_fails", 1);  // never ready: the signal passes
+  Collector col;
+  Input wet, dry;
+  dry.dc = 0.125f;
+  PW w(settings(col), "s2");
+  status_when(w, [](auto& s) { return s.state == be::ProcessingState::Error; });
+  feed2(w, wet, dry, 24000);
+  REQUIRE(drained(w, col, wet));
+  const auto out = col.copy();
+  REQUIRE(out.size() == wet.in.size());
+  for (size_t i = 0; i < out.size(); ++i) REQUIRE(out[i] == wet.in[i] + 0.125f);
+}
+
+TEST_CASE("processing: a dry signal of zeros or none at all gives the output of 1.5, bit for bit") {
+  UseFake use;
+  fake().set("gain", 0.5);
+  fake().set("latency", 128);
+  Collector with_none, with_zeros;
+  Input a, b, zeros;
+  zeros.dc = 0.0f;
+  {
+    PW w(settings(with_none), "n");
+    REQUIRE(feed_until(w, a, be::ProcessingState::Running));
+    feed(w, a, 24000);
+    REQUIRE(drained(w, with_none, a));
+  }
+  {
+    PW w(settings(with_zeros), "z");
+    bool running = false;
+    for (size_t fed = 0; fed < 48000 * 4 && !running; fed += 4800) {
+      running = w.status().state == be::ProcessingState::Running;
+      if (!running) feed2(w, b, zeros, 4800);
+    }
+    REQUIRE(running);
+    feed2(w, b, zeros, 24000);
+    REQUIRE(drained(w, with_zeros, b));
+  }
+  // both are the input through the fake with the same crossfade rule: every frame is the 1.5 path
+  const Path pa = analyse(a.in, with_none.copy(), 0.5f);
+  const Path pb = analyse(b.in, with_zeros.copy(), 0.5f);
+  CHECK(pa.mismatches == 0);
+  CHECK(pb.mismatches == 0);
+}
+
+TEST_CASE("processing: the wet and the dry frames of a position stay together when the queue overflows") {
+  UseFake use;
+  fake().set("gain", 1.0);  // processed and unprocessed alike: the output of a position is wet + dry whatever the mode
+  fake().set("latency", 128);
+  Collector col;
+  Input wet, dry;
+  dry.hz = 53.0;
+  PW w(settings(col), "s9");
+  wet.extend(3 * 48000);
+  dry.extend(3 * 48000);
+  w.push(wet.in.data(), dry.in.data(), wet.frames(), kFeedBase);  // 3 s at once: only the newest 2 s can stay
+  CHECK(w.status().queue_dropped_frames >= 48000);
+  CHECK(wait_until([&] { return col.frames() + w.delay_frames() + w.status().queue_dropped_frames >= wet.frames(); }));
+  const auto out = col.copy();
+  const auto pos = col.positions_copy();
+  REQUIRE(pos.size() > 40000);
+  size_t bad = 0;
+  for (size_t k = 0; k < pos.size(); ++k) {
+    const size_t j = size_t(pos[k] - kFeedBase);
+    for (int c = 0; c < 2; ++c)
+      if (std::abs(out[k * 2 + c] - (wet.in[j * 2 + c] + dry.in[j * 2 + c])) > 2e-5f) ++bad;
+  }
+  CHECK_MESSAGE(bad == 0, "samples where the dry part is not the one of the wet part's position: " << bad);
 }
 
 TEST_CASE("processing: without the library or an instance the input passes unchanged, state error") {
