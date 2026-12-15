@@ -2636,6 +2636,7 @@ TEST_CASE("encoder engine: a new instance without a web port waits for the old o
   cfg.interface_ip = kLoopback;
   cfg.stations = {station("s1", "Radio Ten Sam Folder")};
   cfg.stations[0].processing = processing("P.sts");
+  add_quiet_input(cfg.stations[0], 0);  // processing is routed by the inputs: a station with none selected has no Stereo Tool
   REQUIRE(cfg.stations[0].processing.web_port_slot == -1);  // not normalized: no web port (port 0)
   REQUIRE(be::validate_config(cfg).empty());
   be::EncoderEngine engine(st_options(dir));
