@@ -408,7 +408,7 @@ Po błędzie strumień próbuje ponownie po 1, 2, 5 i 10 s, potem co 10 s, bez k
 
 ## 11. Processing (Stereo Tool)
 
-![Edycja stacji: sekcja Processing z presetem, kluczem licencji, stanem i przyciskami Stereo Tool](images/encoder/processing.png)
+![Edycja stacji: sekcja Processing z przełącznikami wejść w wierszu Przetwarzaj, presetem, kluczem licencji, stanem i przyciskami Stereo Tool](images/encoder/processing.png)
 
 Processing to Stereo Tool firmy Thimeo (wersja 11.08) wbudowany w Bounce Encoder: biblioteka `libStereoTool_64.dll` w folderze programu. Każda stacja może mieć własny Stereo Tool z własnym presetem. Stereo Tool przetwarza wybrane wejścia stacji (dowolną kombinację AES 1, AES 2, AES 3 i wejścia Icecast; niżej), zanim ich dźwięk trafi do strumieni, więc wszystkie strumienie stacji dostają ten sam dźwięk. Stacje bez processingu działają jak w wersji 1.0.
 
