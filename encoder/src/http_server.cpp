@@ -291,7 +291,8 @@ json processing_json(const ProcessingStatus& p) {
           {"web_url", web_url(p.web_port)},
           {"retries", p.retries},
           {"retry_in_s", p.retry_in_s},
-          {"queue_dropped_frames", p.queue_dropped_frames}};
+          {"queue_dropped_frames", p.queue_dropped_frames},
+          {"processed_inputs", p.processed_inputs}};
 }
 
 json ptp_json(const EncoderStatus& s) {
