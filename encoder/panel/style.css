@@ -140,6 +140,8 @@ details.eq-table p { margin: 8px 0 0; }
 .proc-sources { display: flex; align-items: center; gap: 0 20px; flex-wrap: wrap; }
 .proc-sources-label { color: var(--muted); font-size: 12.5px; }
 .proc-sources .field-error { flex-basis: 100%; }
+.proc-sources .toggle.off { opacity: 0.6; }
+.proc-mixed-hint { flex-basis: 100%; }
 .source-badge .txt { color: var(--ink); }
 .backup-badge .txt { font-size: 12px; font-weight: 650; letter-spacing: 0.09em; }
 .backup-badge[hidden] { display: none; }

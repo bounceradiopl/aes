@@ -245,11 +245,30 @@
 
   // The station as the API takes it: panel-only keys (leading "_") and password_set left out.
   // license_key_set is the server's answer only; a typed key ("" = keep) and license_key_clear go through.
-  L.stationBody = (station) => JSON.parse(JSON.stringify(station, (k, v) =>
-    (k.startsWith("_") || k === "password_set" || k === "license_key_set" ? undefined : v)));
+  L.stationBody = (station) => {
+    const body = JSON.parse(JSON.stringify(station, (k, v) =>
+      (k.startsWith("_") || k === "password_set" || k === "license_key_set" ? undefined : v)));
+    // Bounce Encoder 1.6: every input is sent with its own processing flag; sources.aes67 is
+    // "any input selected" (the server derives it too; a 1.5 encoder reads only this one)
+    if (body.processing?.sources && Array.isArray(body.inputs)) {
+      const was = body.processing.sources.aes67;
+      for (const i of body.inputs) i.processing = L.inputProcessing(i, was);
+      body.processing.sources.aes67 = body.inputs.some((i) => i.processing);
+    }
+    return body;
+  };
 
   // ---------------------------------------------------------------- new items
-  L.newInput = () => ({ enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000, meter: false });
+  // processing (Bounce Encoder 1.6): is the input processed by Stereo Tool. The default depends on
+  // the station: selected when every other AES input of it is selected (so "all" stays "all").
+  L.newInputProcessing = (station) => (station?.inputs || []).every((i) => !!i.processing);
+
+  L.newInput = (station) => ({ enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000, meter: false,
+    processing: L.newInputProcessing(station) });
+
+  // Is this input processed. Data of a station saved before 1.6 has no flag per input: its inputs
+  // are processed when "wejścia AES67" was on (sources.aes67; the server migrates the same way).
+  L.inputProcessing = (input, legacyAes67) => (typeof input?.processing === "boolean" ? input.processing : !!legacyAes67);
 
   L.newStream = (codecs) => {
     const available = (codecs?.codecs || []).filter((c) => c.available);
@@ -282,6 +301,7 @@
     st.icecast_input = { ...L.newIcecastInput(), ...(st.icecast_input || {}) };
     st.processing ||= L.newProcessing();
     st.processing.sources = { aes67: !!st.processing.enabled, icecast: false, ...(st.processing.sources || {}) };
+    for (const i of st.inputs || []) i.processing = L.inputProcessing(i, st.processing.sources.aes67);
     return st;
   };
 
@@ -304,8 +324,36 @@
   };
 
   // Which sources the processing of a station is set to run on, as text; "" when at least one is.
-  L.processingSourcesWarning = (p) => (p?.enabled && !p.sources?.aes67 && !p.sources?.icecast
-    ? "Nie wybrano żadnego źródła: processing nie będzie działać, a stacja nadaje sygnał bez niego." : "");
+  // `inputs` (1.6): the station's inputs, each with its own flag; without it the old aes67 switch counts.
+  L.processingSourcesWarning = (p, inputs) => {
+    const aes = inputs ? inputs.some((i) => L.inputProcessing(i, p?.sources?.aes67)) : !!p?.sources?.aes67;
+    return p?.enabled && !aes && !p.sources?.icecast
+      ? "Nie wybrano żadnego źródła: processing nie będzie działać, a stacja nadaje sygnał bez niego." : "";
+  };
+
+  // The label of an input's processing toggle: „AES 1 · name” (the name as the station list shows it).
+  L.processingInputLabel = (input, j) => `AES ${j + 1} · ${input?.name || L.sdpInfo(input?.sdp || "")?.name || `Wejście ${j + 1}`}`;
+
+  // Switching processing on with nothing selected: every AES input (as before 1.6). Returns true when it changed something.
+  L.selectAllInputsIfNone = (p, inputs) => {
+    if (p.sources.icecast || (inputs || []).some((i) => i.processing)) return false;
+    for (const i of inputs || []) i.processing = true;
+    p.sources.aes67 = (inputs || []).length > 0;
+    return (inputs || []).length > 0;
+  };
+
+  // The hint under the "Przetwarzaj:" row: some enabled AES inputs are processed and some are not.
+  L.PROCESSING_MIXED_HINT = "Wejścia bez processingu omijają Stereo Tool i grają z tym samym opóźnieniem; zwykle będą cichsze od przetworzonych — ustaw ich gain.";
+  L.processingMixedHint = (p, inputs) => {
+    if (!p?.enabled) return "";
+    const on = (inputs || []).filter((i) => i.enabled);
+    const selected = on.filter((i) => L.inputProcessing(i, p.sources?.aes67)).length;
+    return selected > 0 && selected < on.length ? L.PROCESSING_MIXED_HINT : "";
+  };
+
+  // „przetwarza: AES 1, Icecast” from status processing.processed_inputs; "" when the list is empty or missing.
+  L.processedInputsText = (p) => (Array.isArray(p?.processed_inputs) && p.processed_inputs.length
+    ? `przetwarza: ${p.processed_inputs.join(", ")}` : "");
 
   // ---------------------------------------------------------------- Icecast input address
   // parse_icecast_url of the server: { host, port, path } or { error } (Polish). The messages are the
@@ -586,6 +634,23 @@
       }
     }
     return { kind: "err", text: p.reason || "nie działa", title };
+  };
+
+  // The line of a station's "Processing" row in the station list: what is processed, the CPU and the
+  // delay, while Stereo Tool runs ("" otherwise).
+  L.processingSetText = (p) => {
+    if (p?.state !== "running") return "";
+    const base = `CPU ${L.fmtPct(p.cpu_pct)}${cpuHigh(p) ? ` (ponad ${L.CPU_WARN_PCT} %)` : ""} · opóźnienie ${L.fmtMs(p.latency_ms)}`;
+    const what = L.processedInputsText(p);
+    return what ? `${what} · ${base}` : base;
+  };
+
+  // The processing cell of a station in Statistics: what is processed while Stereo Tool runs,
+  // otherwise its state as everywhere ("—" when the station has no processing).
+  L.processingStatsText = (p, stationOn) => {
+    if (!p?.enabled) return "—";
+    if (stationOn && p.state === "running") return L.processedInputsText(p) || L.processingState(p, stationOn).text;
+    return L.processingState(p, stationOn).text;
   };
 
   // The licence warning of a station whose licence does not cover its settings, "" otherwise
