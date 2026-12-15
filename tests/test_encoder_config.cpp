@@ -1263,6 +1263,8 @@ TEST_CASE("encoder config: the same Stereo Tool key on two stations is a warning
     c.stations[1].processing.license_key = kKeyA;
     CHECK(be::config_warnings(c).size() == 1);
     c.stations[1].processing.sources = {};
+    CHECK(be::config_warnings(c).size() == 1);  // the inputs' flags decide (1.6), not the derived sources.aes67
+    for (auto& in : c.stations[1].inputs) in.processing = false;
     CHECK(be::config_warnings(c).empty());
   }
   SUBCASE("three stations on one key: each later one is warned") {
@@ -1270,6 +1272,7 @@ TEST_CASE("encoder config: the same Stereo Tool key on two stations is a warning
     three.id = "s3";
     three.name = "Radio Trzy";
     three.inputs[0] = orban_input_on(2);
+    three.inputs[0].processing = true;
     three.streams[0].mount = "/trzy.mp3";
     c.stations.push_back(three);
     for (auto& st : c.stations) st.processing.license_key = kKeyB;
@@ -1858,6 +1861,33 @@ TEST_CASE("encoder config: sources.aes67 is derived from the inputs and written 
   for (auto& in : c.stations[0].inputs) in.processing = true;
   be::normalize_config(c);
   CHECK(c.stations[0].processing.sources.aes67);
+}
+
+TEST_CASE("encoder config: processing_runs is one rule: an enabled input with the flag, or Icecast with its input enabled") {
+  be::EncoderConfig c;
+  c.stations.resize(1);
+  be::StationConfig& st = c.stations[0];
+  st.processing.enabled = true;
+  st.inputs = {orban_input(), orban_input_on(1)};
+  st.inputs[0].processing = true;
+  st.inputs[0].enabled = false;  // flagged, but it does not play
+  st.inputs[1].processing = false;
+  be::normalize_config(c);
+  CHECK(st.processing.sources.aes67);  // derived: any flagged input, for a 1.5 reader (the spec)
+  CHECK_FALSE(be::processing_runs(st));  // but nothing can be routed: no worker
+  st.inputs[0].enabled = true;
+  CHECK(be::processing_runs(st));  // the flagged input plays now
+  st.processing.enabled = false;
+  CHECK_FALSE(be::processing_runs(st));
+  st.processing.enabled = true;
+  st.inputs[0].processing = false;
+  CHECK_FALSE(be::processing_runs(st));
+  // Icecast: needs sources.icecast and an enabled Icecast input
+  st.processing.sources.icecast = true;
+  st.icecast_input.enabled = false;
+  CHECK_FALSE(be::processing_runs(st));
+  st.icecast_input.enabled = true;
+  CHECK(be::processing_runs(st));
 }
 
 TEST_CASE("encoder config: a wrong type of the input's processing names the field") {

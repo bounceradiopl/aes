@@ -1035,10 +1035,10 @@ struct EncoderHttpServer::Impl {
     for (size_t i = 0; i < next.stations.size(); ++i) {
       const StationConfig& st = next.stations[i];
       const ProcessingConfig& p = st.processing;
-      if (!st.enabled || !processing_runs(p) || p.preset.empty()) continue;
+      if (!st.enabled || !processing_runs(st) || p.preset.empty()) continue;
       bool had = false;
       for (const StationConfig& o : prev.stations)
-        had |= o.id == st.id && o.enabled && processing_runs(o.processing) && same_preset_name(o.processing.preset, p.preset);
+        had |= o.id == st.id && o.enabled && processing_runs(o) && same_preset_name(o.processing.preset, p.preset);
       if (had) continue;
       if (!listed) {
         stored = engine.list_presets();
@@ -1487,7 +1487,7 @@ struct EncoderHttpServer::Impl {
                             {"name", sc.name},
                             {"enabled", sc.enabled},
                             {"processing_enabled", sc.processing.enabled},
-                            {"processing_runs", processing_runs(sc.processing)},
+                            {"processing_runs", processing_runs(sc)},
                             {"preset", sc.processing.preset},
                             {"license_key_set", !sc.processing.license_key.empty()},
                             {"web_port_slot", slot},

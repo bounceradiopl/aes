@@ -112,10 +112,6 @@ struct ProcessingConfig {
   int web_port_slot = -1;
 };
 
-// Stereo Tool runs for the station: processing is configured and has a source to run on. The one
-// rule the engine, the HTTP server and config_warnings share.
-inline bool processing_runs(const ProcessingConfig& p) { return p.enabled && (p.sources.aes67 || p.sources.icecast); }
-
 // The station's AES67 output (Bounce Encoder 1.2): its finished signal, the one its streams get,
 // as one L24 48 kHz stereo multicast stream on the PTP clock ("aes67_output" in the JSON).
 inline constexpr uint32_t kAes67PtimesUs[] = {1000, 1333, 4000};
@@ -169,6 +165,22 @@ struct StationConfig {
   IcecastInputConfig icecast_input;
   bool meter_output = false;  // shows the station's output on the meter wall (spec §4)
 };
+
+// Stereo Tool runs for the station: processing is configured and the station has a source that can
+// be routed through it, an ENABLED AES input with InputConfig::processing, or sources.icecast with
+// the Icecast input enabled (1.6 spec, ruling 1.6-R5). A flagged input that is disabled does not
+// play, so it builds no worker that could never be fed. ProcessingSources::aes67 is not read: it
+// is only what the config code derives for a 1.5 reader. The one rule the engine, the HTTP server
+// and config_warnings share.
+inline bool aes67_processing_routable(const StationConfig& st) {
+  for (const InputConfig& in : st.inputs)
+    if (in.enabled && in.processing) return true;
+  return false;
+}
+inline bool processing_runs(const StationConfig& st) {
+  return st.processing.enabled &&
+         (aes67_processing_routable(st) || (st.processing.sources.icecast && st.icecast_input.enabled));
+}
 
 struct EncoderConfig {
   std::string interface_ip;  // empty = first non-loopback IPv4 interface

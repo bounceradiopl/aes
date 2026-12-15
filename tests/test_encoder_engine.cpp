@@ -2706,6 +2706,84 @@ TEST_CASE("encoder engine: a configuration without a web port slot runs Stereo T
 }
 
 namespace {
+// A processing station with a flagged AES input that is disabled (AES 1) and an enabled one that is not flagged (AES 2).
+be::EncoderConfig flagged_but_disabled_config(bool station_enabled) {
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = station("s1", "Radio Wejście Wyłączone");
+  st.enabled = station_enabled;
+  st.processing = processing("P.sts");
+  add_quiet_input(st, 0);  // AES 1, flagged
+  st.inputs[0].enabled = false;
+  be::InputConfig b;
+  b.sdp = make_sdp("Cisza 2", "239.69.250.2", 15990);
+  b.latency_us = 20000;
+  b.processing = false;
+  st.inputs.push_back(b);  // AES 2
+  cfg.stations = {st};
+  return ready(cfg);
+}
+}  // namespace
+
+TEST_CASE("encoder engine: a flagged input that is disabled builds no Stereo Tool; enabling it builds the worker and routes it") {
+  UseFake use;
+  StDir dir("flagoff");
+  be::EncoderConfig cfg = flagged_but_disabled_config(true);
+  REQUIRE(cfg.stations[0].processing.sources.aes67);  // derived: any flagged input (for a 1.5 reader)
+  be::EncoderEngine engine(st_options(dir));
+  REQUIRE(engine.put_preset("P.sts", fake_preset(0.5, 64)).ok());
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  // nothing can be routed: no worker, no instance, and the status says there is no source
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").state == be::ProcessingState::Bypass; }, 5000));
+  CHECK(processing_of(engine, "s1").reason_code == be::ProcessingReason::NoSource);
+  CHECK(processing_of(engine, "s1").processed_inputs.empty());  // the flagged input does not play
+  CHECK(fake().value("created") == 0);
+  // AES 1 enabled: it plays, the worker is built and the station is routed through it
+  cfg.stations[0].inputs[0].enabled = true;
+  engine.apply_config(ready(cfg));
+  REQUIRE(processing_running(engine, "s1"));
+  CHECK(fake().value("created") == 1);
+  CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"Cisza"});
+}
+
+TEST_CASE("encoder engine: processed_inputs lists the Icecast input only when it is enabled, and an input without a name as AES n") {
+  UseFake use;
+  StDir dir("pinames");
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = station("s1", "Radio Nazwy");
+  st.enabled = false;  // the list comes from the configuration: no worker needed
+  st.processing = processing("P.sts");
+  st.processing.sources.icecast = true;
+  add_quiet_input(st, 0);
+  st.inputs[0].sdp = make_sdp("", "239.69.250.1", 15990);  // no session name: the input has no name at all
+  be::InputConfig b;
+  b.sdp = make_sdp("Cisza 2", "239.69.250.2", 15990);
+  b.latency_us = 20000;
+  b.processing = false;
+  st.inputs.push_back(b);
+  be::InputConfig c = b;  // AES 3
+  c.sdp = make_sdp("Cisza 3", "239.69.250.3", 15990);
+  c.processing = true;
+  st.inputs.push_back(c);
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  REQUIRE(cfg.stations[0].inputs[0].name.empty());
+  cfg.stations[0].inputs[2].name = "Studio C";
+  REQUIRE_FALSE(cfg.stations[0].icecast_input.enabled);
+  be::EncoderEngine engine(st_options(dir));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  // the Icecast input is off: sources.icecast does not put "Icecast" in the list
+  CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"AES 1", "Studio C"});
+  cfg.stations[0].icecast_input.enabled = true;
+  cfg.stations[0].icecast_input.url = "http://127.0.0.1:1/x";
+  engine.apply_config(cfg);
+  CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"AES 1", "Studio C", "Icecast"});
+}
+
+namespace {
 
 // The crash-loop guard's marker of a test engine (EncoderEngineOptions::crash_marker_path).
 struct Marker {
@@ -5586,6 +5664,32 @@ TEST_CASE("encoder engine: processing per input: deselecting the last selected i
     CHECK(logged("źródło AES67 przetwarzane"));
     break;
   }
+}
+
+TEST_CASE("encoder engine: processing per input: the route follows the inputs' flags, never ProcessingSources::aes67") {
+  TwoInputRig t("pi_flags", "239.69.191.15", 15317, true, false, true);  // Icecast selected too: the worker stays
+  auto& engine = t.rig.engine;
+  REQUIRE(processing_running(engine, "s1"));
+  // the derived flag is stale and says "processed", but no input is: AES67 plays unprocessed
+  auto& st = t.rig.cfg.stations[0];
+  st.inputs[0].processing = false;
+  st.inputs[1].processing = false;
+  // (not ready(): it would take "aes67 and no input selected" for a 1.5 file and select every input)
+  be::EncoderConfig c = t.rig.cfg;
+  be::normalize_config(c);  // derives the flag from the inputs ...
+  CHECK_FALSE(c.stations[0].processing.sources.aes67);
+  c.stations[0].processing.sources.aes67 = true;  // ... so it is set after, to disagree with them
+  engine.apply_config(c);
+  CHECK(wait_for([&] { return t.rig.bypassed_for_source(); }, 2000));
+  // the other way round: the flag says "nothing" but AES 1 is selected: AES67 is processed
+  st.inputs[0].processing = true;
+  c = t.rig.cfg;
+  be::normalize_config(c);
+  CHECK(c.stations[0].processing.sources.aes67);
+  c.stations[0].processing.sources.aes67 = false;
+  engine.apply_config(c);
+  CHECK(wait_for([&] { return t.rig.running(); }, 2000));
+  CHECK(fake().value("created") == 1);  // one worker throughout
 }
 
 TEST_CASE("encoder engine: processing per input: Icecast and AES 1 selected, a failover and back: each source's part on its bus") {

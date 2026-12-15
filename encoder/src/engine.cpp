@@ -194,9 +194,7 @@ struct InputEntry {
 // never used here.
 static bool source_processed(const StationConfig& sc, StationSource source) {
   if (source == StationSource::Icecast) return sc.processing.sources.icecast;
-  for (const InputConfig& in : sc.inputs)
-    if (in.enabled && in.processing) return true;
-  return false;
+  return aes67_processing_routable(sc);  // the rule processing_runs() shares (config.hpp)
 }
 
 // The Stereo Tool processing of a running station (none: worker null).
@@ -397,7 +395,7 @@ void EncoderEngine::Impl::hold_after_unclean_end(const EncoderConfig& cfg) {
     if (previous.find("processing=1") != std::string::npos) {
       std::string names;
       for (const StationConfig& sc : cfg.stations) {
-        if (!sc.enabled || !processing_runs(sc.processing)) continue;
+        if (!sc.enabled || !processing_runs(sc)) continue;
         held.insert(sc.id);
         names += (names.empty() ? "„" : ", „") + sc.name + "”";
       }
@@ -433,7 +431,7 @@ void EncoderEngine::Impl::release_changed_holds(const EncoderConfig& next) {
       ++it;
       continue;
     }
-    if (now < next.stations.size() && processing_runs(next.stations[now].processing) && next.stations[now].enabled)
+    if (now < next.stations.size() && processing_runs(next.stations[now]) && next.stations[now].enabled)
       log_info(processing_who(next.stations[now].name) + "zmiana ustawień processingu: processing wraca po awarii przy poprzednim uruchomieniu");
     it = held.erase(it);
   }
@@ -618,7 +616,7 @@ static std::vector<std::shared_ptr<StreamWorker>> active_streams(const StationRu
 EncoderEngine::Impl::ProcessingWanted EncoderEngine::Impl::processing_wanted(const EncoderConfig& next, size_t index) const {
   const StationConfig& sc = next.stations[index];
   ProcessingWanted w;
-  w.want = processing_runs(sc.processing);
+  w.want = processing_runs(sc);
   if (w.want) {
     w.key = effective_stereotool_key(next, sc);
     // the station's own slot (ruling S3: never renumbered, so other stations' edits never move
@@ -1502,7 +1500,7 @@ StationStatus EncoderEngine::Impl::station_status(const StationConfig& sc) const
     ss.codec_library = codec_library_path(s.codec);
     st.streams.push_back(std::move(ss));
   }
-  if (rt && !rt->proc.worker && processing_runs(sc.processing) && held.count(sc.id)) {
+  if (rt && !rt->proc.worker && processing_runs(sc) && held.count(sc.id)) {
     st.processing.state = ProcessingState::Error;  // the crash-loop guard: the streams get the unprocessed mix
     st.processing.reason_code = ProcessingReason::PreviousCrash;
     st.processing.reason = detail::kPreviousCrashReason;
@@ -1516,8 +1514,8 @@ StationStatus EncoderEngine::Impl::station_status(const StationConfig& sc) const
   // configured, but nothing of the station's signal goes through Stereo Tool now (no source
   // selected, or the playing one is not): says so, unless Stereo Tool has an error to show
   if (rt && sc.processing.enabled && st.processing.state != ProcessingState::Error &&
-      (!processing_runs(sc.processing) || (rt->proc.worker && !rt->proc.routed))) {
-    const bool none = !processing_runs(sc.processing);
+      (!processing_runs(sc) || (rt->proc.worker && !rt->proc.routed))) {
+    const bool none = !processing_runs(sc);
     st.processing.state = ProcessingState::Bypass;
     st.processing.reason_code = none ? ProcessingReason::NoSource : ProcessingReason::SourceBypassed;
     st.processing.reason = none ? detail::kNoSourceReason : detail::kSourceBypassedReason;
@@ -1531,8 +1529,9 @@ StationStatus EncoderEngine::Impl::station_status(const StationConfig& sc) const
   st.processing.processed_inputs.clear();
   if (sc.processing.enabled) {
     for (size_t i = 0; i < sc.inputs.size(); ++i)
-      if (sc.inputs[i].enabled && sc.inputs[i].processing) st.processing.processed_inputs.push_back(st.inputs[i].name);
-    if (sc.processing.sources.icecast) st.processing.processed_inputs.push_back("Icecast");
+      if (sc.inputs[i].enabled && sc.inputs[i].processing)
+        st.processing.processed_inputs.push_back(st.inputs[i].name.empty() ? "AES " + std::to_string(i + 1) : st.inputs[i].name);
+    if (sc.processing.sources.icecast && sc.icecast_input.enabled) st.processing.processed_inputs.push_back("Icecast");
   }
   st.aes67 = aes67_status(sc, rt);
   st.source_playing = sc.source.primary;
