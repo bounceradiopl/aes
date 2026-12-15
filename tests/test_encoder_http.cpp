@@ -1509,7 +1509,14 @@ json upload_body(const std::string& name, const std::string& data) { return {{"n
 
 // A station with processing and nothing else (no inputs: it mixes silence; no streams).
 json processing_station(const std::string& name, bool enabled, const std::string& preset, const std::string& key) {
-  return {{"name", name}, {"enabled", enabled}, {"processing", {{"enabled", true}, {"preset", preset}, {"license_key", key}}}};
+  // one AES input that goes through Stereo Tool (1.6: the inputs' flags say what is processed)
+  return {{"name", name},
+          {"enabled", enabled},
+          {"inputs", json::array({{{"enabled", true},
+                                   {"sdp", loopback_sdp("Wejscie", "239.69.230.1", 15230)},
+                                   {"latency_us", 20000},
+                                   {"processing", true}}})},
+          {"processing", {{"enabled", true}, {"preset", preset}, {"license_key", key}}}};
 }
 
 std::string url_path(const std::string& name) {  // a preset name in a path (only spaces need it here)
@@ -3130,6 +3137,146 @@ TEST_CASE("encoder HTTP: an export imported on a fresh encoder gives the same st
   CHECK(p["stations"]["added"].empty());
   CHECK(p["stations"]["changed"].empty());
   CHECK(p["stations"]["removed"].empty());
+}
+
+namespace {
+// A disabled station with two AES inputs, the first one processed (1.6).
+json two_input_station(const std::string& name, bool first, bool second) {
+  json st = station_json(name, false, "haslo-strumienia", "/dwa-wejscia.mp3");
+  st["inputs"] = json::array({{{"enabled", true},
+                               {"name", "Studio A"},
+                               {"sdp", loopback_sdp("Studio A", "239.69.230.11", 15230)},
+                               {"latency_us", 20000},
+                               {"processing", first}},
+                              {{"enabled", true},
+                               {"name", "Studio B"},
+                               {"sdp", loopback_sdp("Studio B", "239.69.230.12", 15230)},
+                               {"latency_us", 20000},
+                               {"processing", second}}});
+  return st;
+}
+}  // namespace
+
+TEST_CASE("encoder HTTP: the processing flag of an input is saved, read back and derives sources.aes67") {
+  Fixture f;
+  f.setup_and_login();
+  auto r = f.post("/api/stations", two_input_station("Dwa wejścia", true, false));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const std::string id = json::parse(r->body)["id"];
+
+  json cfg = f.get("/api/config");
+  CHECK(cfg["stations"][0]["inputs"][0]["processing"] == true);
+  CHECK(cfg["stations"][0]["inputs"][1]["processing"] == false);
+  CHECK(cfg["stations"][0]["processing"]["sources"]["aes67"] == true);  // any input processed
+  json file = f.file();
+  CHECK(file["stations"][0]["inputs"][0]["processing"] == true);
+  CHECK(file["stations"][0]["inputs"][1]["processing"] == false);
+  CHECK(file["stations"][0]["processing"]["sources"]["aes67"] == true);
+  CHECK(f.engine.config().stations[0].inputs[0].processing);
+  CHECK_FALSE(f.engine.config().stations[0].inputs[1].processing);
+
+  // move the flag to the other input
+  json edit = cfg["stations"][0];
+  edit["inputs"][0]["processing"] = false;
+  edit["inputs"][1]["processing"] = true;
+  r = f.put("/api/stations/" + id, edit);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  cfg = f.get("/api/config");
+  CHECK(cfg["stations"][0]["inputs"][0]["processing"] == false);
+  CHECK(cfg["stations"][0]["inputs"][1]["processing"] == true);
+  CHECK(f.file()["stations"][0]["processing"]["sources"]["aes67"] == true);
+
+  // none: sources.aes67 follows, although the client still sends the old value
+  edit["inputs"][1]["processing"] = false;
+  edit["processing"] = {{"sources", {{"aes67", true}}}};
+  r = f.put("/api/stations/" + id, edit);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["stations"][0]["inputs"][1]["processing"] == false);
+  CHECK(f.file()["stations"][0]["processing"]["sources"]["aes67"] == false);
+
+  // a wrong type is refused with the field path, nothing changes
+  edit["inputs"][1]["processing"] = "tak";
+  r = f.put("/api/stations/" + id, edit);
+  CHECK(r->status == 400);
+  CHECK_MESSAGE(r->body.find("inputs[1].processing") != std::string::npos, r->body);
+  CHECK(f.file()["stations"][0]["inputs"][1]["processing"] == false);
+
+  // an old client that sends no per-input key and "sources.aes67": true processes every input
+  json old = two_input_station("Stary klient", false, false);
+  for (json& in : old["inputs"]) in.erase("processing");
+  old["processing"] = {{"enabled", false}, {"sources", {{"aes67", true}, {"icecast", false}}}};
+  r = f.post("/api/stations", old);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  cfg = f.get("/api/config");
+  CHECK(cfg["stations"][1]["inputs"][0]["processing"] == true);
+  CHECK(cfg["stations"][1]["inputs"][1]["processing"] == true);
+}
+
+TEST_CASE("encoder HTTP: the status lists processed_inputs in the processing object") {
+  Fixture f;
+  f.setup_and_login();
+  json st = two_input_station("Radio Status", true, false);
+  st["enabled"] = true;
+  auto r = f.post("/api/stations", st);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json p;
+  REQUIRE(wait_for(
+      [&] {
+        const json s = f.get("/api/status");
+        if (s["stations"].size() != 1 || s["stations"][0]["running"] != true) return false;
+        p = s["stations"][0]["processing"];
+        return true;
+      },
+      10000));
+  REQUIRE(p.contains("processed_inputs"));
+  CHECK(p["processed_inputs"].is_array());  // the engine fills it in; without processing it is empty
+  CHECK(p["processed_inputs"].empty());
+}
+
+TEST_CASE("encoder HTTP: export and import carry the processing flag of an input, and a change shows in the preview") {
+  json exported;
+  {
+    Fixture a;
+    a.setup_and_login();
+    REQUIRE(a.post("/api/stations", two_input_station("Radio Jeden", false, true))->status == 200);
+    exported = json::parse(a.client->Get("/api/config/export", a.auth)->body);
+  }
+  REQUIRE(exported["stations"].size() == 1);
+  CHECK(exported["stations"][0]["inputs"][0]["processing"] == false);
+  CHECK(exported["stations"][0]["inputs"][1]["processing"] == true);
+  CHECK(exported["stations"][0]["processing"]["sources"]["aes67"] == true);
+
+  Fixture b;
+  b.setup_and_login();
+  auto done = b.client->Post("/api/config/import", b.auth, exported.dump(), "application/json");
+  REQUIRE(done);
+  REQUIRE_MESSAGE(done->status == 200, done->body);
+  CHECK(b.file()["stations"][0]["inputs"][0]["processing"] == false);
+  CHECK(b.file()["stations"][0]["inputs"][1]["processing"] == true);
+  CHECK_FALSE(b.engine.config().stations[0].inputs[0].processing);
+  CHECK(b.engine.config().stations[0].inputs[1].processing);
+
+  // a file that differs only in one input's flag: that station is listed as changed
+  json file = exported;
+  file["stations"][0]["inputs"][0]["processing"] = true;
+  auto dry = b.client->Post("/api/config/import?dry_run=1", b.auth, file.dump(), "application/json");
+  REQUIRE(dry);
+  REQUIRE_MESSAGE(dry->status == 200, dry->body);
+  json p = json::parse(dry->body);
+  CHECK(p["ok"] == true);
+  CHECK(p["stations"]["added"].empty());
+  CHECK(p["stations"]["removed"].empty());
+  CHECK(p["stations"]["changed"] == json::array({"Radio Jeden"}));
+
+  // a 1.5 export (no per-input key, sources.aes67 on) imports with every AES input processed
+  json old = exported;
+  for (json& in : old["stations"][0]["inputs"]) in.erase("processing");
+  old["stations"][0]["processing"]["sources"]["aes67"] = true;
+  auto imported = b.client->Post("/api/config/import", b.auth, old.dump(), "application/json");
+  REQUIRE(imported);
+  REQUIRE_MESSAGE(imported->status == 200, imported->body);
+  CHECK(b.file()["stations"][0]["inputs"][0]["processing"] == true);
+  CHECK(b.file()["stations"][0]["inputs"][1]["processing"] == true);
 }
 
 TEST_CASE("encoder HTTP: import preview lists added, changed and removed stations and the settings it changes") {

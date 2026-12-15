@@ -271,7 +271,8 @@ json to_json(const EncoderConfig& c, bool api) {
                         {"gain_db", in.gain_db},
                         {"delay_s", in.delay_s},
                         {"latency_us", in.latency_us},
-                        {"meter", in.meter}});
+                        {"meter", in.meter},
+                        {"processing", in.processing}});
     for (const auto& s : st.streams) {
       json sj = {{"id", s.id},
                  {"enabled", s.enabled},
@@ -287,8 +288,11 @@ json to_json(const EncoderConfig& c, bool api) {
       if (api) sj["password_set"] = !s.password.empty();
       streams.push_back(std::move(sj));
     }
+    // "aes67" is written as "any input is processed": a 1.5 reader then processes all AES inputs
+    const bool any_input_processed =
+        std::any_of(st.inputs.begin(), st.inputs.end(), [](const InputConfig& in) { return in.processing; });
     json processing = {{"enabled", st.processing.enabled},
-                       {"sources", {{"aes67", st.processing.sources.aes67}, {"icecast", st.processing.sources.icecast}}},
+                       {"sources", {{"aes67", any_input_processed}, {"icecast", st.processing.sources.icecast}}},
                        {"license_key", api ? std::string() : st.processing.license_key},
                        {"preset", st.processing.preset},
                        {"web_port_slot", st.processing.web_port_slot}};
@@ -446,6 +450,7 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
       read_field(sj, "name", st.name, sp);
       read_field(sj, "enabled", st.enabled, sp);
       read_field(sj, "meter_output", st.meter_output, sp);
+      bool any_input_has_processing_key = false;  // a 1.5 file has none: see the migration below
       read_array(sj, "inputs", sp, kMaxInputsPerStation * kParseLimitFactor, [&](size_t k, const json& ij) {
         InputConfig in;
         const std::string ip = input_path(i, k) + ".";
@@ -456,6 +461,8 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
         read_field(ij, "delay_s", in.delay_s, ip);
         read_field(ij, "latency_us", in.latency_us, ip);
         read_field(ij, "meter", in.meter, ip);
+        read_field(ij, "processing", in.processing, ip);
+        any_input_has_processing_key |= ij.contains("processing");
         st.inputs.push_back(std::move(in));
       });
       read_array(sj, "streams", sp, kMaxStreamsPerStation * kParseLimitFactor, [&](size_t k, const json& tj) {
@@ -500,6 +507,11 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
         read_field(pj, "license_key_clear", st.processing.license_key_clear, pp);
         read_field(pj, "web_port_slot", st.processing.web_port_slot, pp);
       });
+      // 1.6 migration: a station whose inputs carry no "processing" key (a 1.5 file, or one from before
+      // 1.4 whose processing.enabled became sources.aes67 above) processes every AES input when
+      // sources.aes67 is on, as 1.5 did
+      if (!any_input_has_processing_key && st.processing.sources.aes67)
+        for (auto& in : st.inputs) in.processing = true;
       read_object(sj, "aes67_output", sp, [&](const json& oj) {
         const std::string op = sp + "aes67_output.";
         read_field(oj, "enabled", st.aes67_output.enabled, op);
@@ -886,6 +898,9 @@ std::vector<std::string> normalize_config(EncoderConfig& c) {
     auto& st = c.stations[i];
     if (st.id.empty()) st.id = next_id(kStationIdPrefix, station_ids, next_station);
     c.next_station_number = next_station;
+    // derived: any AES input is processed (written to the file for a 1.5 reader; the engine never routes by it)
+    st.processing.sources.aes67 =
+        std::any_of(st.inputs.begin(), st.inputs.end(), [](const InputConfig& in) { return in.processing; });
     st.processing.license_key = trim_blanks(st.processing.license_key);
     st.processing.license_key_clear = false;
     if (const auto ip = parse_ipv4(st.aes67_output.address)) st.aes67_output.address = ipv4_to_string(*ip);  // canonical
