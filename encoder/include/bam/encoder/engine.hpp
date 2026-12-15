@@ -183,6 +183,8 @@ struct ProcessingStatus {
   std::string preset;    // the preset configured
   int retries = 0;       // automatic retries after "too slow" since the last good 10 minutes
   int64_t retry_in_s = -1;  // seconds to the next automatic retry; -1 when none is due
+  // What goes through Stereo Tool (1.6): the selected AES inputs' names in order, then "Icecast".
+  std::vector<std::string> processed_inputs;
 };
 
 // The AES67 output of a station (spec §3-§5).
