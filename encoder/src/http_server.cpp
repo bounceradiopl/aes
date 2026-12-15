@@ -645,6 +645,23 @@ void merge_block(json& station, const json& stored, const char* key) {
   block = std::move(merged);
 }
 
+// 1.6, ruling 1.6-R6: a station sent without the "processing" key on any input (a panel tab from
+// before the update, a 1.5 API client) would be migrated from sources.aes67 as a 1.5 file is, and
+// switch every input to processing. A save does not migrate: the inputs keep the flags the stored
+// station has (by position). The file load still migrates (config_from_json).
+void keep_input_processing(json& station, const json& stored) {
+  if (!station.contains("inputs") || !station["inputs"].is_array() || !stored.contains("inputs") || !stored["inputs"].is_array())
+    return;
+  auto has_key = [](const json& inputs) {
+    return std::any_of(inputs.begin(), inputs.end(), [](const json& in) { return in.is_object() && in.contains("processing"); });
+  };
+  if (has_key(station["inputs"]) || !has_key(stored["inputs"])) return;
+  json& sent = station["inputs"];
+  const json& old = stored["inputs"];
+  for (size_t i = 0; i < sent.size() && i < old.size(); ++i)
+    if (sent[i].is_object() && old[i].is_object() && old[i].contains("processing")) sent[i]["processing"] = old[i]["processing"];
+}
+
 // A station update without "processing", "source" or "icecast_input" keeps the stored block; a
 // partial one changes only the keys it has (e.g. {"enabled": false} keeps the preset, the slot and
 // the key). `stored` is the station's object of the API form. The Icecast input's password is not
@@ -657,6 +674,7 @@ void keep_station_parts(json& station, const json& stored) {
   merge_block(station, stored, "source");
   merge_block(station, stored, "icecast_input");
   merge_block(station, stored, "processing");
+  keep_input_processing(station, stored);
 }
 
 // A file name for a Content-Disposition header: Polish letters folded to ASCII, anything else

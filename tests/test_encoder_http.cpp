@@ -3212,6 +3212,52 @@ TEST_CASE("encoder HTTP: the processing flag of an input is saved, read back and
   CHECK(cfg["stations"][1]["inputs"][1]["processing"] == true);
 }
 
+TEST_CASE("encoder HTTP: a save without the per-input processing keys keeps the stored flags, a file load still migrates") {
+  Fixture f;
+  f.setup_and_login();
+  auto r = f.post("/api/stations", two_input_station("Stara karta", true, false));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const std::string id = json::parse(r->body)["id"];
+
+  // a panel tab from before the update (or a 1.5 client): no per-input key, sources.aes67 = true
+  json stale = two_input_station("Stara karta po zmianie", false, false);
+  for (json& in : stale["inputs"]) in.erase("processing");
+  stale["processing"] = {{"enabled", false}, {"sources", {{"aes67", true}, {"icecast", false}}}};
+  r = f.put("/api/stations/" + id, stale);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json cfg = f.get("/api/config");
+  CHECK(cfg["stations"][0]["name"] == "Stara karta po zmianie");  // the rest of the save went through
+  CHECK(cfg["stations"][0]["inputs"][0]["processing"] == true);
+  CHECK(cfg["stations"][0]["inputs"][1]["processing"] == false);  // not migrated to "every input"
+  CHECK(f.file()["stations"][0]["inputs"][1]["processing"] == false);
+  CHECK(f.file()["stations"][0]["processing"]["sources"]["aes67"] == true);  // derived: one input is processed
+
+  // the whole configuration saved the same way
+  stale["id"] = id;
+  stale["name"] = "Stara karta, cała konfiguracja";
+  r = f.put("/api/config", json{{"stations", json::array({stale})}});
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  cfg = f.get("/api/config");
+  CHECK(cfg["stations"][0]["name"] == "Stara karta, cała konfiguracja");
+  CHECK(cfg["stations"][0]["inputs"][0]["processing"] == true);
+  CHECK(cfg["stations"][0]["inputs"][1]["processing"] == false);
+
+  // a save that sends the keys is taken as it is
+  json keyed = two_input_station("Z kluczami", false, true);
+  r = f.put("/api/stations/" + id, keyed);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  cfg = f.get("/api/config");
+  CHECK(cfg["stations"][0]["inputs"][0]["processing"] == false);
+  CHECK(cfg["stations"][0]["inputs"][1]["processing"] == true);
+
+  // the file load migrates: the same body as a 1.5 file processes every input
+  std::string err;
+  auto loaded = be::config_from_json(json{{"version", 1}, {"stations", json::array({stale})}}.dump(), &err);
+  REQUIRE_MESSAGE(loaded, err);
+  CHECK(loaded->stations[0].inputs[0].processing);
+  CHECK(loaded->stations[0].inputs[1].processing);
+}
+
 TEST_CASE("encoder HTTP: the status lists processed_inputs in the processing object") {
   Fixture f;
   f.setup_and_login();
@@ -3745,6 +3791,7 @@ TEST_CASE("encoder HTTP: a preset that is not uploaded blocks processing only wh
   CHECK(f.get("/api/stereotool")["stations"][0]["processing_runs"] == false);
 
   st["processing"]["sources"]["aes67"] = true;
+  st["inputs"][0]["processing"] = true;  // 1.6: the inputs decide; a save without the key keeps the stored flag (ruling 1.6-R6)
   r = f.put("/api/stations/" + id, st);
   CHECK(r->status == 400);
   CHECK(json::parse(r->body)["issues"][0]["field"] == "stations[0].processing.preset");
