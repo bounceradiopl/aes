@@ -5,6 +5,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -181,13 +182,17 @@ class PtpClient {
 // one follows on from the last.
 class AudioQueue {
  public:
-  // `floats_per_frame`: 2 (stereo), or 4 for the processing worker (wet pair, then dry pair of a frame).
-  explicit AudioQueue(size_t capacity_frames, size_t floats_per_frame = 2);
+  // `paired`: the processing worker's queue, 4 floats per frame (the wet pair, then the dry pair of a
+  // frame, fed by push_pair); false: a stereo queue, 2 floats per frame.
+  explicit AudioQueue(size_t capacity_frames, bool paired = false);
   void push(const float* stereo, size_t frames) { put(stereo, frames, false, 0); }
   void push(const float* stereo, size_t frames, uint64_t pos) { put(stereo, frames, true, pos); }
-  // A queue of 4 floats per frame (the processing worker's): the wet pair and the dry pair of each
-  // frame go in together, in one step (`dry` null: silent), so the two never part.
-  void push_pair(const float* wet, const float* dry, size_t frames, uint64_t pos) { put(wet, frames, true, pos, dry); }
+  // Only for a paired queue (asserted): the wet pair and the dry pair of each frame go in together,
+  // in one step (`dry` null: silent), so the two never part.
+  void push_pair(const float* wet, const float* dry, size_t frames, uint64_t pos) {
+    assert(paired_);
+    put(wet, frames, true, pos, dry);
+  }
   // Waits up to wait_ms for frames, then takes up to max_frames; 0 when none (or woken).
   size_t pop(float* out, size_t max_frames, int wait_ms, uint64_t* pos = nullptr);
   void wake();  // makes a waiting pop() return
@@ -210,7 +215,8 @@ class AudioQueue {
   std::condition_variable cv_;
   std::vector<float> ring_;
   const size_t capacity_;
-  const size_t stride_;  // floats per frame
+  const bool paired_;    // wet and dry pair per frame
+  const size_t stride_;  // floats per frame: 4 paired, else 2
   size_t head_ = 0;  // oldest frame
   size_t size_ = 0;
   bool woken_ = false;

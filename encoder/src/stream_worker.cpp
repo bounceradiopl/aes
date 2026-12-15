@@ -31,20 +31,19 @@ const char* library_name(Codec c) {
 
 // ---- AudioQueue ----
 
-AudioQueue::AudioQueue(size_t capacity_frames, size_t floats_per_frame)
-    : ring_(capacity_frames * floats_per_frame), capacity_(capacity_frames), stride_(floats_per_frame) {}
+AudioQueue::AudioQueue(size_t capacity_frames, bool paired)
+    : ring_(capacity_frames * (paired ? 4 : 2)), capacity_(capacity_frames), paired_(paired), stride_(paired ? 4 : 2) {}
 
 void AudioQueue::put(const float* stereo, size_t frames, bool has_pos, uint64_t pos, const float* dry) {
   if (capacity_ == 0 || frames == 0) return;
-  // a pair push (stride 4): `stereo` and `dry` are separate stereo blocks, interleaved in the ring
-  const bool pair = stride_ == 4;
-  const size_t in_stride = pair ? 2 : stride_;
+  // a paired queue: `stereo` and `dry` are separate stereo blocks, interleaved in the ring
+  const bool pair = paired_;
   {
     std::lock_guard lock(m_);
     if (!has_pos) pos = tail_pos_;
     if (frames > capacity_) {  // only the newest capacity_ frames can stay
       dropped_.fetch_add(frames - capacity_, std::memory_order_relaxed);
-      stereo += (frames - capacity_) * in_stride;
+      stereo += (frames - capacity_) * 2;
       if (dry) dry += (frames - capacity_) * 2;
       pos += frames - capacity_;
       frames = capacity_;

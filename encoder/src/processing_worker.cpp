@@ -393,7 +393,7 @@ void st_main(std::shared_ptr<Core> c) {
 
 ProcessingWorker::ProcessingWorker(const ProcessingSettings& s, std::string station_id)
     : station_id_(std::move(station_id)),
-      in_(kQueueFrames, kQueueFloatsPerFrame),
+      in_(kQueueFrames, true),
       core_(std::make_shared<Core>()),
       output_tap_(s.output_tap) {
   // before the output thread exists: its first block already has somewhere to go
