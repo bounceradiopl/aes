@@ -31,16 +31,21 @@ const char* library_name(Codec c) {
 
 // ---- AudioQueue ----
 
-AudioQueue::AudioQueue(size_t capacity_frames) : ring_(capacity_frames * 2), capacity_(capacity_frames) {}
+AudioQueue::AudioQueue(size_t capacity_frames, size_t floats_per_frame)
+    : ring_(capacity_frames * floats_per_frame), capacity_(capacity_frames), stride_(floats_per_frame) {}
 
-void AudioQueue::put(const float* stereo, size_t frames, bool has_pos, uint64_t pos) {
+void AudioQueue::put(const float* stereo, size_t frames, bool has_pos, uint64_t pos, const float* dry) {
   if (capacity_ == 0 || frames == 0) return;
+  // a pair push (stride 4): `stereo` and `dry` are separate stereo blocks, interleaved in the ring
+  const bool pair = stride_ == 4;
+  const size_t in_stride = pair ? 2 : stride_;
   {
     std::lock_guard lock(m_);
     if (!has_pos) pos = tail_pos_;
     if (frames > capacity_) {  // only the newest capacity_ frames can stay
       dropped_.fetch_add(frames - capacity_, std::memory_order_relaxed);
-      stereo += (frames - capacity_) * 2;
+      stereo += (frames - capacity_) * in_stride;
+      if (dry) dry += (frames - capacity_) * 2;
       pos += frames - capacity_;
       frames = capacity_;
     }
@@ -54,8 +59,22 @@ void AudioQueue::put(const float* stereo, size_t frames, bool has_pos, uint64_t 
     tail_pos_ = pos + frames;
     size_t tail = (head_ + size_) % capacity_;
     const size_t first = std::min(frames, capacity_ - tail);
-    std::memcpy(ring_.data() + tail * 2, stereo, first * 2 * sizeof(float));
-    if (first < frames) std::memcpy(ring_.data(), stereo + first * 2, (frames - first) * 2 * sizeof(float));
+    if (pair) {
+      auto interleave = [&](size_t at, size_t from, size_t n) {
+        float* q = ring_.data() + at * 4;
+        for (size_t k = 0; k < n; ++k, q += 4) {
+          q[0] = stereo[(from + k) * 2];
+          q[1] = stereo[(from + k) * 2 + 1];
+          q[2] = dry ? dry[(from + k) * 2] : 0.0f;
+          q[3] = dry ? dry[(from + k) * 2 + 1] : 0.0f;
+        }
+      };
+      interleave(tail, 0, first);
+      if (first < frames) interleave(0, first, frames - first);
+    } else {
+      std::memcpy(ring_.data() + tail * stride_, stereo, first * stride_ * sizeof(float));
+      if (first < frames) std::memcpy(ring_.data(), stereo + first * stride_, (frames - first) * stride_ * sizeof(float));
+    }
     size_ += frames;
   }
   cv_.notify_one();
@@ -85,8 +104,8 @@ size_t AudioQueue::pop(float* out, size_t max_frames, int wait_ms, uint64_t* pos
   if (jumps_n_ > 0) n = std::min(n, size_t(jumps_[jump_first_].index - head_index_));  // up to the next jump
   if (pos) *pos = head_pos_;
   const size_t first = std::min(n, capacity_ - head_);
-  std::memcpy(out, ring_.data() + head_ * 2, first * 2 * sizeof(float));
-  if (first < n) std::memcpy(out + first * 2, ring_.data(), (n - first) * 2 * sizeof(float));
+  std::memcpy(out, ring_.data() + head_ * stride_, first * stride_ * sizeof(float));
+  if (first < n) std::memcpy(out + first * stride_, ring_.data(), (n - first) * stride_ * sizeof(float));
   head_ = n == 0 ? head_ : (head_ + n) % capacity_;
   size_ -= n;
   advance(n);

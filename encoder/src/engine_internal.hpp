@@ -181,9 +181,13 @@ class PtpClient {
 // one follows on from the last.
 class AudioQueue {
  public:
-  explicit AudioQueue(size_t capacity_frames);
+  // `floats_per_frame`: 2 (stereo), or 4 for the processing worker (wet pair, then dry pair of a frame).
+  explicit AudioQueue(size_t capacity_frames, size_t floats_per_frame = 2);
   void push(const float* stereo, size_t frames) { put(stereo, frames, false, 0); }
   void push(const float* stereo, size_t frames, uint64_t pos) { put(stereo, frames, true, pos); }
+  // A queue of 4 floats per frame (the processing worker's): the wet pair and the dry pair of each
+  // frame go in together, in one step (`dry` null: silent), so the two never part.
+  void push_pair(const float* wet, const float* dry, size_t frames, uint64_t pos) { put(wet, frames, true, pos, dry); }
   // Waits up to wait_ms for frames, then takes up to max_frames; 0 when none (or woken).
   size_t pop(float* out, size_t max_frames, int wait_ms, uint64_t* pos = nullptr);
   void wake();  // makes a waiting pop() return
@@ -198,7 +202,7 @@ class AudioQueue {
     uint64_t index = 0, pos = 0;
   };
   static constexpr size_t kJumps = 32;  // more waiting drops the frames before the oldest
-  void put(const float* stereo, size_t frames, bool has_pos, uint64_t pos);
+  void put(const float* stereo, size_t frames, bool has_pos, uint64_t pos, const float* dry = nullptr);
   void drop_oldest(size_t frames);  // under m_
   void advance(size_t frames);      // under m_: the head moved on
 
@@ -206,6 +210,7 @@ class AudioQueue {
   std::condition_variable cv_;
   std::vector<float> ring_;
   const size_t capacity_;
+  const size_t stride_;  // floats per frame
   size_t head_ = 0;  // oldest frame
   size_t size_ = 0;
   bool woken_ = false;
@@ -360,6 +365,15 @@ struct ProcessingEvent {
 // call; the output thread never waits on Stereo Tool for more than kMaxBehindNs, so a stuck or
 // slow Stereo Tool ends in the bypass, not in silence.
 //
+// Processing per input (1.6): the station hands over two stereo blocks per tick, the wet one (the
+// selected inputs) and the dry one (the others), at the same positions; they travel in one queue.
+// The output is `Stereo Tool(wet) + dry`: every ring is indexed by input frame, so the dry signal
+// is delayed by exactly the delay of the processed wet signal. In every state (bypass, crossfade
+// to or from processing) the output is the wet path (processed, unprocessed or the crossfade of
+// both) plus the dry signal on that same delay: only the wet part is ever crossfaded, and the
+// output is never silent. Without a dry block (null: the all-selected station) nothing is added,
+// and the output is the one of 1.5 bit for bit.
+//
 // Timing: both paths are delayed by the same delay_frames() = Stereo Tool latency + kRampFrames
 // (the margin lets every switch away from Stereo Tool crossfade over kRampFrames, even when the
 // failed block itself never came back). The delay is 0 until the latency is known and never
@@ -406,8 +420,12 @@ class ProcessingWorker {
   ProcessingWorker& operator=(const ProcessingWorker&) = delete;
 
   // Station thread: hands over a block of the mix (copies only, never waits on Stereo Tool);
-  // `pos` is the mix position of its first frame.
-  void push(const float* stereo, size_t frames, uint64_t pos) { in_.push(stereo, frames, pos); }
+  // `pos` is the mix position of its first frame. `wet` goes through Stereo Tool; `dry` (null:
+  // silent, the case of a station whose selected inputs are all its inputs) is the rest of the mix at
+  // the same positions: it is delayed by the same delay as the processed signal and added to it,
+  // frame for frame, and Stereo Tool never touches it (1.6, processing per input).
+  void push(const float* wet, const float* dry, size_t frames, uint64_t pos);
+  void push(const float* wet, size_t frames, uint64_t pos) { push(wet, nullptr, frames, pos); }
   // Any thread: the streams the output goes to, taken by the output thread at its next block;
   // lists it let go of are released here (on the caller's thread), or by stop().
   void set_streams(std::vector<std::shared_ptr<StreamWorker>> streams);
@@ -529,7 +547,10 @@ class ProcessingWorker {
   // output thread only
   std::shared_ptr<const std::vector<std::shared_ptr<StreamWorker>>> streams_;
   std::shared_ptr<Aes67Output> aes67_;
-  std::vector<float> block_, dry_, proc_, out_;  // dry_/proc_: rings indexed by input frame
+  // wet_/dry_/proc_: rings indexed by input frame: the wet signal as it came in (the bypass), the dry
+  // signal, and the wet signal after Stereo Tool. quad_: a block from the queue, wet pair then dry pair
+  // per frame; block_: its wet half, the block handed to Stereo Tool.
+  std::vector<float> block_, quad_, wet_, dry_, proc_, out_;
   std::vector<uint64_t> at_;   // ring indexed by input frame: its mix position
   int64_t written_ = 0;        // input frames in dry_ so far (the next input frame's index)
   int64_t emitted_ = 0;        // the next input frame to emit
@@ -583,6 +604,9 @@ struct StationPlan {
     std::shared_ptr<DelayLine> delay;  // kept across plans while the input stays enabled
     double gain = 1.0;                 // linear
     double delay_s = 0;
+    // InputConfig::processing: the input goes to the wet bus (Stereo Tool) while the plan has a
+    // processing worker; every other input to the dry bus. Without a worker it makes no difference.
+    bool processing = false;
   };
   // The enabled inputs in any order; an input's identity is its delay line (see Station).
   std::array<std::shared_ptr<const Input>, kStationInputs> inputs;
@@ -593,10 +617,13 @@ struct StationPlan {
     std::shared_ptr<DelayLine> delay;  // its own, 23 MB, kept while the same input stays
     double gain = 1.0;                 // linear
     double delay_s = 0;
+    bool processing = false;           // ProcessingSources::icecast: wet bus, as Input::processing
   };
   std::shared_ptr<const Icecast> icecast;  // null: no Icecast input
   // Where the mix goes: the processing worker when there is one (it feeds the streams), else
-  // straight to the streams (the 1.0 path, bit for bit).
+  // straight to the streams (the 1.0 path, bit for bit). With a worker the station hands it two
+  // buses (Station): the wet one (the inputs with `processing`, and the Icecast input when it has
+  // it) and the dry one (the rest).
   std::shared_ptr<ProcessingWorker> processing;
   std::vector<std::shared_ptr<StreamWorker>> streams;
   // The station's AES67 output, null: none (the 1.1 path). Written here only without processing
@@ -665,11 +692,12 @@ class Station {
     double gain = -1;
     double delay_s = -1;
     bool leaving = false;
+    bool wet = true;  // on the wet bus (the dry bus gets what is not)
   };
   void run();
   void take_plan();
   void place_joins();  // gives plan inputs not playing yet a free slot (fade in)
-  void apply_settings(int slot, const StationPlan::Input& w);
+  void apply_settings(int slot, const StationPlan::Input& w, bool routed);
   void retire(std::shared_ptr<const void> p);
   void process(uint64_t from, size_t frames);
   void publish_meters();
@@ -685,7 +713,10 @@ class Station {
   void apply_icecast_settings(const StationPlan::Icecast& w);
   bool source_stage_idle() const;
   const float* pull_icecast(size_t frames);  // the signal for the crossfade, gain applied
-  void mix_source(size_t frames);
+  // `dry`: the dry bus block, null while it is silent. Returns the bus it ended up in (dry_mix_, or
+  // null when it is still silent).
+  float* mix_source(size_t frames, bool have_dry);
+  void note_mix_peaks(const float* wet, const float* dry, size_t frames);
 
   const ClockSource& clock_;
   const int64_t started_ns_;
@@ -698,10 +729,15 @@ class Station {
   // station thread only
   std::shared_ptr<const StationPlan> plan_;
   std::array<Active, kStationInputs> active_;
-  StationMixer mixer_;
+  // The AES67 inputs on two buses: mixer_ has the wet ones (all of them while the station feeds the
+  // streams itself), dry_mixer_ the others. Each input's gain ramp in one mixer goes down while the
+  // one in the other goes up (set_gain 0 / gain), so a change of bus is a pair of complementary
+  // ramps over kRampFrames. dry_mixer_ runs only while some input is heard in it.
+  StationMixer mixer_, dry_mixer_;
   std::array<std::vector<int32_t>, 2> pcm_;                 // kPassFrames per side
   std::array<std::vector<float>, kStationInputs> in_;      // kPassFrames stereo per input
-  std::vector<float> mix_;                                  // kPassFrames stereo
+  std::vector<float> mix_;                                  // kPassFrames stereo: the wet bus
+  std::vector<float> dry_mix_;                              // kPassFrames stereo: the dry bus
   GainRamp out_{1.0};       // the output level (StationPlan::fade_in); 1 except while fading in
   uint64_t fade_in_ = 0;    // the plan value it last faded in for
   uint64_t pos_ = 0;  // next timeline sample to mix
@@ -715,6 +751,7 @@ class Station {
   GainRamp src_aes_{1.0}, src_ice_{0.0};  // the crossfade pair
   GainRamp ice_edge_{0.0};  // 1 while the Icecast input has a signal: the fade of its edges
   GainRamp ice_gain_{0.0};  // the input's gain (0 while leaving)
+  GainRamp ice_wet_{1.0};   // the share of the Icecast signal on the wet bus (the rest goes to the dry bus)
   std::vector<float> ice_work_;  // kRampFrames + kPassFrames stereo: the held tail, then a pull
   std::array<float, size_t(kRampFrames) * 2> ice_tail_{};  // the last kRampFrames of the pull before
   std::array<float, 2> ice_acc_{};     // the 50 ms window's peaks (before gain)

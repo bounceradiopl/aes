@@ -4,6 +4,12 @@
 // inputs and hands the mix to the queue of each stream worker. It never blocks on I/O, never
 // allocates, and never releases what it lets go of: replaced plans and inputs go to a graveyard
 // emptied by the API thread.
+//
+// Processing per input (Bounce Encoder 1.6): while the plan has a processing worker the station
+// mixes two buses at the same mix position, the wet one (the inputs selected for Stereo Tool) and
+// the dry one (the others), and hands both to the worker. Without a worker (or while the playing
+// source has no selected input) every input is on the wet bus and the dry bus stays silent: the
+// station sums both and feeds the streams itself, exactly as before 1.6.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -41,6 +47,7 @@ Station::Station(const ClockSource& clock, std::shared_ptr<const StationPlan> pl
   for (auto& p : pcm_) p.assign(kPassFrames, 0);
   for (auto& b : in_) b.assign(size_t(kPassFrames) * 2, 0.0f);
   mix_.assign(size_t(kPassFrames) * 2, 0.0f);
+  dry_mix_.assign(size_t(kPassFrames) * 2, 0.0f);
   ice_work_.assign((size_t(kRampFrames) + kPassFrames) * 2, 0.0f);
   thread_ = std::thread([this] { run(); });
 }
@@ -96,16 +103,22 @@ static const std::shared_ptr<const StationPlan::Input>* same_input(const Station
   return nullptr;
 }
 
-void Station::apply_settings(int slot, const StationPlan::Input& w) {
-  // only changed values reach the delay line and the mixer (a repeated set would re-fade)
+void Station::apply_settings(int slot, const StationPlan::Input& w, bool routed) {
+  // only changed values reach the delay line and the mixers (a repeated set would re-fade)
   Active& a = active_[slot];
   if (w.delay_s != a.delay_s) {
     w.delay->set_delay_seconds(w.delay_s);
     a.delay_s = w.delay_s;
   }
-  if (w.gain != a.gain) {
-    mixer_.set_gain(slot, w.gain);
+  // Which bus the input is on: the wet one, unless a worker is there and the input is not selected.
+  // The input's gain goes to the bus it is on, 0 to the other: the two ramps (over kRampFrames, from
+  // the levels reached) are complementary, so a change of bus makes no step, repeats and skips nothing.
+  const bool wet = !routed || w.processing;
+  if (w.gain != a.gain || wet != a.wet) {
+    mixer_.set_gain(slot, wet ? w.gain : 0.0);
+    dry_mixer_.set_gain(slot, wet ? 0.0 : w.gain);
     a.gain = w.gain;
+    a.wet = wet;
   }
 }
 
@@ -120,21 +133,24 @@ void Station::take_plan() {
   // An input is the same input as long as its delay line is (the engine keys it by its SDP):
   // its settings change in place. One no longer in the plan leaves: it fades out over
   // kRampFrames, still feeding its delay line, and frees its slot once inaudible.
+  const bool routed = next->processing != nullptr;
   for (int i = 0; i < kStationInputs; ++i) {
     Active& a = active_[i];
     if (!a.input) continue;
     if (const auto* w = same_input(*next, a.input->delay.get())) {
-      apply_settings(i, **w);
+      apply_settings(i, **w, routed);
       if (a.input != *w) {
         retire(std::move(a.input));
         a.input = *w;  // e.g. the same input on a new socket (a retried receiver)
       }
       if (a.leaving) {  // back before it had faded out
         mixer_.set_enabled(i, true);
+        dry_mixer_.set_enabled(i, true);
         a.leaving = false;
       }
     } else if (!a.leaving) {
       mixer_.set_enabled(i, false);
+      dry_mixer_.set_enabled(i, false);
       a.leaving = true;
     }
   }
@@ -178,6 +194,7 @@ void Station::place_icecast_join() {
   ice_tail_.fill(0.0f);
   ice_edge_ = GainRamp(0.0);
   ice_gain_ = GainRamp(0.0);  // fades in from silence
+  ice_wet_ = GainRamp(!plan_->processing || ice_.plan->processing ? 1.0 : 0.0);  // on its bus from the start
   apply_icecast_settings(*ice_.plan);
 }
 
@@ -206,8 +223,9 @@ void Station::place_joins() {
     a = Active{};
     a.input = w;
     owner_[free].store(w->delay.get(), std::memory_order_relaxed);
-    apply_settings(free, *w);
+    apply_settings(free, *w, plan_->processing != nullptr);
     mixer_.set_enabled(free, true);  // fades in from silence (a fresh delay line)
+    dry_mixer_.set_enabled(free, true);
   }
 }
 
@@ -273,10 +291,15 @@ void Station::process(uint64_t from, size_t frames) {
     inputs[i] = buf;
   }
   mixer_.mix(inputs, frames, mix_.data());
+  // the dry bus: only while some input is heard on it (or still fading in or out of it); else it is
+  // silent and costs nothing (a station with every input selected, or none of them, never runs it)
+  bool dry_heard = false;
+  for (int i = 0; i < kStationInputs; ++i) dry_heard = dry_heard || dry_mixer_.audible(i);
+  if (dry_heard) dry_mixer_.mix(inputs, frames, dry_mix_.data());
   bool freed = false;
   for (int i = 0; i < kStationInputs; ++i) {
     Active& a = active_[i];
-    if (a.leaving && !mixer_.audible(i)) {  // faded out: let go of it
+    if (a.leaving && !mixer_.audible(i) && !dry_mixer_.audible(i)) {  // faded out: let go of it
       retire(std::move(a.input));
       a = Active{};
       owner_[i].store(nullptr, std::memory_order_relaxed);
@@ -284,22 +307,31 @@ void Station::process(uint64_t from, size_t frames) {
     }
   }
   if (freed) place_joins();
-  if (!source_stage_idle()) mix_source(frames);
+  float* wet = mix_.data();
+  float* dry = dry_heard ? dry_mix_.data() : nullptr;  // null: silent
+  const bool staged = !source_stage_idle();
+  if (staged) dry = mix_source(frames, dry != nullptr);
+  // the station's mix as the meters see it: wet and dry together (the mixer measured the wet bus alone)
+  if (staged || dry || mix_acc_used_) note_mix_peaks(wet, dry, frames);
   if (out_.ramping()) {
-    float* m = mix_.data();
     for (size_t f = 0; f < frames; ++f) {
       const double g = out_.next();
-      m[f * 2] = static_cast<float>(g * double(m[f * 2]));
-      m[f * 2 + 1] = static_cast<float>(g * double(m[f * 2 + 1]));
+      for (int s = 0; s < 2; ++s) {
+        wet[f * 2 + s] = static_cast<float>(g * double(wet[f * 2 + s]));
+        if (dry) dry[f * 2 + s] = static_cast<float>(g * double(dry[f * 2 + s]));
+      }
     }
   }
   if (plan_->processing) {
-    plan_->processing->push(mix_.data(), frames, from);  // a copy into its queue: never waits on Stereo Tool
+    plan_->processing->push(wet, dry, frames, from);  // a copy into its queue: never waits on Stereo Tool
   } else {
-    for (const auto& stream : plan_->streams) stream->push(mix_.data(), frames);
+    // the station's own path: both buses sum into the one signal (the dry bus is empty at rest)
+    if (dry)
+      for (size_t k = 0; k < frames * 2; ++k) wet[k] += dry[k];
+    for (const auto& stream : plan_->streams) stream->push(wet, frames);
     // the one writer of the AES67 output now: a worker switched away from has faded out before
     // this plan was published (ProcessingWorker::set_aes67)
-    if (plan_->aes67) plan_->aes67->write(mix_.data(), frames, from);
+    if (plan_->aes67) plan_->aes67->write(wet, frames, from);
   }
 
   frames_since_peaks_ += frames;
@@ -352,32 +384,36 @@ const float* Station::pull_icecast(size_t frames) {
   return c;
 }
 
-// The crossfade of the AES67 mix (mix_) and the Icecast signal into mix_: the two ramps follow the
-// engine's source and add up to 1 at every frame.
-void Station::mix_source(size_t frames) {
+// The crossfade of the AES67 mix (mix_) and the Icecast signal into the two buses: the two ramps
+// follow the engine's source and add up to 1 at every frame. Each source's part goes to the bus its
+// selection names (the Icecast input by ice_wet_: its share of the wet bus, the rest of the dry
+// bus; the two shares add up to 1 at every frame as well, also while the selection changes).
+// `have_dry`: dry_mix_ holds the AES67 inputs of the dry bus. Returns dry_mix_ when the dry bus has
+// a signal after this (it is then filled), else null.
+float* Station::mix_source(size_t frames, bool have_dry) {
   const bool ice_wanted = source_target_.load(std::memory_order_relaxed) == int(StationSource::Icecast);
   src_aes_.set_target(ice_wanted ? 0.0 : 1.0);
   src_ice_.set_target(ice_wanted ? 1.0 : 0.0);
   const float* ice = pull_icecast(frames);
+  if (ice_.plan) ice_wet_.set_target(!plan_->processing || ice_.plan->processing ? 1.0 : 0.0);
   float* m = mix_.data();
+  float* d = dry_mix_.data();
+  // The Icecast signal needs the dry bus while a part of it is there (or on its way).
+  const bool ice_dry = ice && (ice_wet_.level() != 1.0 || ice_wet_.ramping());
+  if (ice_dry && !have_dry) std::fill(d, d + frames * 2, 0.0f);
+  have_dry = have_dry || ice_dry;
   if (src_aes_.level() != 1.0 || src_aes_.ramping() || src_ice_.level() != 0.0 || src_ice_.ramping()) {
     for (size_t f = 0; f < frames; ++f) {
-      const double a = src_aes_.next(), b = src_ice_.next();
+      const double a = src_aes_.next(), b = src_ice_.next(), k = ice_wet_.next();
       for (int s = 0; s < 2; ++s) {
-        const double x = a * double(m[f * 2 + s]) + (ice ? b * double(ice[f * 2 + s]) : 0.0);
-        m[f * 2 + s] = static_cast<float>(x);
+        const double part = ice ? b * double(ice[f * 2 + s]) : 0.0;
+        m[f * 2 + s] = static_cast<float>(a * double(m[f * 2 + s]) + part * k);
+        if (have_dry) d[f * 2 + s] = static_cast<float>(a * double(d[f * 2 + s]) + part * (1.0 - k));
       }
     }
+  } else {
+    ice_wet_.skip(frames);  // the Icecast part is silent: its share still moves on
   }
-  // the mix as it now is (the mixer measured the AES67 mix alone)
-  float peak_l = 0.0f, peak_r = 0.0f;
-  for (size_t f = 0; f < frames; ++f) {
-    peak_l = std::max(peak_l, std::abs(m[f * 2]));
-    peak_r = std::max(peak_r, std::abs(m[f * 2 + 1]));
-  }
-  mix_acc_[0] = std::max(mix_acc_[0], peak_l);
-  mix_acc_[1] = std::max(mix_acc_[1], peak_r);
-  mix_acc_used_ = true;
   // an Icecast input that left has faded out: let go of it
   if (ice_.plan && ice_.leaving && ice_gain_.level() == 0.0 && !ice_gain_.ramping()) {
     retire(std::move(ice_.plan));
@@ -386,6 +422,21 @@ void Station::mix_source(size_t frames) {
     ice_acc_ = {};
     place_icecast_join();
   }
+  return have_dry ? d : nullptr;
+}
+
+// The peaks of the station's mix, wet and dry bus together.
+void Station::note_mix_peaks(const float* wet, const float* dry, size_t frames) {
+  float peak_l = 0.0f, peak_r = 0.0f;
+  for (size_t f = 0; f < frames; ++f) {
+    const float l = dry ? wet[f * 2] + dry[f * 2] : wet[f * 2];
+    const float r = dry ? wet[f * 2 + 1] + dry[f * 2 + 1] : wet[f * 2 + 1];
+    peak_l = std::max(peak_l, std::abs(l));
+    peak_r = std::max(peak_r, std::abs(r));
+  }
+  mix_acc_[0] = std::max(mix_acc_[0], peak_l);
+  mix_acc_[1] = std::max(mix_acc_[1], peak_r);
+  mix_acc_used_ = true;
 }
 
 // Every 50 ms: the window goes to the meter wall; the same peaks also fold into the status
