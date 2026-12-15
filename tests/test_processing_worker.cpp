@@ -1232,6 +1232,52 @@ TEST_CASE("processing: resume() brings a faded-out worker back, and faded_out() 
   CHECK(w.faded_out());
 }
 
+TEST_CASE("processing: fade_out() then resume() with a dry signal: the dry part plays on aligned, the wet part crossfades back in") {
+  UseFake use;
+  fake().set("gain", 0.5);
+  fake().set("latency", 300);
+  Collector col;
+  Input wet, dry;
+  wet.dc = 0.5f;   // processed 0.25, unprocessed 0.5
+  dry.hz = 311.0;  // never silent, and told apart from the wet part by its shape
+  PW w(settings(col), "fr");
+  bool running = false;
+  for (size_t fed = 0; fed < 48000 * 4 && !running; fed += 4800) {
+    running = w.status().state == be::ProcessingState::Running;
+    if (!running) feed2(w, wet, dry, 4800);
+  }
+  REQUIRE(running);
+  feed2(w, wet, dry, 9600);
+  w.fade_out();
+  for (int k = 0; k < 500 && !w.faded_out(); ++k) feed2(w, wet, dry, 480);
+  REQUIRE(w.faded_out());
+  feed2(w, wet, dry, 4800);  // the station's last pushes before it takes the plan: nothing comes out
+  w.resume();
+  feed2(w, wet, dry, 24000);
+  REQUIRE(wait_until([&] {
+    const auto pos = col.positions_copy();
+    return !pos.empty() && pos.back() + 1 + w.delay_frames() == kFeedBase + wet.frames();
+  }));
+  const auto out = col.copy();
+  const auto pos = col.positions_copy();
+  // the new session starts where the positions jump (what came while the worker was faded out is not delivered)
+  size_t start = 0;
+  for (size_t i = 1; i < pos.size() && start == 0; ++i)
+    if (pos[i] != pos[i - 1] + 1) start = i;
+  REQUIRE(start > 0);
+  for (size_t i = start + 1; i < pos.size(); ++i) REQUIRE(pos[i] == pos[i - 1] + 1);
+  const size_t from = size_t(pos[start] - kFeedBase);
+  const std::vector<float> wet_in(wet.in.begin() + std::ptrdiff_t(from * 2), wet.in.end());
+  const std::vector<float> dry_in(dry.in.begin() + std::ptrdiff_t(from * 2), dry.in.end());
+  const std::vector<float> after(out.begin() + std::ptrdiff_t(start * 2), out.end());
+  // every frame is (unprocessed, then a crossfade into processed) + the dry frame of the same input frame, at full level
+  const Path p = analyse(wet_in, after, std::vector<float>{0.5f}, false, &dry_in);
+  CHECK_MESSAGE(p.mismatches == 0, "first mismatch at frame " << p.first_mismatch);
+  REQUIRE(p.switches.size() == 1);
+  CHECK(p.switches[0].second);  // one crossfade, into processing
+  CHECK(w.status().state == be::ProcessingState::Running);
+}
+
 TEST_CASE("processing: a new preset is loaded into the running instance, aligned, with crossfades") {
   UseFake use;
   TempDir dir("reload");
