@@ -166,20 +166,26 @@ struct StationConfig {
   bool meter_output = false;  // shows the station's output on the meter wall (spec §4)
 };
 
-// Stereo Tool runs for the station: processing is configured and the station has a source that can
-// be routed through it, an ENABLED AES input with InputConfig::processing, or sources.icecast with
-// the Icecast input enabled (1.6 spec, ruling 1.6-R5). A flagged input that is disabled does not
-// play, so it builds no worker that could never be fed. ProcessingSources::aes67 is not read: it
-// is only what the config code derives for a 1.5 reader. The one rule the engine, the HTTP server
-// and config_warnings share.
+// Stereo Tool runs for the station (a worker exists): processing is configured and some input is
+// selected for it, any AES input with InputConfig::processing (enabled or not) or sources.icecast
+// (whatever the Icecast input's enabled state). Ruling 1.6-R7: enabling or disabling a selected
+// input never builds or stops Stereo Tool (as in 1.5); with every selected input off the worker
+// stays up, unfed ("źródło bez processingu"). ProcessingSources::aes67 is not read: it is only
+// what the config code derives for a 1.5 reader. The one rule the engine, the HTTP server and
+// config_warnings share.
+inline bool processing_runs(const StationConfig& st) {
+  if (!st.processing.enabled) return false;
+  if (st.processing.sources.icecast) return true;
+  for (const InputConfig& in : st.inputs)
+    if (in.processing) return true;
+  return false;
+}
+// Routing, not existence: the playing source AES67 is fed to the worker while at least one ENABLED
+// AES input has InputConfig::processing (a disabled input does not play).
 inline bool aes67_processing_routable(const StationConfig& st) {
   for (const InputConfig& in : st.inputs)
     if (in.enabled && in.processing) return true;
   return false;
-}
-inline bool processing_runs(const StationConfig& st) {
-  return st.processing.enabled &&
-         (aes67_processing_routable(st) || (st.processing.sources.icecast && st.icecast_input.enabled));
 }
 
 struct EncoderConfig {

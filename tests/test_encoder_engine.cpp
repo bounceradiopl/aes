@@ -2725,7 +2725,7 @@ be::EncoderConfig flagged_but_disabled_config(bool station_enabled) {
 }
 }  // namespace
 
-TEST_CASE("encoder engine: a flagged input that is disabled builds no Stereo Tool; enabling it builds the worker and routes it") {
+TEST_CASE("encoder engine: a flagged input that is disabled keeps the worker up, unfed; enabling it routes the same worker") {
   UseFake use;
   StDir dir("flagoff");
   be::EncoderConfig cfg = flagged_but_disabled_config(true);
@@ -2734,17 +2734,30 @@ TEST_CASE("encoder engine: a flagged input that is disabled builds no Stereo Too
   REQUIRE(engine.put_preset("P.sts", fake_preset(0.5, 64)).ok());
   std::string err;
   REQUIRE_MESSAGE(engine.start(cfg, &err), err);
-  // nothing can be routed: no worker, no instance, and the status says there is no source
-  REQUIRE(wait_for([&] { return processing_of(engine, "s1").state == be::ProcessingState::Bypass; }, 5000));
-  CHECK(processing_of(engine, "s1").reason_code == be::ProcessingReason::NoSource);
+  // the worker exists (ruling 1.6-R7) but nothing is routed to it: "źródło bez processingu"
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").state == be::ProcessingState::Bypass &&
+                                processing_of(engine, "s1").reason_code == be::ProcessingReason::SourceBypassed; }, 5000));
+  CHECK(fake().value("created") == 1);
+  CHECK(fake().value("live") == 1);
   CHECK(processing_of(engine, "s1").processed_inputs.empty());  // the flagged input does not play
-  CHECK(fake().value("created") == 0);
-  // AES 1 enabled: it plays, the worker is built and the station is routed through it
+  const int port = processing_of(engine, "s1").web_port;
+  const int64_t licence_checks = fake().value("license_calls");
+  // AES 1 enabled: it plays and is routed to the same worker: no new instance, no licence check, no new web port
   cfg.stations[0].inputs[0].enabled = true;
   engine.apply_config(ready(cfg));
-  REQUIRE(processing_running(engine, "s1"));
-  CHECK(fake().value("created") == 1);
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").reason_code != be::ProcessingReason::SourceBypassed; }, 5000));
   CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"Cisza"});
+  CHECK(fake().value("created") == 1);
+  CHECK(fake().value("license_calls") == licence_checks);
+  CHECK(processing_of(engine, "s1").web_port == port);
+  // and disabled again: the same worker, unfed again, never rebuilt
+  cfg.stations[0].inputs[0].enabled = false;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").reason_code == be::ProcessingReason::SourceBypassed; }, 5000));
+  CHECK(fake().value("created") == 1);
+  CHECK(fake().value("deleted") == 0);
+  CHECK(fake().value("license_calls") == licence_checks);
+  CHECK(processing_of(engine, "s1").web_port == port);
 }
 
 TEST_CASE("encoder engine: processed_inputs lists the Icecast input only when it is enabled, and an input without a name as AES n") {
@@ -5664,6 +5677,35 @@ TEST_CASE("encoder engine: processing per input: deselecting the last selected i
     CHECK(logged("źródło AES67 przetwarzane"));
     break;
   }
+}
+
+TEST_CASE("encoder engine: processing per input: deselecting everything stops Stereo Tool, selecting again starts a new instance; disabling a selected input never restarts it") {
+  TwoInputRig t("pi_stop", "239.69.191.16", 15318, true, false, false);  // AES 1 selected, no Icecast selection
+  auto& engine = t.rig.engine;
+  REQUIRE(processing_running(engine, "s1"));
+  CHECK(fake().value("created") == 1);
+  const long long licence_checks = fake().value("license_calls");
+  // disabling and enabling the selected input: the worker is kept (unfed while it is off), no restart
+  t.rig.cfg.stations[0].inputs[0].enabled = false;
+  engine.apply_config(ready(t.rig.cfg));
+  CHECK(wait_for([&] { return t.rig.bypassed_for_source(); }, 2000));
+  CHECK(fake().value("created") == 1);
+  CHECK(fake().value("live") == 1);
+  t.rig.cfg.stations[0].inputs[0].enabled = true;
+  engine.apply_config(ready(t.rig.cfg));
+  CHECK(wait_for([&] { return t.rig.running(); }, 2000));
+  CHECK(fake().value("created") == 1);
+  CHECK(fake().value("license_calls") == licence_checks);
+  // nothing selected any more (no AES input, no Icecast): Stereo Tool stops, the status says so
+  t.select(false, false, false);
+  CHECK(wait_for([&] { return fake().value("live") == 0; }, 3000));
+  CHECK(t.rig.proc().reason_code == be::ProcessingReason::NoSource);
+  CHECK(logged("wyłączony"));
+  // selected again: a new instance, with its licence check
+  t.select(true, false, false);
+  CHECK(wait_for([&] { return t.rig.running(); }, 10000));
+  CHECK(fake().value("created") == 2);
+  CHECK(fake().value("license_calls") > licence_checks);
 }
 
 TEST_CASE("encoder engine: processing per input: the route follows the inputs' flags, never ProcessingSources::aes67") {

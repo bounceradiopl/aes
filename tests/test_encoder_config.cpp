@@ -1863,7 +1863,7 @@ TEST_CASE("encoder config: sources.aes67 is derived from the inputs and written 
   CHECK(c.stations[0].processing.sources.aes67);
 }
 
-TEST_CASE("encoder config: processing_runs is one rule: an enabled input with the flag, or Icecast with its input enabled") {
+TEST_CASE("encoder config: processing_runs: a worker exists when any input has the flag (enabled or not) or sources.icecast is set; routing needs an enabled flagged input") {
   be::EncoderConfig c;
   c.stations.resize(1);
   be::StationConfig& st = c.stations[0];
@@ -1874,18 +1874,21 @@ TEST_CASE("encoder config: processing_runs is one rule: an enabled input with th
   st.inputs[1].processing = false;
   be::normalize_config(c);
   CHECK(st.processing.sources.aes67);  // derived: any flagged input, for a 1.5 reader (the spec)
-  CHECK_FALSE(be::processing_runs(st));  // but nothing can be routed: no worker
+  CHECK(be::processing_runs(st));  // the worker exists (1.6-R7): it stays up, unfed, whatever the input's enabled state
+  CHECK_FALSE(be::aes67_processing_routable(st));  // but nothing of AES67 can be routed to it
   st.inputs[0].enabled = true;
-  CHECK(be::processing_runs(st));  // the flagged input plays now
+  CHECK(be::processing_runs(st));
+  CHECK(be::aes67_processing_routable(st));  // the flagged input plays now: routed
   st.processing.enabled = false;
   CHECK_FALSE(be::processing_runs(st));
   st.processing.enabled = true;
   st.inputs[0].processing = false;
-  CHECK_FALSE(be::processing_runs(st));
-  // Icecast: needs sources.icecast and an enabled Icecast input
+  CHECK_FALSE(be::processing_runs(st));  // no input selected: no worker
+  CHECK_FALSE(be::aes67_processing_routable(st));
+  // Icecast: sources.icecast alone makes the worker, the Icecast input's enabled state does not matter
   st.processing.sources.icecast = true;
   st.icecast_input.enabled = false;
-  CHECK_FALSE(be::processing_runs(st));
+  CHECK(be::processing_runs(st));
   st.icecast_input.enabled = true;
   CHECK(be::processing_runs(st));
 }

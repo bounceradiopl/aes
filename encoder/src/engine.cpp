@@ -190,11 +190,12 @@ struct InputEntry {
 
 // The playing source `source` has an input selected for the processing (1.6 spec, "Routing"): the
 // Icecast input for Icecast, at least one enabled AES input with InputConfig::processing for AES67.
-// ProcessingSources::aes67 is only what the config code derives from those flags for a 1.5 reader:
-// never used here.
+// Whether the worker EXISTS is processing_runs() (ruling 1.6-R7): a flagged input that is disabled
+// keeps it up, unfed. ProcessingSources::aes67 is only what the config code derives from those
+// flags for a 1.5 reader: never used here.
 static bool source_processed(const StationConfig& sc, StationSource source) {
   if (source == StationSource::Icecast) return sc.processing.sources.icecast;
-  return aes67_processing_routable(sc);  // the rule processing_runs() shares (config.hpp)
+  return aes67_processing_routable(sc);  // config.hpp
 }
 
 // The Stereo Tool processing of a running station (none: worker null).
