@@ -645,10 +645,15 @@ void merge_block(json& station, const json& stored, const char* key) {
   block = std::move(merged);
 }
 
-// 1.6, ruling 1.6-R6: a station sent without the "processing" key on any input (a panel tab from
-// before the update, a 1.5 API client) would be migrated from sources.aes67 as a 1.5 file is, and
-// switch every input to processing. A save does not migrate: the inputs keep the flags the stored
-// station has (by position). The file load still migrates (config_from_json).
+// 1.6, rulings 1.6-R6 and fix wave 2 (M1): a station sent without the "processing" key on any input
+// (a panel tab from before the update, a 1.5 API client) would be migrated from sources.aes67 as a
+// 1.5 file is. A save does not run the file migration, it keeps what the stored station says:
+//  - when the stored flags are all equal, or the client changed sources.aes67 (it differs from the
+//    value the stored station derives), every input gets the client's sources.aes67 (the 1.5
+//    meaning: an added input follows "all", the switch for the AES67 inputs takes effect);
+//  - otherwise (mixed flags, switch unchanged) each input takes the flag of the stored input with
+//    the same SDP text (the engine's identity of an input), and an input with no match gets false.
+// The file load still migrates (config_from_json).
 void keep_input_processing(json& station, const json& stored) {
   if (!station.contains("inputs") || !station["inputs"].is_array() || !stored.contains("inputs") || !stored["inputs"].is_array())
     return;
@@ -658,8 +663,30 @@ void keep_input_processing(json& station, const json& stored) {
   if (has_key(station["inputs"]) || !has_key(stored["inputs"])) return;
   json& sent = station["inputs"];
   const json& old = stored["inputs"];
-  for (size_t i = 0; i < sent.size() && i < old.size(); ++i)
-    if (sent[i].is_object() && old[i].is_object() && old[i].contains("processing")) sent[i]["processing"] = old[i]["processing"];
+  auto flag = [](const json& in) { return in.is_object() && in.contains("processing") && in["processing"] == true; };
+  auto sources_aes67 = [](const json& st) {
+    return st.contains("processing") && st["processing"].is_object() && st["processing"].contains("sources") &&
+           st["processing"]["sources"].is_object() && st["processing"]["sources"].contains("aes67") &&
+           st["processing"]["sources"]["aes67"] == true;
+  };
+  const bool client_all = sources_aes67(station);
+  const bool uniform = std::all_of(old.begin(), old.end(), [&](const json& in) { return flag(in) == flag(old[0]); });
+  if (uniform || client_all != sources_aes67(stored)) {
+    for (json& in : sent)
+      if (in.is_object()) in["processing"] = client_all;
+    return;
+  }
+  for (json& in : sent) {
+    if (!in.is_object()) continue;
+    bool value = false;
+    if (in.contains("sdp") && in["sdp"].is_string())
+      for (const json& o : old)
+        if (o.is_object() && o.contains("sdp") && o["sdp"] == in["sdp"]) {
+          value = flag(o);
+          break;
+        }
+    in["processing"] = value;
+  }
 }
 
 // A station update without "processing", "source" or "icecast_input" keeps the stored block; a

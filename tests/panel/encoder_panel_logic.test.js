@@ -974,6 +974,9 @@ test("1.6 the warning for no selected source counts the inputs' own flags", () =
   assert.equal(L.processingSourcesWarning(p, [{ processing: false }, { processing: true }]), "");
   assert.equal(L.processingSourcesWarning({ ...p, sources: { aes67: false, icecast: true } }, [{ processing: false }]), "");
   assert.equal(L.processingSourcesWarning({ ...p, enabled: false }, [{ processing: false }]), "");
+  // the server's rule (ruling 1.6-R7): a selected input counts whether it is enabled or not, Icecast when sources.icecast is set
+  assert.equal(L.processingSourcesWarning(p, [{ enabled: false, processing: true }, { enabled: true, processing: false }]), "");
+  assert.equal(L.processingSourcesWarning({ ...p, sources: { aes67: false, icecast: true } }, [{ enabled: false, processing: false }]), "");
 });
 
 test("1.6 a disabled input's toggle says so for a screen reader and in a tooltip", () => {

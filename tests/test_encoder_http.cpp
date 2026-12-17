@@ -3258,6 +3258,99 @@ TEST_CASE("encoder HTTP: a save without the per-input processing keys keeps the 
   CHECK(loaded->stations[0].inputs[1].processing);
 }
 
+namespace {
+// A stale client's station (no per-input "processing" key, the old sources.aes67) built from a two-input station.
+json stale_client_station(const std::string& name, bool aes67) {
+  json st = two_input_station(name, false, false);
+  for (json& in : st["inputs"]) in.erase("processing");
+  st["processing"] = {{"enabled", false}, {"sources", {{"aes67", aes67}, {"icecast", false}}}};
+  return st;
+}
+json third_input() {
+  return {{"enabled", true}, {"name", "Studio C"}, {"sdp", loopback_sdp("Studio C", "239.69.230.13", 15230)}, {"latency_us", 20000}};
+}
+}  // namespace
+
+TEST_CASE("encoder HTTP: a save without the per-input keys: stored flags all equal, the client's sources.aes67 goes to every input (an added input follows all)") {
+  Fixture f;
+  f.setup_and_login();
+  auto r = f.post("/api/stations", two_input_station("Wszystkie", true, true));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const std::string id = json::parse(r->body)["id"];
+  // the old client adds a third input to an all-processed station and still says "AES67 processed"
+  json stale = stale_client_station("Wszystkie", true);
+  stale["inputs"].push_back(third_input());
+  r = f.put("/api/stations/" + id, stale);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json cfg = f.get("/api/config");
+  REQUIRE(cfg["stations"][0]["inputs"].size() == 3);
+  for (int i = 0; i < 3; ++i) CHECK_MESSAGE(cfg["stations"][0]["inputs"][i]["processing"] == true, "input " << i);
+  // the old client switches the AES67 inputs off: it takes effect, every input
+  stale = stale_client_station("Wszystkie", false);
+  stale["inputs"].push_back(third_input());
+  r = f.put("/api/stations/" + id, stale);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  cfg = f.get("/api/config");
+  for (int i = 0; i < 3; ++i) CHECK_MESSAGE(cfg["stations"][0]["inputs"][i]["processing"] == false, "input " << i);
+  CHECK(f.file()["stations"][0]["processing"]["sources"]["aes67"] == false);
+  // and on again (all stored flags are equal: false)
+  stale = stale_client_station("Wszystkie", true);
+  r = f.put("/api/stations/" + id, stale);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  cfg = f.get("/api/config");
+  CHECK(cfg["stations"][0]["inputs"][0]["processing"] == true);
+  CHECK(cfg["stations"][0]["inputs"][1]["processing"] == true);
+}
+
+TEST_CASE("encoder HTTP: a save without the per-input keys: mixed stored flags, the switch changed, every input gets the client's value") {
+  Fixture f;
+  f.setup_and_login();
+  auto r = f.post("/api/stations", two_input_station("Mieszana", true, false));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const std::string id = json::parse(r->body)["id"];
+  // the stored derived value is true; the old client says false (it switched the AES67 inputs off)
+  r = f.put("/api/stations/" + id, stale_client_station("Mieszana", false));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json cfg = f.get("/api/config");
+  CHECK(cfg["stations"][0]["inputs"][0]["processing"] == false);
+  CHECK(cfg["stations"][0]["inputs"][1]["processing"] == false);
+  CHECK(f.file()["stations"][0]["processing"]["sources"]["aes67"] == false);
+}
+
+TEST_CASE("encoder HTTP: a save without the per-input keys: mixed stored flags, the switch unchanged, the flags follow the inputs' SDP") {
+  Fixture f;
+  f.setup_and_login();
+  auto r = f.post("/api/stations", two_input_station("Mieszana SDP", true, false));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  const std::string id = json::parse(r->body)["id"];
+  // a stale client deletes the first (processed) input: the other keeps its own flag (false), nothing shifts
+  json stale = stale_client_station("Mieszana SDP", true);
+  stale["inputs"].erase(stale["inputs"].begin());
+  r = f.put("/api/stations/" + id, stale);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json cfg = f.get("/api/config");
+  REQUIRE(cfg["stations"][0]["inputs"].size() == 1);
+  CHECK(cfg["stations"][0]["inputs"][0]["name"] == "Studio B");
+  CHECK(cfg["stations"][0]["inputs"][0]["processing"] == false);
+  // a fresh mixed station: Studio A processed, Studio B not; the stale client reorders and adds an input
+  r = f.put("/api/stations/" + id, two_input_station("Mieszana SDP", true, false));
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  stale = stale_client_station("Mieszana SDP", true);
+  std::swap(stale["inputs"][0], stale["inputs"][1]);  // B, A
+  stale["inputs"].push_back(third_input());           // B, A, C (no match in the stored station)
+  r = f.put("/api/stations/" + id, stale);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  cfg = f.get("/api/config");
+  REQUIRE(cfg["stations"][0]["inputs"].size() == 3);
+  CHECK(cfg["stations"][0]["inputs"][0]["name"] == "Studio B");
+  CHECK(cfg["stations"][0]["inputs"][0]["processing"] == false);
+  CHECK(cfg["stations"][0]["inputs"][1]["name"] == "Studio A");
+  CHECK(cfg["stations"][0]["inputs"][1]["processing"] == true);  // follows its SDP, not its position
+  CHECK(cfg["stations"][0]["inputs"][2]["name"] == "Studio C");
+  CHECK(cfg["stations"][0]["inputs"][2]["processing"] == false);  // unmatched: not processed
+  CHECK(f.file()["stations"][0]["processing"]["sources"]["aes67"] == true);
+}
+
 TEST_CASE("encoder HTTP: the status lists processed_inputs in the processing object") {
   Fixture f;
   f.setup_and_login();
@@ -3277,6 +3370,24 @@ TEST_CASE("encoder HTTP: the status lists processed_inputs in the processing obj
   REQUIRE(p.contains("processed_inputs"));
   CHECK(p["processed_inputs"].is_array());  // the engine fills it in; without processing it is empty
   CHECK(p["processed_inputs"].empty());
+}
+
+TEST_CASE("encoder HTTP: the status lists the processed inputs of a station with Stereo Tool running") {
+  fake_st::UseFake use;
+  StFolder dir("pinputs");
+  Fixture f(dir.path);
+  f.setup_and_login();
+  REQUIRE(f.post("/api/stereotool/presets", upload_body("Start.sts", fake_sts(0.5, 128)))->status == 200);
+  json cfg = f.get("/api/config");
+  cfg["stations"] = json::array({processing_station("Radio Przetwarza", true, "Start.sts", kStationKey)});
+  auto r = f.put("/api/config", cfg);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  REQUIRE(wait_for([&] { return f.get("/api/status")["stations"][0]["processing"]["state"] == "running"; }, 10000));
+  const json p = f.get("/api/status")["stations"][0]["processing"];
+  REQUIRE(p.contains("processed_inputs"));
+  REQUIRE(p["processed_inputs"].is_array());
+  CHECK_FALSE(p["processed_inputs"].empty());
+  CHECK(p["processed_inputs"][0] == "Wejscie");
 }
 
 TEST_CASE("encoder HTTP: export and import carry the processing flag of an input, and a change shows in the preview") {
