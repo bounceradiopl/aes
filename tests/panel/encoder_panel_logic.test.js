@@ -183,7 +183,7 @@ test("the station body drops panel-only keys and password_set", () => {
 });
 
 test("new items have the defaults of the configuration", () => {
-  assert.deepEqual(L.newInput(), { enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000, meter: false });
+  assert.deepEqual(L.newInput(), { enabled: true, name: "", sdp: "", gain_db: 0, delay_s: 0, latency_us: 5000, meter: false, processing: true });
   const s = L.newStream(codecs);
   assert.equal(s.codec, "mp3");
   assert.equal(s.user, "source");
@@ -876,4 +876,141 @@ test("1.5 statistics: the master line names this computer with its clock identit
   assert.equal(L.ptpSelfLabel("3a-1c-9f-ff-fe-52-7b-e0"), "ten komputer (3a-1c-9f-ff-fe-52-7b-e0)");
   assert.equal(L.ptpSelfLabel(""), "ten komputer");
   assert.equal(L.ptpSelfLabel(undefined), "ten komputer");
+});
+
+// ---------------------------------------------------------------- Bounce Encoder 1.6: processing per input
+test("1.6 a new input is processed when every other AES input of the station is", () => {
+  assert.equal(L.newInputProcessing({ inputs: [] }), true);
+  assert.equal(L.newInputProcessing({ inputs: [{ processing: true }, { processing: true }] }), true);
+  assert.equal(L.newInputProcessing({ inputs: [{ processing: true }, { processing: false }] }), false);
+  assert.equal(L.newInputProcessing({ inputs: [{ processing: false }] }), false);
+  assert.equal(L.newInputProcessing({ inputs: [{ enabled: false }] }), false);  // a missing flag is not selected
+  assert.equal(L.newInputProcessing(undefined), true);
+  assert.equal(L.newInput({ inputs: [{ processing: true }, { processing: false }] }).processing, false);
+  assert.equal(L.newInput({ inputs: [{ processing: true }] }).processing, true);
+  assert.equal(L.newStation().inputs[0].processing, true);
+});
+
+test("1.6 old data without a flag per input shows its inputs as selected when sources.aes67 was on", () => {
+  assert.equal(L.inputProcessing({ processing: false }, true), false);
+  assert.equal(L.inputProcessing({ processing: true }, false), true);
+  assert.equal(L.inputProcessing({}, true), true);
+  assert.equal(L.inputProcessing({}, false), false);
+  const on = L.withSourceObjects({ inputs: [{}, {}], processing: { enabled: true, sources: { aes67: true, icecast: false } } });
+  assert.deepEqual(on.inputs.map((i) => i.processing), [true, true]);
+  const off = L.withSourceObjects({ inputs: [{}, {}], processing: { enabled: true, sources: { aes67: false, icecast: true } } });
+  assert.deepEqual(off.inputs.map((i) => i.processing), [false, false]);
+  // a pre-1.4 station: no sources object, the switch decides
+  assert.deepEqual(L.withSourceObjects({ inputs: [{}], processing: { enabled: true } }).inputs.map((i) => i.processing), [true]);
+  assert.deepEqual(L.withSourceObjects({ inputs: [{}], processing: { enabled: false } }).inputs.map((i) => i.processing), [false]);
+  // a 1.6 station keeps its own flags
+  assert.deepEqual(L.withSourceObjects({ inputs: [{ processing: true }, { processing: false }], processing: { enabled: true, sources: { aes67: true, icecast: false } } })
+    .inputs.map((i) => i.processing), [true, false]);
+});
+
+test("1.6 the save sends the flag of every input and sources.aes67 as any input selected", () => {
+  const st = L.newStation();
+  st.inputs = [{ ...L.newInput(), processing: false }, { ...L.newInput(), processing: false }];
+  st.processing.sources = { aes67: true, icecast: true };
+  let body = L.stationBody(st);
+  assert.deepEqual(body.inputs.map((i) => i.processing), [false, false]);
+  assert.deepEqual(body.processing.sources, { aes67: false, icecast: true });
+  st.inputs[1].processing = true;
+  body = L.stationBody(st);
+  assert.deepEqual(body.inputs.map((i) => i.processing), [false, true]);
+  assert.deepEqual(body.processing.sources, { aes67: true, icecast: true });
+  // a disabled input is still saved with its flag
+  st.inputs[1].enabled = false;
+  assert.equal(L.stationBody(st).inputs[1].processing, true);
+  // an old copy without flags is sent with the migrated ones
+  const old = { inputs: [{ enabled: true }], processing: { enabled: true, sources: { aes67: true, icecast: false } } };
+  assert.deepEqual(L.stationBody(old).inputs.map((i) => i.processing), [true]);
+  // draftJson changes when a flag changes
+  const before = L.draftJson(st);
+  st.inputs[0].processing = true;
+  assert.notEqual(L.draftJson(st), before);
+});
+
+test("1.6 the label of an input toggle is „AES n · name”", () => {
+  assert.equal(L.processingInputLabel({ name: "Studio A" }, 0), "AES 1 · Studio A");
+  assert.equal(L.processingInputLabel({ name: "Mikrofon", sdp: "" }, 2), "AES 3 · Mikrofon");
+  assert.equal(L.processingInputLabel({ name: "" }, 1), "AES 2 · Wejście 2");
+  assert.equal(L.processingInputLabel({ name: "", sdp: "v=0\ns=Z SDP\nc=IN IP4 239.69.1.1/32\nm=audio 5004 RTP/AVP 98\na=rtpmap:98 L24/48000/2\n" }, 0), "AES 1 · Z SDP");
+});
+
+test("1.6 switching processing on with nothing selected selects every AES input", () => {
+  const inputs = [{ enabled: true, processing: false }, { enabled: false, processing: false }];
+  const p = { enabled: true, sources: { aes67: false, icecast: false } };
+  assert.equal(L.selectAllInputsIfNone(p, inputs), true);
+  assert.deepEqual(inputs.map((i) => i.processing), [true, true]);
+  assert.equal(p.sources.aes67, true);
+  // something is selected already: nothing changes
+  const some = [{ processing: false }, { processing: true }];
+  assert.equal(L.selectAllInputsIfNone({ sources: { aes67: true, icecast: false } }, some), false);
+  assert.deepEqual(some.map((i) => i.processing), [false, true]);
+  const ice = [{ processing: false }];
+  assert.equal(L.selectAllInputsIfNone({ sources: { aes67: false, icecast: true } }, ice), false);
+  assert.equal(ice[0].processing, false);
+});
+
+test("1.6 the hint about unprocessed inputs shows only for a mixed selection", () => {
+  const p = { enabled: true, sources: { aes67: true, icecast: false } };
+  const hint = L.processingMixedHint(p, [{ enabled: true, processing: true }, { enabled: true, processing: false }]);
+  assert.equal(hint, "Wejścia bez processingu omijają Stereo Tool i grają z tym samym opóźnieniem; zwykle będą cichsze od przetworzonych — ustaw ich gain.");
+  assert.equal(L.processingMixedHint(p, [{ enabled: true, processing: true }, { enabled: true, processing: true }]), "");
+  assert.equal(L.processingMixedHint(p, [{ enabled: true, processing: false }, { enabled: true, processing: false }]), "");
+  assert.equal(L.processingMixedHint(p, [{ enabled: true, processing: true }]), "");
+  // a disabled input plays nothing: it does not make the selection mixed
+  assert.equal(L.processingMixedHint(p, [{ enabled: true, processing: true }, { enabled: false, processing: false }]), "");
+  // processing off: no hint
+  assert.equal(L.processingMixedHint({ ...p, enabled: false }, [{ enabled: true, processing: true }, { enabled: true, processing: false }]), "");
+  // a station saved before 1.6 follows its old switch (all or none): never mixed
+  assert.equal(L.processingMixedHint(p, [{ enabled: true }, { enabled: true }]), "");
+});
+
+test("1.6 the warning for no selected source counts the inputs' own flags", () => {
+  const p = { enabled: true, sources: { aes67: true, icecast: false } };
+  assert.match(L.processingSourcesWarning(p, [{ processing: false }, { processing: false }]), /Nie wybrano żadnego źródła/);
+  assert.equal(L.processingSourcesWarning(p, [{ processing: false }, { processing: true }]), "");
+  assert.equal(L.processingSourcesWarning({ ...p, sources: { aes67: false, icecast: true } }, [{ processing: false }]), "");
+  assert.equal(L.processingSourcesWarning({ ...p, enabled: false }, [{ processing: false }]), "");
+  // the server's rule (ruling 1.6-R7): a selected input counts whether it is enabled or not, Icecast when sources.icecast is set
+  assert.equal(L.processingSourcesWarning(p, [{ enabled: false, processing: true }, { enabled: true, processing: false }]), "");
+  assert.equal(L.processingSourcesWarning({ ...p, sources: { aes67: false, icecast: true } }, [{ enabled: false, processing: false }]), "");
+});
+
+test("1.6 a disabled input's toggle says so for a screen reader and in a tooltip", () => {
+  assert.equal(L.processingToggleAria({ name: "Studio A", enabled: true }, 0), "Przetwarzaj AES 1 · Studio A");
+  assert.equal(L.processingToggleAria({ name: "Studio B", enabled: false }, 1), "Przetwarzaj AES 2 · Studio B (wyłączone)");
+  assert.equal(L.processingToggleTitle({ enabled: true }), "");
+  assert.equal(L.processingToggleTitle({ enabled: false }), "Wejście wyłączone — zapisane, ale nie gra");
+});
+
+test("1.6 the processing line names the processed inputs from the status", () => {
+  assert.equal(L.processedInputsText({ processed_inputs: ["AES 1", "Icecast"] }), "przetwarza: AES 1, Icecast");
+  assert.equal(L.processedInputsText({ processed_inputs: ["Studio A"] }), "przetwarza: Studio A");
+  assert.equal(L.processedInputsText({ processed_inputs: [] }), "");
+  assert.equal(L.processedInputsText({}), "");
+  assert.equal(L.processedInputsText(null), "");
+  assert.equal(L.processedInputsText({ processed_inputs: ["", "Icecast"] }), "przetwarza: Icecast");  // an empty name is left out
+  assert.equal(L.processedInputsText({ processed_inputs: [""] }), "");
+  const run = { enabled: true, state: "running", cpu_pct: 12.3, latency_ms: 40 };
+  // station list: without the list the text is as before 1.6
+  assert.equal(L.processingSetText(run), `CPU ${L.fmtPct(12.3)} · opóźnienie ${L.fmtMs(40)}`);
+  // the numbers come first: in a narrow cell the ellipsis cuts the list of inputs, never the CPU and the delay
+  assert.equal(L.processingSetText({ ...run, processed_inputs: ["AES 1", "Icecast"] }), `CPU ${L.fmtPct(12.3)} · opóźnienie ${L.fmtMs(40)} · przetwarza: AES 1, Icecast`);
+  // the row's title: the whole text, then the CPU warning when there is one
+  const hot = { ...run, cpu_pct: 90, processed_inputs: ["AES 1"] };
+  assert.equal(L.processingSetTitle(run), L.processingSetText(run));
+  assert.equal(L.processingSetTitle({ ...run, processed_inputs: ["AES 1"] }), `CPU ${L.fmtPct(12.3)} · opóźnienie ${L.fmtMs(40)} · przetwarza: AES 1`);
+  assert.equal(L.processingSetTitle(hot), `${L.processingSetText(hot)} — ${L.cpuWarning(hot)}`);
+  assert.equal(L.processingSetTitle(null), "");
+  assert.equal(L.processingSetTitle({ ...run, state: "bypass" }), "");
+  assert.equal(L.processingSetText({ ...run, state: "bypass", processed_inputs: ["AES 1"] }), "");
+  // statistics: the line while running, the state otherwise
+  assert.equal(L.processingStatsText({ ...run, processed_inputs: ["AES 1", "Icecast"] }, true), "przetwarza: AES 1, Icecast");
+  assert.equal(L.processingStatsText(run, true), L.processingState(run, true).text);
+  assert.equal(L.processingStatsText({ ...run, state: "bypass", reason_code: "starting", processed_inputs: ["AES 1"] }, true), "uruchamianie…");
+  assert.equal(L.processingStatsText({ enabled: false }, true), "—");
+  assert.equal(L.processingStatsText(undefined, true), "—");
 });

@@ -931,6 +931,7 @@ be::EncoderConfig two_stations() {
 void enable_processing(be::StationConfig& st, std::string key, std::string preset = "FM Rock.sts") {
   st.processing.enabled = true;
   st.processing.sources.aes67 = true;  // processing runs (a source is selected)
+  for (auto& in : st.inputs) in.processing = true;
   st.processing.license_key = std::move(key);
   st.processing.preset = std::move(preset);
 }
@@ -1262,6 +1263,8 @@ TEST_CASE("encoder config: the same Stereo Tool key on two stations is a warning
     c.stations[1].processing.license_key = kKeyA;
     CHECK(be::config_warnings(c).size() == 1);
     c.stations[1].processing.sources = {};
+    CHECK(be::config_warnings(c).size() == 1);  // the inputs' flags decide (1.6), not the derived sources.aes67
+    for (auto& in : c.stations[1].inputs) in.processing = false;
     CHECK(be::config_warnings(c).empty());
   }
   SUBCASE("three stations on one key: each later one is warned") {
@@ -1269,6 +1272,7 @@ TEST_CASE("encoder config: the same Stereo Tool key on two stations is a warning
     three.id = "s3";
     three.name = "Radio Trzy";
     three.inputs[0] = orban_input_on(2);
+    three.inputs[0].processing = true;
     three.streams[0].mount = "/trzy.mp3";
     c.stations.push_back(three);
     for (auto& st : c.stations) st.processing.license_key = kKeyB;
@@ -1672,6 +1676,7 @@ TEST_CASE("encoder config: station source and Icecast input defaults, file and A
   s.icecast_input.delay_s = 1.5;
   s.icecast_input.meter = true;
   s.processing.sources.aes67 = true;
+  for (auto& in : s.inputs) in.processing = true;  // sources.aes67 is written as "any input is processed"
   s.processing.sources.icecast = true;
   CHECK_MESSAGE(be::validate_config(c).empty(), dump(be::validate_config(c)));
 
@@ -1766,6 +1771,134 @@ TEST_CASE("encoder config: processing.sources migrates from the old processing.e
   REQUIRE_MESSAGE(partial, err);
   CHECK_FALSE(partial->stations[0].processing.sources.aes67);
   CHECK(partial->stations[0].processing.sources.icecast);
+}
+
+// ---- Bounce Encoder 1.6: processing per input ----
+
+TEST_CASE("encoder config: a 1.5 file migrates processing.sources.aes67 to every input's processing") {
+  std::string err;
+  const std::string inputs = R"("inputs":[{"name":"A"},{"name":"B"},{"name":"C"}])";
+  auto on = be::config_from_json(
+      R"({"version":1,"stations":[{)" + inputs + R"(,"processing":{"enabled":true,"preset":"A.sts","sources":{"aes67":true,"icecast":true}}}]})", &err);
+  REQUIRE_MESSAGE(on, err);
+  REQUIRE(on->stations[0].inputs.size() == 3);
+  for (const auto& in : on->stations[0].inputs) CHECK(in.processing);
+  CHECK(on->stations[0].processing.sources.icecast);
+
+  auto off = be::config_from_json(
+      R"({"version":1,"stations":[{)" + inputs + R"(,"processing":{"enabled":true,"sources":{"aes67":false,"icecast":true}}}]})", &err);
+  REQUIRE_MESSAGE(off, err);
+  for (const auto& in : off->stations[0].inputs) CHECK_FALSE(in.processing);
+
+  auto none = be::config_from_json(R"({"version":1,"stations":[{)" + inputs + "}]}", &err);
+  REQUIRE_MESSAGE(none, err);
+  for (const auto& in : none->stations[0].inputs) CHECK_FALSE(in.processing);
+}
+
+TEST_CASE("encoder config: a file from before 1.4 (processing.enabled only) processes every input") {
+  std::string err;
+  auto c = be::config_from_json(
+      R"({"version":1,"stations":[{"inputs":[{"name":"A"},{"name":"B"}],"processing":{"enabled":true,"preset":"A.sts"}}]})", &err);
+  REQUIRE_MESSAGE(c, err);
+  CHECK(c->stations[0].processing.sources.aes67);
+  for (const auto& in : c->stations[0].inputs) CHECK(in.processing);
+  auto d = be::config_from_json(
+      R"({"version":1,"stations":[{"inputs":[{"name":"A"},{"name":"B"}],"processing":{"enabled":false}}]})", &err);
+  REQUIRE_MESSAGE(d, err);
+  for (const auto& in : d->stations[0].inputs) CHECK_FALSE(in.processing);
+}
+
+TEST_CASE("encoder config: the per-input processing key is taken as it is, whatever sources.aes67 says") {
+  std::string err;
+  // one input given: the missing one stays off (no migration once a station has the key)
+  auto c = be::config_from_json(
+      R"({"version":1,"stations":[{"inputs":[{"name":"A","processing":true},{"name":"B"}],"processing":{"enabled":true,"sources":{"aes67":true}}}]})",
+      &err);
+  REQUIRE_MESSAGE(c, err);
+  CHECK(c->stations[0].inputs[0].processing);
+  CHECK_FALSE(c->stations[0].inputs[1].processing);
+  // all given false although sources.aes67 is true
+  auto f = be::config_from_json(
+      R"({"version":1,"stations":[{"inputs":[{"name":"A","processing":false},{"name":"B","processing":false}],"processing":{"enabled":true,"sources":{"aes67":true}}}]})",
+      &err);
+  REQUIRE_MESSAGE(f, err);
+  for (const auto& in : f->stations[0].inputs) CHECK_FALSE(in.processing);
+}
+
+TEST_CASE("encoder config: sources.aes67 is derived from the inputs and written for a 1.5 reader; the flags round trip") {
+  auto c = sample_with_icecast();
+  auto& st = c.stations[0];
+  REQUIRE(st.inputs.size() >= 1);
+  st.inputs.push_back(st.inputs[0]);
+  st.inputs[1].sdp = st.inputs[0].sdp;
+  for (auto& in : st.inputs) in.processing = false;
+  st.inputs[1].processing = true;
+  st.processing.sources.aes67 = false;  // stale
+  be::normalize_config(c);
+  CHECK(st.processing.sources.aes67);  // any input processed
+
+  const std::string file = be::config_to_json(c);
+  const auto j = nlohmann::json::parse(file)["stations"][0];
+  CHECK(j["processing"]["sources"]["aes67"] == true);
+  CHECK(j["inputs"][0]["processing"] == false);
+  CHECK(j["inputs"][1]["processing"] == true);
+  std::string err;
+  auto back = be::config_from_json(file, &err);
+  REQUIRE_MESSAGE(back, err);
+  CHECK(be::config_to_json(*back) == file);
+  CHECK_FALSE(back->stations[0].inputs[0].processing);
+  CHECK(back->stations[0].inputs[1].processing);
+  // the API form carries the key as well
+  CHECK(nlohmann::json::parse(be::config_to_api_json(c))["stations"][0]["inputs"][1]["processing"] == true);
+
+  // none processed: derived off, even when the stale value said on
+  for (auto& in : c.stations[0].inputs) in.processing = false;
+  c.stations[0].processing.sources.aes67 = true;
+  be::normalize_config(c);
+  CHECK_FALSE(c.stations[0].processing.sources.aes67);
+  CHECK(nlohmann::json::parse(be::config_to_json(c))["stations"][0]["processing"]["sources"]["aes67"] == false);
+  // all processed
+  for (auto& in : c.stations[0].inputs) in.processing = true;
+  be::normalize_config(c);
+  CHECK(c.stations[0].processing.sources.aes67);
+}
+
+TEST_CASE("encoder config: processing_runs: a worker exists when any input has the flag (enabled or not) or sources.icecast is set; routing needs an enabled flagged input") {
+  be::EncoderConfig c;
+  c.stations.resize(1);
+  be::StationConfig& st = c.stations[0];
+  st.processing.enabled = true;
+  st.inputs = {orban_input(), orban_input_on(1)};
+  st.inputs[0].processing = true;
+  st.inputs[0].enabled = false;  // flagged, but it does not play
+  st.inputs[1].processing = false;
+  be::normalize_config(c);
+  CHECK(st.processing.sources.aes67);  // derived: any flagged input, for a 1.5 reader (the spec)
+  CHECK(be::processing_runs(st));  // the worker exists (1.6-R7): it stays up, unfed, whatever the input's enabled state
+  CHECK_FALSE(be::aes67_processing_routable(st));  // but nothing of AES67 can be routed to it
+  st.inputs[0].enabled = true;
+  CHECK(be::processing_runs(st));
+  CHECK(be::aes67_processing_routable(st));  // the flagged input plays now: routed
+  st.processing.enabled = false;
+  CHECK_FALSE(be::processing_runs(st));
+  st.processing.enabled = true;
+  st.inputs[0].processing = false;
+  CHECK_FALSE(be::processing_runs(st));  // no input selected: no worker
+  CHECK_FALSE(be::aes67_processing_routable(st));
+  // Icecast: sources.icecast alone makes the worker, the Icecast input's enabled state does not matter
+  st.processing.sources.icecast = true;
+  st.icecast_input.enabled = false;
+  CHECK(be::processing_runs(st));
+  st.icecast_input.enabled = true;
+  CHECK(be::processing_runs(st));
+}
+
+TEST_CASE("encoder config: a wrong type of the input's processing names the field") {
+  std::string err;
+  CHECK_FALSE(be::config_from_json(R"({"stations":[{"inputs":[{"name":"A"},{"name":"B","processing":"tak"}]}]})", &err));
+  CHECK(contains(err, "stations[0].inputs[1].processing"));
+  CHECK_FALSE(be::config_from_json(R"({"stations":[{"inputs":[{"processing":1}]}]})", &err));
+  CHECK(contains(err, "stations[0].inputs[0].processing"));
 }
 
 TEST_CASE("encoder config: station source validation") {

@@ -66,6 +66,9 @@ struct InputConfig {
   double delay_s = 0;
   uint32_t latency_us = 5000;  // receive latency, at least the source ptime + 1 ms
   bool meter = false;          // shows a meter on the meter wall (spec §4)
+  // Goes through the station's Stereo Tool (1.6 spec: the wet bus); the others bypass it on the same
+  // delay (the dry bus). JSON "processing"; a file without it takes processing.sources.aes67.
+  bool processing = false;
 };
 
 // One Icecast stream of a station.
@@ -87,6 +90,8 @@ struct StreamConfig {
 // in the JSON). Bounce Encoder 1.4: processing runs when ProcessingConfig::enabled and the playing
 // source is listed here. A file without "sources" gets aes67 = the old "enabled" (config_from_json).
 struct ProcessingSources {
+  // Derived by the config code since 1.6: any AES input has InputConfig::processing (kept in the file
+  // for a 1.5 reader). The engine routes by the inputs' flags, never by this.
   bool aes67 = false;
   bool icecast = false;
 };
@@ -106,10 +111,6 @@ struct ProcessingConfig {
   // deleting or moving other stations never moves a station's port (ruling S3).
   int web_port_slot = -1;
 };
-
-// Stereo Tool runs for the station: processing is configured and has a source to run on. The one
-// rule the engine, the HTTP server and config_warnings share.
-inline bool processing_runs(const ProcessingConfig& p) { return p.enabled && (p.sources.aes67 || p.sources.icecast); }
 
 // The station's AES67 output (Bounce Encoder 1.2): its finished signal, the one its streams get,
 // as one L24 48 kHz stereo multicast stream on the PTP clock ("aes67_output" in the JSON).
@@ -164,6 +165,28 @@ struct StationConfig {
   IcecastInputConfig icecast_input;
   bool meter_output = false;  // shows the station's output on the meter wall (spec §4)
 };
+
+// Stereo Tool runs for the station (a worker exists): processing is configured and some input is
+// selected for it, any AES input with InputConfig::processing (enabled or not) or sources.icecast
+// (whatever the Icecast input's enabled state). Ruling 1.6-R7: enabling or disabling a selected
+// input never builds or stops Stereo Tool (as in 1.5); with every selected input off the worker
+// stays up, unfed ("źródło bez processingu"). ProcessingSources::aes67 is not read: it is only
+// what the config code derives for a 1.5 reader. The one rule the engine, the HTTP server and
+// config_warnings share.
+inline bool processing_runs(const StationConfig& st) {
+  if (!st.processing.enabled) return false;
+  if (st.processing.sources.icecast) return true;
+  for (const InputConfig& in : st.inputs)
+    if (in.processing) return true;
+  return false;
+}
+// Routing, not existence: the playing source AES67 is fed to the worker while at least one ENABLED
+// AES input has InputConfig::processing (a disabled input does not play).
+inline bool aes67_processing_routable(const StationConfig& st) {
+  for (const InputConfig& in : st.inputs)
+    if (in.enabled && in.processing) return true;
+  return false;
+}
 
 struct EncoderConfig {
   std::string interface_ip;  // empty = first non-loopback IPv4 interface

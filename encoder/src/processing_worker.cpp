@@ -40,6 +40,7 @@ constexpr int kPopWaitMs = 20;                         // the output thread look
 constexpr auto kWaitSlice = std::chrono::milliseconds(5);  // and at the queue while Stereo Tool works
 constexpr int kDefaultStopTimeoutMs = 5000;
 constexpr size_t kGraveyardSlots = 2;  // see ProcessingWorker::graveyard_
+constexpr size_t kQueueFloatsPerFrame = 4;  // wet L/R, dry L/R
 constexpr size_t kFailureTexts = 8;    // failure texts kept for the events (Core::failures)
 
 std::atomic<int> g_stop_timeout_ms{0};
@@ -392,7 +393,7 @@ void st_main(std::shared_ptr<Core> c) {
 
 ProcessingWorker::ProcessingWorker(const ProcessingSettings& s, std::string station_id)
     : station_id_(std::move(station_id)),
-      in_(kQueueFrames),
+      in_(kQueueFrames, true),
       core_(std::make_shared<Core>()),
       output_tap_(s.output_tap) {
   // before the output thread exists: its first block already has somewhere to go
@@ -411,7 +412,9 @@ ProcessingWorker::ProcessingWorker(const ProcessingSettings& s, std::string stat
   c.block_tap = s.st_block_tap;
   c.job.assign(kBlockFrames * 2, 0.0f);
   block_.assign(kBlockFrames * 2, 0.0f);
+  quad_.assign(kBlockFrames * kQueueFloatsPerFrame, 0.0f);
   out_.assign(kBlockFrames * 2, 0.0f);
+  wet_.assign(size_t(kRingFrames) * 2, 0.0f);
   dry_.assign(size_t(kRingFrames) * 2, 0.0f);
   proc_.assign(size_t(kRingFrames) * 2, 0.0f);
   at_.assign(kRingFrames, 0);
@@ -424,6 +427,12 @@ ProcessingWorker::ProcessingWorker(const ProcessingSettings& s, std::string stat
 }
 
 ProcessingWorker::~ProcessingWorker() { stop(); }
+
+// One queue frame is the wet pair and the dry pair of the same mix position, so the two never part
+// (a drop of the oldest frames, the backlog, a jump in the position: all of them take both).
+void ProcessingWorker::push(const float* wet, const float* dry, size_t frames, uint64_t pos) {
+  in_.push_pair(wet, dry, frames, pos);
+}
 
 int ProcessingWorker::configured_web_port() const { return core_->web_port; }
 
@@ -904,15 +913,19 @@ void ProcessingWorker::emit() {
       const size_t i = size_t((emitted_ + int64_t(k)) & kRingMask) * 2;
       const double a = mix_.ramping() ? mix_.next() : mix_.level();
       if (a <= 0.0) {
-        o[k * 2] = dry_[i];
-        o[k * 2 + 1] = dry_[i + 1];
+        o[k * 2] = wet_[i];
+        o[k * 2 + 1] = wet_[i + 1];
       } else if (a >= 1.0) {
         o[k * 2] = proc_[i];
         o[k * 2 + 1] = proc_[i + 1];
       } else {
         for (int c = 0; c < 2; ++c)
-          o[k * 2 + c] = static_cast<float>(a * double(proc_[i + c]) + (1.0 - a) * double(dry_[i + c]));
+          o[k * 2 + c] = static_cast<float>(a * double(proc_[i + c]) + (1.0 - a) * double(wet_[i + c]));
       }
+      // The dry signal is not part of the crossfade above: it plays on, unchanged, on the same
+      // delay. Adding nothing leaves the sample as it is, bit for bit (a sum with 0 could turn -0 into +0).
+      if (dry_[i] != 0.0f) o[k * 2] += dry_[i];
+      if (dry_[i + 1] != 0.0f) o[k * 2 + 1] += dry_[i + 1];
       if (fading_) {
         const double g = fade_.next();
         o[k * 2] = static_cast<float>(g * double(o[k * 2]));
@@ -996,14 +1009,17 @@ void ProcessingWorker::run() {
     }
 
     uint64_t pos = 0;
-    const size_t n = in_.pop(block_.data(), kBlockFrames, kPopWaitMs, &pos);
+    const size_t n = in_.pop(quad_.data(), kBlockFrames, kPopWaitMs, &pos);
     if (n == 0) continue;
     if (resume_.load(std::memory_order_acquire)) resume_output();  // set before this block was pushed
     take_outputs();  // outputs set while it waited go with this block already
     for (size_t k = 0; k < n; ++k) {
       const size_t f = size_t((written_ + int64_t(k)) & kRingMask);
-      dry_[f * 2] = block_[k * 2];
-      dry_[f * 2 + 1] = block_[k * 2 + 1];
+      const float* q = quad_.data() + k * kQueueFloatsPerFrame;
+      block_[k * 2] = wet_[f * 2] = q[0];
+      block_[k * 2 + 1] = wet_[f * 2 + 1] = q[1];
+      dry_[f * 2] = q[2];
+      dry_[f * 2 + 1] = q[3];
       at_[f] = pos + k;
     }
     const int64_t start = written_;

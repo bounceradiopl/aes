@@ -479,7 +479,31 @@ be::StreamConfig stream(const std::string& id, be::Codec codec, uint32_t kbps, u
   return s;
 }
 
+// A quiet AES67 input (nobody sends to it) on its own group of the loopback interface, selected for processing.
+void add_quiet_input(be::StationConfig& st, size_t index) {
+  be::InputConfig in;
+  in.sdp = make_sdp("Cisza", "239.69.250." + std::to_string(index + 1), 15990);
+  in.latency_us = 20000;
+  in.processing = true;
+  st.inputs.push_back(in);
+}
+
 be::EncoderConfig ready(be::EncoderConfig c) {
+  // A config built in code that names the AES67 source for processing (processing.sources.aes67) and
+  // selects no input is a 1.5 file: every input is processed, as the file reader makes it (1.6, per
+  // input). A test that picks its inputs sets InputConfig::processing and the derived flag itself.
+  // A station of such a test without any enabled input (it mixes silence, which Stereo Tool processes
+  // all the same) gets one, quiet, on its own group of the loopback interface: processing is routed by the
+  // inputs now, and a station with none selected has no Stereo Tool.
+  for (size_t i = 0; i < c.stations.size(); ++i) {
+    auto& st = c.stations[i];
+    if (!st.processing.sources.aes67) continue;
+    const bool any = std::any_of(st.inputs.begin(), st.inputs.end(), [](const be::InputConfig& in) { return in.processing; });
+    if (!any)
+      for (auto& in : st.inputs) in.processing = true;
+    const bool enabled = std::any_of(st.inputs.begin(), st.inputs.end(), [](const be::InputConfig& in) { return in.enabled; });
+    if (!enabled) add_quiet_input(st, i);
+  }
   be::normalize_config(c);
   const auto issues = be::validate_config(c);
   for (const auto& i : issues) MESSAGE(i.field << ": " << i.message);
@@ -2612,6 +2636,7 @@ TEST_CASE("encoder engine: a new instance without a web port waits for the old o
   cfg.interface_ip = kLoopback;
   cfg.stations = {station("s1", "Radio Ten Sam Folder")};
   cfg.stations[0].processing = processing("P.sts");
+  add_quiet_input(cfg.stations[0], 0);  // processing is routed by the inputs: a station with none selected has no Stereo Tool
   REQUIRE(cfg.stations[0].processing.web_port_slot == -1);  // not normalized: no web port (port 0)
   REQUIRE(be::validate_config(cfg).empty());
   be::EncoderEngine engine(st_options(dir));
@@ -2668,6 +2693,7 @@ TEST_CASE("encoder engine: a configuration without a web port slot runs Stereo T
   cfg.interface_ip = kLoopback;
   cfg.stations = {station("s1", "Radio Bez Portu"), station("s2", "Radio Bez Slotu")};
   cfg.stations[1].processing = processing("P.sts");
+  add_quiet_input(cfg.stations[1], 1);  // processing is routed by the inputs: a station with none selected has no Stereo Tool
   REQUIRE(cfg.stations[1].processing.web_port_slot == -1);  // not normalized
   REQUIRE(be::validate_config(cfg).empty());
   be::EncoderEngine engine(st_options(dir));
@@ -2677,6 +2703,101 @@ TEST_CASE("encoder engine: a configuration without a web port slot runs Stereo T
   REQUIRE(processing_running(engine, "s2"));
   CHECK(processing_of(engine, "s2").web_port == 0);  // never a port taken from the position
   CHECK(fake().sts("station-s2", be::detail::st::kParamWebserverEnable) == std::optional<std::string>("0"));
+}
+
+namespace {
+// A processing station with a flagged AES input that is disabled (AES 1) and an enabled one that is not flagged (AES 2).
+be::EncoderConfig flagged_but_disabled_config(bool station_enabled) {
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = station("s1", "Radio Wejście Wyłączone");
+  st.enabled = station_enabled;
+  st.processing = processing("P.sts");
+  add_quiet_input(st, 0);  // AES 1, flagged
+  st.inputs[0].enabled = false;
+  be::InputConfig b;
+  b.sdp = make_sdp("Cisza 2", "239.69.250.2", 15990);
+  b.latency_us = 20000;
+  b.processing = false;
+  st.inputs.push_back(b);  // AES 2
+  cfg.stations = {st};
+  return ready(cfg);
+}
+}  // namespace
+
+TEST_CASE("encoder engine: a flagged input that is disabled keeps the worker up, unfed; enabling it routes the same worker") {
+  UseFake use;
+  StDir dir("flagoff");
+  be::EncoderConfig cfg = flagged_but_disabled_config(true);
+  REQUIRE(cfg.stations[0].processing.sources.aes67);  // derived: any flagged input (for a 1.5 reader)
+  be::EncoderEngine engine(st_options(dir));
+  REQUIRE(engine.put_preset("P.sts", fake_preset(0.5, 64)).ok());
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  // the worker exists (ruling 1.6-R7) but nothing is routed to it: "źródło bez processingu"
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").state == be::ProcessingState::Bypass &&
+                                processing_of(engine, "s1").reason_code == be::ProcessingReason::SourceBypassed; }, 5000));
+  REQUIRE(wait_for([&] { return fake().value("created") == 1; }, 5000));  // the instance is built on the worker's own thread
+  CHECK(fake().value("live") == 1);
+  CHECK(processing_of(engine, "s1").processed_inputs.empty());  // the flagged input does not play
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").web_port > 0; }, 5000));  // known once its instance is set up
+  const int port = processing_of(engine, "s1").web_port;
+  // (a licence check runs on the audio the worker is fed, so it is no sign of a new instance: a new
+  // instance is told by "created" and by the preset load it does once)
+  REQUIRE(wait_for([&] { return fake().value("load_calls") >= 1; }, 5000));
+  const long long loads = fake().value("load_calls");
+  // AES 1 enabled: it plays and is routed to the same worker: no new instance, no new preset load, no new web port
+  cfg.stations[0].inputs[0].enabled = true;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").reason_code != be::ProcessingReason::SourceBypassed; }, 5000));
+  CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"Cisza"});
+  CHECK(fake().value("created") == 1);
+  CHECK(fake().value("load_calls") == loads);
+  CHECK(processing_of(engine, "s1").web_port == port);
+  // and disabled again: the same worker, unfed again, never rebuilt
+  cfg.stations[0].inputs[0].enabled = false;
+  engine.apply_config(ready(cfg));
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").reason_code == be::ProcessingReason::SourceBypassed; }, 5000));
+  CHECK(fake().value("created") == 1);
+  CHECK(fake().value("deleted") == 0);
+  CHECK(fake().value("load_calls") == loads);
+  CHECK(processing_of(engine, "s1").web_port == port);
+}
+
+TEST_CASE("encoder engine: processed_inputs lists the Icecast input only when it is enabled, and an input without a name as AES n") {
+  UseFake use;
+  StDir dir("pinames");
+  be::EncoderConfig cfg = be::default_encoder_config();
+  cfg.interface_ip = kLoopback;
+  be::StationConfig st = station("s1", "Radio Nazwy");
+  st.enabled = false;  // the list comes from the configuration: no worker needed
+  st.processing = processing("P.sts");
+  st.processing.sources.icecast = true;
+  add_quiet_input(st, 0);
+  st.inputs[0].sdp = make_sdp("", "239.69.250.1", 15990);  // no session name: the input has no name at all
+  be::InputConfig b;
+  b.sdp = make_sdp("Cisza 2", "239.69.250.2", 15990);
+  b.latency_us = 20000;
+  b.processing = false;
+  st.inputs.push_back(b);
+  be::InputConfig c = b;  // AES 3
+  c.sdp = make_sdp("Cisza 3", "239.69.250.3", 15990);
+  c.processing = true;
+  st.inputs.push_back(c);
+  cfg.stations = {st};
+  cfg = ready(cfg);
+  REQUIRE(cfg.stations[0].inputs[0].name.empty());
+  cfg.stations[0].inputs[2].name = "Studio C";
+  REQUIRE_FALSE(cfg.stations[0].icecast_input.enabled);
+  be::EncoderEngine engine(st_options(dir));
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  // the Icecast input is off: sources.icecast does not put "Icecast" in the list
+  CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"AES 1", "Studio C"});
+  cfg.stations[0].icecast_input.enabled = true;
+  cfg.stations[0].icecast_input.url = "http://127.0.0.1:1/x";
+  engine.apply_config(cfg);
+  CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"AES 1", "Studio C", "Icecast"});
 }
 
 namespace {
@@ -4747,8 +4868,9 @@ constexpr uint64_t kProcD = kSrcD + 480 + kStLatency + 240;
 be::StationConfig processed_station(const std::string& group, uint16_t port, const std::string& url, bool aes67, bool icecast) {
   be::StationConfig st = source_station(group, port, url);
   st.processing = processing("Gain.sts");
-  st.processing.sources.aes67 = aes67;
+  st.processing.sources.aes67 = aes67;  // the derived flag: any input selected
   st.processing.sources.icecast = icecast;
+  for (auto& in : st.inputs) in.processing = aes67;
   return st;
 }
 
@@ -4872,6 +4994,7 @@ struct SourceProcessingRig {
   void set_sources(bool aes67, bool icecast) {
     cfg.stations[0].processing.sources.aes67 = aes67;
     cfg.stations[0].processing.sources.icecast = icecast;
+    for (auto& in : cfg.stations[0].inputs) in.processing = aes67;
     engine.apply_config(ready(cfg));
   }
   be::ProcessingStatus proc() const { return processing_of(engine, "s1"); }
@@ -5269,6 +5392,450 @@ TEST_CASE("encoder engine: processing in and out at a source switch never repeat
   REQUIRE(st.first_after_gap.size() >= back_at.size());
   for (size_t k = 0; k < back_at.size(); ++k) CHECK_MESSAGE(st.first_after_gap[k] + 4800 >= back_at[k], "stretch " << k);
   CHECK(fake().value("created") == 1);
+}
+
+// ---- processing per input (1.6): the station mixes two buses, one Stereo Tool ----
+//
+// Two AES67 inputs play at once: input 1 (tone_aes, 500 Hz, 0.25) and input 2 (1 kHz, 0.125). The fake
+// Stereo Tool doubles what it gets. The AES67 output then carries, bit for bit, the sum of what each
+// input is made into, at the output delay of the path it is on.
+
+namespace {
+
+// 1 kHz, period 48 frames: a packet of the sender starts at a zero crossing, so a link that stops cuts a
+// tone that is already at zero. Its bins are apart from 500 Hz and 1200 Hz in a window of 480 frames.
+int32_t tone_aes2(uint64_t t, int) {
+  return l24(int32_t(std::lround(0.125 * 2147483647.0 * std::sin(kPi2 * double(t % 48) / 48.0))));
+}
+
+// The AES67 output at media time t: `g1` times input 1 plus `g2` times input 2, `delay` frames late.
+struct Mix {
+  int g1, g2;
+  uint64_t delay;
+};
+int64_t mix_at(const Mix& m, uint64_t t, int ch) {
+  return m.g1 * int64_t(tone_aes(t - m.delay, ch)) + m.g2 * int64_t(tone_aes2(t - m.delay, ch));
+}
+
+const Mix kF1{2, 1, kProcD};  // input 1 processed (x2), input 2 beside it
+const Mix kF2{1, 2, kProcD};  // the other way round
+const Mix kF3{1, 1, kProcD};  // both unprocessed (the worker in the bypass), on the worker's delay
+const Mix kF0{1, 1, kSrcD};   // both unprocessed, the station feeding the output itself
+const Mix kFA{2, 2, kProcD};  // both processed
+
+// For each frame of the recording (media time `from` + index), the bits of the mixes it equals.
+std::vector<uint8_t> classify(const Frames& rec, uint64_t from, const std::vector<Mix>& mixes) {
+  std::vector<uint8_t> c(rec.size(), 0);
+  for (size_t n = 0; n < rec.size(); ++n)
+    for (size_t k = 0; k < mixes.size(); ++k)
+      if (int64_t(rec[n][0]) == mix_at(mixes[k], from + n, 0) && int64_t(rec[n][1]) == mix_at(mixes[k], from + n, 1))
+        c[n] |= uint8_t(1u << k);
+  return c;
+}
+
+// The recording as a story: 'a' a stretch of the first mix, 'b' of the second, skipping the first `skip`
+// frames. A stretch counts once 200 frames in a row fit it (a frame that fits both goes with either; a
+// frame of one mix that is equal to the other by chance is not a stretch). Frames that fit neither are
+// counted, and the longest run of them kept (a crossfade is 240 of them; a pause is a few thousand).
+struct Story {
+  std::string text;
+  size_t neither = 0, longest_neither = 0;
+};
+Story tell(const std::vector<uint8_t>& c, size_t skip) {
+  constexpr size_t kStretch = 200;
+  Story s;
+  size_t run = 0, held = 0;
+  char current = 0, candidate = 0;
+  for (size_t n = skip; n < c.size(); ++n) {
+    const uint8_t bits = c[n];
+    if (bits == 0) {
+      ++s.neither;
+      s.longest_neither = std::max(s.longest_neither, ++run);
+      held = 0;
+      continue;
+    }
+    run = 0;
+    if (bits == 3) {
+      ++held;
+    } else {
+      const char kind = bits == 1 ? 'a' : 'b';
+      held = kind == candidate ? held + 1 : 1;
+      candidate = kind;
+    }
+    if (held >= kStretch && candidate != current) {
+      s.text += candidate;
+      current = candidate;
+    }
+  }
+  return s;
+}
+
+// The processing rig with a second AES67 input (`in2`, tone_aes2, selected or not), the senders running.
+struct TwoInputRig {
+  SourceProcessingRig rig;
+  std::unique_ptr<AesSender> in2;
+  TwoInputRig(const std::string& tag, const std::string& group, uint16_t port, bool a1, bool a2, bool icecast,
+              const std::function<void(be::StationConfig&)>& tweak = {})
+      : rig(tag, group, port, a1, icecast, 2.0, tone_aes, [&](be::StationConfig& st) {
+          be::InputConfig b;
+          b.name = "Wejście 2";
+          b.sdp = make_sdp("Wejście 2", group_of_process(group, 4), uint16_t(port + 20));
+          b.latency_us = 20000;
+          b.processing = a2;
+          st.inputs.push_back(b);
+          st.processing.sources.aes67 = a1 || a2;
+          if (tweak) tweak(st);
+        }) {
+    in2 = std::make_unique<AesSender>(rig.engine, group_of_process(group, 4), uint16_t(port + 20), tone_aes2);
+  }
+  // The selection of the processing, applied live (the derived flag as the config code derives it).
+  void select(bool a1, bool a2, bool icecast) {
+    auto& st = rig.cfg.stations[0];
+    st.inputs[0].processing = a1;
+    st.inputs[1].processing = a2;
+    st.processing.sources.aes67 = a1 || a2;
+    st.processing.sources.icecast = icecast;
+    rig.engine.apply_config(ready(rig.cfg));
+  }
+  // Lets the worker's delay settle, then records.
+  void record_from_steady() {
+    REQUIRE(processing_running(rig.engine, "s1"));
+    wait_media(rig.engine, 48000);
+    rig.out->start_recording(media_now(rig.engine));
+  }
+};
+
+}  // namespace
+
+TEST_CASE("encoder engine: processing per input: AES 1 processed, AES 2 beside it unprocessed: 2*A1 + A2 bit for bit") {
+  for (int attempt = 1; attempt <= kTriesWhenDisturbed; ++attempt) {
+    FakeIcecast ice;
+    TwoInputRig t("pi_two", "239.69.191.8", 15310, true, false, false, [&](be::StationConfig& st) {
+      st.streams = {stream("str1", be::Codec::Flac, 0, 48000, ice.port(), "/p.ogg")};
+    });
+    auto& engine = t.rig.engine;
+    REQUIRE(processing_running(engine, "s1"));
+    CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"Wejście"});
+    const uint64_t gaps_at_start = aes67_of(engine, "s1").gaps;
+    t.record_from_steady();
+    wait_media(engine, 3 * 48000);
+    uint64_t from = 0;
+    const Frames rec = t.rig.out->stop_recording(&from);
+    REQUIRE(rec.size() > 2 * 48000);
+    MESSAGE(t.rig.counters());
+    if (attempt < kTriesWhenDisturbed && disturbed(t.rig, gaps_at_start)) continue;  // see kTriesWhenDisturbed
+    // the AES67 output, from the first sample of the recording on: every frame is 2*A1 + A2 at the worker's delay
+    const auto c = classify(rec, from, {kF1});
+    size_t wrong = 0;
+    for (uint8_t b : c) wrong += b == 0;
+    CHECK_MESSAGE(wrong == 0, "frames that are not 2*A1 + A2: " << wrong << " of " << rec.size());
+    CHECK(max_step(rec) < kStepBound);
+    CHECK(t.rig.out->rx->stats().overruns == 0);
+    // the stream (FLAC, 16 bit): the same mix, a stretch of the last second found where the inputs are in time
+    auto conn = ice.latest("/p.ogg");
+    REQUIRE(conn);
+    const Decoded dec = decode_conn(ice, *conn);
+    const size_t dframes = dec.samples.size() / 2;
+    REQUIRE(dframes > 3 * 48000);
+    const SampleFn expected = [](uint64_t p, int ch) {
+      return pcm16(to_float(tone_aes(p, ch)) * 2.0f + to_float(tone_aes2(p, ch)));
+    };
+    CHECK(find_start(dec, dframes - 48000, 4800, expected, from - 10 * 48000, media_now(engine)).has_value());
+    CHECK(fake().value("created") == 1);
+    break;
+  }
+}
+
+TEST_CASE("encoder engine: processing per input: all inputs selected is the 1.5 output, 2*(A1 + A2), bit for bit") {
+  for (int attempt = 1; attempt <= kTriesWhenDisturbed; ++attempt) {
+    TwoInputRig t("pi_all", "239.69.191.9", 15311, true, true, false);
+    auto& engine = t.rig.engine;
+    const uint64_t gaps_at_start = aes67_of(engine, "s1").gaps;
+    t.record_from_steady();
+    wait_media(engine, 3 * 48000);
+    uint64_t from = 0;
+    const Frames rec = t.rig.out->stop_recording(&from);
+    REQUIRE(rec.size() > 2 * 48000);
+    if (attempt < kTriesWhenDisturbed && disturbed(t.rig, gaps_at_start)) continue;
+    CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"Wejście", "Wejście 2"});
+    const auto c = classify(rec, from, {kFA});
+    size_t wrong = 0;
+    for (uint8_t b : c) wrong += b == 0;
+    CHECK_MESSAGE(wrong == 0, "frames that are not 2*(A1 + A2): " << wrong << " of " << rec.size());
+    break;
+  }
+}
+
+TEST_CASE("encoder engine: processing per input: an input moved between the buses live: no click, nothing repeated or skipped") {
+  for (int attempt = 1; attempt <= kTriesWhenDisturbed; ++attempt) {
+    FakeIcecast ice;
+    TwoInputRig t("pi_move", "239.69.191.10", 15312, true, false, false, [&](be::StationConfig& st) {
+      st.streams = {stream("str1", be::Codec::Flac, 0, 48000, ice.port(), "/m.ogg")};
+    });
+    auto& engine = t.rig.engine;
+    REQUIRE(processing_running(engine, "s1"));
+    const uint64_t gaps_at_start = aes67_of(engine, "s1").gaps;
+    const auto stream_before = status_of(engine, "s1").streams.at(0).started_ns;
+    const auto station_before = status_of(engine, "s1").started_ns;
+    t.record_from_steady();
+    wait_media(engine, 2 * 48000);
+    t.select(false, true, false);  // input 1 leaves Stereo Tool, input 2 goes in
+    wait_media(engine, 2 * 48000);
+    t.select(true, false, false);  // and back
+    wait_media(engine, 2 * 48000);
+    uint64_t from = 0;
+    const Frames rec = t.rig.out->stop_recording(&from);
+    REQUIRE(rec.size() > 5 * 48000);
+    MESSAGE(t.rig.counters());
+    if (attempt < kTriesWhenDisturbed && disturbed(t.rig, gaps_at_start)) continue;
+    const auto c = classify(rec, from, {kF1, kF2});
+    const Story s = tell(c, 24000);
+    MESSAGE("story: " << s.text << ", frames in neither mix " << s.neither << ", longest " << s.longest_neither);
+    CHECK(s.text == "aba");
+    // each change of bus is a crossfade of 240 frames, in which the two inputs trade places
+    CHECK(s.longest_neither <= be::kRampFrames + 4);
+    CHECK(s.neither <= 2 * (be::kRampFrames + 4));
+    CHECK(max_step(rec) < kStepBound);
+    CHECK(t.rig.out->rx->stats().overruns == 0);
+    // no restart of anything: the same Stereo Tool, the same station, the same stream
+    CHECK(fake().value("created") == 1);
+    CHECK(fake().value("live") == 1);
+    CHECK(status_of(engine, "s1").started_ns == station_before);
+    CHECK(status_of(engine, "s1").streams.at(0).started_ns == stream_before);
+    CHECK(processing_of(engine, "s1").state == be::ProcessingState::Running);
+    CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"Wejście"});
+    break;
+  }
+}
+
+TEST_CASE("encoder engine: processing per input: the bypass of a mixed selection plays A1 + A2 on the same delay, never silence") {
+  for (int attempt = 1; attempt <= kTriesWhenDisturbed; ++attempt) {
+    TwoInputRig t("pi_byp", "239.69.191.11", 15313, true, false, false);
+    auto& engine = t.rig.engine;
+    const uint64_t gaps_at_start = aes67_of(engine, "s1").gaps;
+    t.record_from_steady();
+    wait_media(engine, 2 * 48000);
+    fake().set("process_throws", 1);  // Stereo Tool fails: the worker goes to the bypass
+    REQUIRE(wait_for([&] { return processing_of(engine, "s1").state == be::ProcessingState::Bypass; }, 5000));
+    wait_media(engine, 2 * 48000);
+    fake().set("process_throws", 0);
+    std::string err;
+    REQUIRE_MESSAGE(engine.restart_processing("s1", &err), err);  // and back into processing
+    REQUIRE(processing_running(engine, "s1"));
+    wait_media(engine, 2 * 48000);
+    uint64_t from = 0;
+    const Frames rec = t.rig.out->stop_recording(&from);
+    REQUIRE(rec.size() > 5 * 48000);
+    MESSAGE(t.rig.counters());
+    if (attempt < kTriesWhenDisturbed && disturbed(t.rig, gaps_at_start)) continue;
+    const auto c = classify(rec, from, {kF1, kF3});
+    const Story s = tell(c, 24000);
+    MESSAGE("story: " << s.text << ", frames in neither mix " << s.neither << ", longest " << s.longest_neither);
+    CHECK(s.text == "aba");  // 2*A1 + A2, then A1 + A2, then 2*A1 + A2 again
+    // the worker's crossfades touch the wet part only: A2 plays on, and nothing steps beyond the ramp
+    CHECK(s.longest_neither <= be::kRampFrames + 4);
+    CHECK(s.neither <= 2 * (be::kRampFrames + 4));
+    CHECK(max_step(rec) < kStepBound);
+    // never silence: every 10 ms has a signal
+    size_t quiet = 0;
+    for (size_t w = 0; w + 1 < rec.size() / kWin; ++w) {
+      const Tones tn = tones_in(rec, w);
+      quiet += tn.a500 < 0.1;
+    }
+    CHECK(quiet == 0);
+    CHECK(t.rig.out->rx->stats().overruns == 0);
+    CHECK(fake().value("created") == 2);  // the failed instance was built anew by the restart
+    CHECK(fake().value("live") == 1);
+    break;
+  }
+}
+
+TEST_CASE("encoder engine: processing per input: deselecting the last selected input takes the station out of processing, selecting it brings it back") {
+  for (int attempt = 1; attempt <= kTriesWhenDisturbed; ++attempt) {
+    TwoInputRig t("pi_route", "239.69.191.12", 15314, true, false, true);  // Icecast selected too: the worker stays when AES67 leaves
+    auto& engine = t.rig.engine;
+    const uint64_t gaps_at_start = aes67_of(engine, "s1").gaps;
+    t.record_from_steady();
+    wait_media(engine, 2 * 48000);
+    t.select(false, false, true);  // no AES input is selected any more: AES67 plays, and is not processed
+    CHECK(wait_for([&] { return t.rig.bypassed_for_source(); }, 2000));
+    CHECK(t.rig.proc().reason.find("źródło bez processingu") == 0);
+    CHECK(fake().value("live") == 1);
+    wait_media(engine, 2 * 48000);
+    t.select(true, false, true);
+    CHECK(wait_for([&] { return t.rig.running(); }, 2000));
+    wait_media(engine, 2 * 48000);
+    uint64_t from = 0;
+    const Frames rec = t.rig.out->stop_recording(&from);
+    REQUIRE(rec.size() > 5 * 48000);
+    MESSAGE(t.rig.counters());
+    if (attempt < kTriesWhenDisturbed && disturbed(t.rig, gaps_at_start)) continue;
+    const auto c = classify(rec, from, {kF1, kF0});
+    const Story s = tell(c, 24000);
+    MESSAGE("story: " << s.text << ", frames in neither mix " << s.neither << ", longest " << s.longest_neither);
+    CHECK(s.text == "aba");  // processed, the station's own path (A1 + A2 at the plain delay), processed
+    CHECK(s.longest_neither <= 4000);  // the output's delay changes twice (a pause of about 40 ms each)
+    CHECK(max_step(rec) < kStepBound);
+    CHECK(t.rig.out->rx->stats().overruns == 0);
+    CHECK(fake().value("created") == 1);
+    CHECK(logged("źródło AES67 przetwarzane"));
+    break;
+  }
+}
+
+TEST_CASE("encoder engine: processing per input: deselecting everything stops Stereo Tool, selecting again starts a new instance; disabling a selected input never restarts it") {
+  TwoInputRig t("pi_stop", "239.69.191.16", 15318, true, false, false);  // AES 1 selected, no Icecast selection
+  auto& engine = t.rig.engine;
+  REQUIRE(processing_running(engine, "s1"));
+  CHECK(fake().value("created") == 1);
+  const long long loads = fake().value("load_calls");  // one preset load per instance (a licence check is no sign: it runs on the fed audio)
+  // disabling and enabling the selected input: the worker is kept (unfed while it is off), no restart
+  t.rig.cfg.stations[0].inputs[0].enabled = false;
+  engine.apply_config(ready(t.rig.cfg));
+  CHECK(wait_for([&] { return t.rig.bypassed_for_source(); }, 2000));
+  CHECK(fake().value("created") == 1);
+  CHECK(fake().value("live") == 1);
+  t.rig.cfg.stations[0].inputs[0].enabled = true;
+  engine.apply_config(ready(t.rig.cfg));
+  CHECK(wait_for([&] { return t.rig.running(); }, 2000));
+  CHECK(fake().value("created") == 1);
+  CHECK(fake().value("load_calls") == loads);
+  // nothing selected any more (no AES input, no Icecast): Stereo Tool stops, the status says so
+  t.select(false, false, false);
+  CHECK(wait_for([&] { return fake().value("live") == 0; }, 3000));
+  CHECK(t.rig.proc().reason_code == be::ProcessingReason::NoSource);
+  CHECK(logged("wyłączony"));
+  // selected again: a new instance (its preset is loaded, its licence is checked on its first audio)
+  t.select(true, false, false);
+  CHECK(wait_for([&] { return t.rig.running(); }, 10000));
+  CHECK(fake().value("created") == 2);
+  CHECK(fake().value("load_calls") == loads + 1);
+}
+
+TEST_CASE("encoder engine: processing per input: the route follows the inputs' flags, never ProcessingSources::aes67") {
+  TwoInputRig t("pi_flags", "239.69.191.15", 15317, true, false, true);  // Icecast selected too: the worker stays
+  auto& engine = t.rig.engine;
+  REQUIRE(processing_running(engine, "s1"));
+  // the derived flag is stale and says "processed", but no input is: AES67 plays unprocessed
+  auto& st = t.rig.cfg.stations[0];
+  st.inputs[0].processing = false;
+  st.inputs[1].processing = false;
+  // (not ready(): it would take "aes67 and no input selected" for a 1.5 file and select every input)
+  be::EncoderConfig c = t.rig.cfg;
+  be::normalize_config(c);  // derives the flag from the inputs ...
+  CHECK_FALSE(c.stations[0].processing.sources.aes67);
+  c.stations[0].processing.sources.aes67 = true;  // ... so it is set after, to disagree with them
+  engine.apply_config(c);
+  CHECK(wait_for([&] { return t.rig.bypassed_for_source(); }, 2000));
+  // the other way round: the flag says "nothing" but AES 1 is selected: AES67 is processed
+  st.inputs[0].processing = true;
+  c = t.rig.cfg;
+  be::normalize_config(c);
+  CHECK(c.stations[0].processing.sources.aes67);
+  c.stations[0].processing.sources.aes67 = false;
+  engine.apply_config(c);
+  CHECK(wait_for([&] { return t.rig.running(); }, 2000));
+  CHECK(fake().value("created") == 1);  // one worker throughout
+}
+
+TEST_CASE("encoder engine: processing per input: Icecast and AES 1 selected, a failover and back: each source's part on its bus") {
+  for (int attempt = 1; attempt <= kTriesWhenDisturbed; ++attempt) {
+    TwoInputRig t("pi_fail", "239.69.191.13", 15315, true, false, true, [](be::StationConfig& st) {
+      st.source.failover = true;
+      st.source.silence_s = 2;
+      st.source.return_s = 2;
+    });
+    auto& engine = t.rig.engine;
+    REQUIRE(processing_running(engine, "s1"));
+    bp::sleep_ns(3'000'000'000);
+    CHECK(playing_source(engine, "s1", be::StationSource::Aes67));
+    const uint64_t gaps_at_start = aes67_of(engine, "s1").gaps;
+    t.rig.out->start_recording(media_now(engine));
+    wait_media(engine, 48000);
+    t.rig.in->paused = true;  // the studio fails: both of its inputs
+    t.in2->paused = true;
+    REQUIRE(wait_for([&] { return status_of(engine, "s1").on_backup; }, 15000));
+    CHECK(playing_source(engine, "s1", be::StationSource::Icecast));
+    // Icecast is selected: the station stays in processing (the worker is fed, with Icecast on the wet bus)
+    CHECK(t.rig.running());
+    CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"Wejście", "Icecast"});
+    wait_media(engine, 2 * 48000);
+    t.rig.in->paused = false;
+    t.in2->paused = false;
+    REQUIRE(wait_for([&] { return !status_of(engine, "s1").on_backup; }, 15000));
+    wait_media(engine, 2 * 48000);
+    uint64_t from = 0;
+    const Frames rec = t.rig.out->stop_recording(&from);
+    const std::string map = level_map(rec);
+    MESSAGE("heard: " << map);
+    MESSAGE(t.rig.counters());
+    if (attempt < kTriesWhenDisturbed && disturbed(t.rig, gaps_at_start)) continue;  // see kTriesWhenDisturbed
+    CHECK(sounds_of(map) == "AIA");  // 2*A1 (+ A2), the processed Icecast tone (twice its level), 2*A1 (+ A2)
+    CHECK(max_step(rec) < kStepBound * 2);
+    if (max_step(rec) >= kStepBound * 2) {
+      size_t at = 0;
+      double worst = 0;
+      for (size_t i = 1; i < rec.size(); ++i) {
+        const double d = std::fabs(double(rec[i][0]) - double(rec[i - 1][0])) / kFull;
+        if (d > worst) worst = d, at = i;
+      }
+      MESSAGE("largest step " << worst << " at frame " << at << " (window " << at / kWin << " of " << map.size() << ")");
+    }
+    CHECK(t.rig.out->rx->stats().overruns == 0);
+    // the AES67 stretches: input 1 on the wet bus, input 2 on the dry one, bit for bit
+    const auto c = classify(rec, from, {kF1});
+    size_t checked = 0, wrong = 0;
+    for (size_t w = 1; w + 1 < map.size(); ++w) {
+      if (map[w - 1] != 'A' || map[w] != 'A' || map[w + 1] != 'A') continue;
+      for (size_t i = 0; i < kWin; ++i) {
+        ++checked;
+        wrong += c[w * kWin + i] == 0;
+      }
+    }
+    CHECK(checked > 40 * kWin);
+    CHECK_MESSAGE(wrong == 0, "frames that are not 2*A1 + A2: " << wrong);
+    CHECK(fake().value("created") == 1);
+    CHECK(fake().value("live") == 1);
+    break;
+  }
+}
+
+TEST_CASE("encoder engine: processing per input: AES 1 processed, AES 2 and Icecast not: a source switch keeps A2 and the order") {
+  for (int attempt = 1; attempt <= kTriesWhenDisturbed; ++attempt) {
+    TwoInputRig t("pi_src", "239.69.191.14", 15316, true, false, false);
+    auto& engine = t.rig.engine;
+    const uint64_t gaps_at_start = aes67_of(engine, "s1").gaps;
+    t.record_from_steady();
+    wait_media(engine, 48000);
+    t.rig.set_main(be::StationSource::Icecast);  // Icecast is not selected: the worker waits
+    CHECK(wait_for([&] { return t.rig.bypassed_for_source(); }, 2000));
+    wait_media(engine, 3 * 48000 / 2);
+    t.rig.set_main(be::StationSource::Aes67);
+    CHECK(wait_for([&] { return t.rig.running(); }, 2000));
+    wait_media(engine, 2 * 48000);
+    uint64_t from = 0;
+    const Frames rec = t.rig.out->stop_recording(&from);
+    REQUIRE(rec.size() > 3 * 48000);
+    const std::string map = level_map(rec);
+    MESSAGE("heard: " << map);
+    MESSAGE(t.rig.counters());
+    if (attempt < kTriesWhenDisturbed && disturbed(t.rig, gaps_at_start)) continue;
+    CHECK(sounds_of(map) == "AiA");  // processed, Icecast as it is, processed
+    CHECK(max_step(rec) < kStepBound);
+    const auto c = classify(rec, from, {kF1});
+    size_t checked = 0, wrong = 0;
+    for (size_t w = 1; w + 1 < map.size(); ++w) {
+      if (map[w - 1] != 'A' || map[w] != 'A' || map[w + 1] != 'A') continue;
+      for (size_t i = 0; i < kWin; ++i) {
+        ++checked;
+        wrong += c[w * kWin + i] == 0;
+      }
+    }
+    CHECK(checked > 40 * kWin);
+    CHECK_MESSAGE(wrong == 0, "frames that are not 2*A1 + A2: " << wrong);
+    CHECK(fake().value("created") == 1);
+    break;
+  }
 }
 
 #endif  // BAM_FAKE_STEREOTOOL_PATH

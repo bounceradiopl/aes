@@ -78,11 +78,17 @@ Osobny program z tego samego repozytorium (wspólny rdzeń AES67/PTP): **enkoder
 - Do **16 stacji**, każda z do **3 wejściami AES67** (SDP wklejony albo z pliku; gain −60…+12 dB; opóźnienie 0–60 s co 0,1 s), sumowanymi w sygnał stacji.
 - Do **8 strumieni Icecast** na stację: **MP3** (LAME), **AAC-LC**, **HE-AAC**, **HE-AACv2** (Fraunhofer FDK AAC), **FLAC** (Ogg); 48 / 44,1 / 32 / 24 / 22,05 kHz; każdy z własnym serwerem, mountpointem, gainem i ponawianiem połączenia.
 - Panel WWW z logowaniem (port **8070**): stacje z miernikami, edycja, odpowiedniki bitrate'ów AAC ↔ MP3, statystyki, logi. Usługa Windows `BounceEncoder`, ikona w zasobniku, instalator `BounceEncoder-setup.exe`.
-- Opcjonalny **processing Stereo Tool** (Thimeo 11.08) na stacji, od wersji 1.1; opcjonalne **wyjście AES67** stacji, od wersji 1.2; bez RDS i metadanych; PTP jako slave (domyślnie) albo, od wersji 1.5, także jako master.
+- Opcjonalny **processing Stereo Tool** (Thimeo 11.08) na stacji, od wersji 1.1 (od 1.6 dla wybranych wejść); opcjonalne **wyjście AES67** stacji, od wersji 1.2; bez RDS i metadanych; PTP jako slave (domyślnie) albo, od wersji 1.5, także jako master.
 - Wersja 1.0.1: blokada logowania działa też przy równoległych próbach (wspólna poprawka z BounceAES Master 1.2.2).
 - Wersja 1.0.2: nowy wygląd panelu, wspólny z BounceAES Master 1.2.3 (lampka „NA ANTENIE” przy nadającym strumieniu, mierniki LED, pasek stanu na dole); bez zmian w działaniu.
 - Wersja 1.0.3: własna ikona z literami **BE** (BounceAES Master ma **BA**), w zasobniku, na skrótach, w instalatorze i w karcie przeglądarki; bez zmian w działaniu.
 - Wersja 1.0.4: poprawki bezpieczeństwa panelu (wspólne z BounceAES Master 1.2.5): złośliwie zbudowane zapytania są odrzucane przed logowaniem, bardzo długie hasła nie obciążają procesora.
+- **Wersja 1.6.0: processing wybranych wejść.**
+  - Wiersz **Przetwarzaj:** w sekcji Processing ma przełącznik na każde wejście (**AES 1 · nazwa**, **AES 2 · …**, **AES 3 · …**, **wejście Icecast**), w dowolnej kombinacji, np. tylko AES 1 i Icecast.
+  - Gdy wejścia grają naraz (muzyka i mikrofon), wybrane idą przez Stereo Tool, a pozostałe omijają go z tym samym opóźnieniem i są dosumowane po nim, bez echa. Takie wejścia zwykle są cichsze od przetworzonych: ustaw ich gain (panel o tym przypomina). Gdy wejścia się zastępują (studio A, studio B, zapas), niezaznaczone gra bez processingu, bez zmiany opóźnienia.
+  - Gdy Stereo Tool jest w obejściu (błąd, „nie nadąża”, licencja), wszystkie wejścia grają bez processingu, nigdy cisza. Zmiana wyboru na antenie jest płynna (5 ms), bez restartu Stereo Tool i strumieni.
+  - Jeden Stereo Tool na stację: obciążenie procesora i liczba licencji bez zmian. Statystyki pokazują, co jest przetwarzane (np. „przetwarza: Studio A, Icecast”, po nazwach wejść).
+  - Stacje i pliki z 1.5 działają bez zmian (dawne „wejścia AES67” zaznacza wszystkie wejścia AES). Eksport i import niosą wybór. Uwaga przy powrocie do 1.5: wersja 1.5 wczytuje plik 1.6 i przetwarza wszystkie wejścia AES, gdy zaznaczone jest którekolwiek.
 - **Wersja 1.5.0: sieć i zegar PTP, karta sieciowa Icecast.**
   - Sekcja **Sieć i zegar PTP** w Ustawieniach…: **Rola PTP** (tylko slave, automatyczna, preferowany master) oraz **Priorytet PTP 1** i **2**, tak jak w BounceAES Master. Domyślnie „tylko slave”, więc nic się nie zmienia. Rola i priorytety działają od razu, bez restartu usługi.
   - Gdy enkoder jest masterem, wyjścia AES67 nadają, a Statystyki i pasek stanu pokazują rolę. Uwaga: zła rola może przejąć zegar całej sieci; jeśli masterem ma być Orban, zostaw „tylko slave”.
