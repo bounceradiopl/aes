@@ -2737,18 +2737,22 @@ TEST_CASE("encoder engine: a flagged input that is disabled keeps the worker up,
   // the worker exists (ruling 1.6-R7) but nothing is routed to it: "źródło bez processingu"
   REQUIRE(wait_for([&] { return processing_of(engine, "s1").state == be::ProcessingState::Bypass &&
                                 processing_of(engine, "s1").reason_code == be::ProcessingReason::SourceBypassed; }, 5000));
-  CHECK(fake().value("created") == 1);
+  REQUIRE(wait_for([&] { return fake().value("created") == 1; }, 5000));  // the instance is built on the worker's own thread
   CHECK(fake().value("live") == 1);
   CHECK(processing_of(engine, "s1").processed_inputs.empty());  // the flagged input does not play
+  REQUIRE(wait_for([&] { return processing_of(engine, "s1").web_port > 0; }, 5000));  // known once its instance is set up
   const int port = processing_of(engine, "s1").web_port;
-  const int64_t licence_checks = fake().value("license_calls");
-  // AES 1 enabled: it plays and is routed to the same worker: no new instance, no licence check, no new web port
+  // (a licence check runs on the audio the worker is fed, so it is no sign of a new instance: a new
+  // instance is told by "created" and by the preset load it does once)
+  REQUIRE(wait_for([&] { return fake().value("load_calls") >= 1; }, 5000));
+  const long long loads = fake().value("load_calls");
+  // AES 1 enabled: it plays and is routed to the same worker: no new instance, no new preset load, no new web port
   cfg.stations[0].inputs[0].enabled = true;
   engine.apply_config(ready(cfg));
   REQUIRE(wait_for([&] { return processing_of(engine, "s1").reason_code != be::ProcessingReason::SourceBypassed; }, 5000));
   CHECK(processing_of(engine, "s1").processed_inputs == std::vector<std::string>{"Cisza"});
   CHECK(fake().value("created") == 1);
-  CHECK(fake().value("license_calls") == licence_checks);
+  CHECK(fake().value("load_calls") == loads);
   CHECK(processing_of(engine, "s1").web_port == port);
   // and disabled again: the same worker, unfed again, never rebuilt
   cfg.stations[0].inputs[0].enabled = false;
@@ -2756,7 +2760,7 @@ TEST_CASE("encoder engine: a flagged input that is disabled keeps the worker up,
   REQUIRE(wait_for([&] { return processing_of(engine, "s1").reason_code == be::ProcessingReason::SourceBypassed; }, 5000));
   CHECK(fake().value("created") == 1);
   CHECK(fake().value("deleted") == 0);
-  CHECK(fake().value("license_calls") == licence_checks);
+  CHECK(fake().value("load_calls") == loads);
   CHECK(processing_of(engine, "s1").web_port == port);
 }
 
@@ -5684,7 +5688,7 @@ TEST_CASE("encoder engine: processing per input: deselecting everything stops St
   auto& engine = t.rig.engine;
   REQUIRE(processing_running(engine, "s1"));
   CHECK(fake().value("created") == 1);
-  const long long licence_checks = fake().value("license_calls");
+  const long long loads = fake().value("load_calls");  // one preset load per instance (a licence check is no sign: it runs on the fed audio)
   // disabling and enabling the selected input: the worker is kept (unfed while it is off), no restart
   t.rig.cfg.stations[0].inputs[0].enabled = false;
   engine.apply_config(ready(t.rig.cfg));
@@ -5695,17 +5699,17 @@ TEST_CASE("encoder engine: processing per input: deselecting everything stops St
   engine.apply_config(ready(t.rig.cfg));
   CHECK(wait_for([&] { return t.rig.running(); }, 2000));
   CHECK(fake().value("created") == 1);
-  CHECK(fake().value("license_calls") == licence_checks);
+  CHECK(fake().value("load_calls") == loads);
   // nothing selected any more (no AES input, no Icecast): Stereo Tool stops, the status says so
   t.select(false, false, false);
   CHECK(wait_for([&] { return fake().value("live") == 0; }, 3000));
   CHECK(t.rig.proc().reason_code == be::ProcessingReason::NoSource);
   CHECK(logged("wyłączony"));
-  // selected again: a new instance, with its licence check
+  // selected again: a new instance (its preset is loaded, its licence is checked on its first audio)
   t.select(true, false, false);
   CHECK(wait_for([&] { return t.rig.running(); }, 10000));
   CHECK(fake().value("created") == 2);
-  CHECK(fake().value("license_calls") > licence_checks);
+  CHECK(fake().value("load_calls") == loads + 1);
 }
 
 TEST_CASE("encoder engine: processing per input: the route follows the inputs' flags, never ProcessingSources::aes67") {
