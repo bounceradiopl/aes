@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -94,7 +95,8 @@ bool valid_utf8(const std::string& s) {
 TEST_CASE("encoder config: defaults and JSON round trip") {
   auto d = be::default_encoder_config();
   CHECK(d.http_port == 8070);
-  CHECK(d.http_bind == "0.0.0.0");
+  CHECK(d.http_bind_icecast);  // 1.7: the panel follows the Icecast card
+  CHECK(d.http_bind == "127.0.0.1");  // ... and the card is automatic: this computer only
   CHECK(d.ptp_domain == 0);
   CHECK(d.stations.empty());
   CHECK(be::validate_config(d).empty());
@@ -2194,3 +2196,122 @@ TEST_CASE("encoder config: the Icecast input password is masked and merged by se
 }
 
 #endif  // BAM_WITH_CODECS
+
+TEST_CASE("encoder config: the panel on the Icecast card keeps http_bind an IPv4 address and round-trips") {
+  auto c = be::default_encoder_config();
+  CHECK(c.http_bind_icecast);
+  CHECK(be::validate_config(c).empty());
+  CHECK(contains(be::config_to_json(c), "\"http_bind_icecast\": true"));
+  CHECK(contains(be::config_to_json(c), "\"http_bind\": \"127.0.0.1\""));  // automatic card
+  CHECK(contains(be::config_to_api_json(c), "\"http_bind_icecast\": true"));
+  c.icecast_interface_ip = "10.1.2.3";
+  // the file says the card's address, so a 1.6.0 reader (IPv4 literals only) keeps the whole file
+  CHECK(contains(be::config_to_json(c), "\"http_bind\": \"10.1.2.3\""));
+  std::string err;
+  auto back = be::config_from_json(be::config_to_json(c), &err);
+  REQUIRE_MESSAGE(back, err);
+  CHECK(back->http_bind_icecast);
+  CHECK(back->http_bind == "10.1.2.3");
+  CHECK(be::config_to_json(*back) == be::config_to_json(c));
+  CHECK(be::validate_config(*back).empty());
+  // the other choices keep their address and the flag off
+  c.http_bind_icecast = false;
+  c.http_bind = "0.0.0.0";
+  back = be::config_from_json(be::config_to_json(c), &err);
+  REQUIRE_MESSAGE(back, err);
+  CHECK_FALSE(back->http_bind_icecast);
+  CHECK(back->http_bind == "0.0.0.0");
+  // the address is validated whatever the flag: never a word
+  for (const char* bad : {"icecast", "karta", "", "10.0.0"}) {
+    c.http_bind = bad;
+    CHECK_MESSAGE(find_issue(be::validate_config(c), "http_bind"), bad);
+  }
+  // a change of the card while the panel follows it moves http_bind with it (normalize_config)
+  c = be::default_encoder_config();
+  c.icecast_interface_ip = "10.1.2.3";
+  be::normalize_config(c);
+  CHECK(c.http_bind == "10.1.2.3");
+  c.icecast_interface_ip.clear();
+  be::normalize_config(c);
+  CHECK(c.http_bind == "127.0.0.1");
+}
+
+TEST_CASE("encoder config: the addresses the panel listens on") {
+  struct Row {
+    bool icecast;
+    const char* bind;
+    const char* card;
+    std::vector<std::string> want;
+  };
+  const std::vector<Row> table = {
+      {true, "ignored", "10.1.2.3", {"127.0.0.1", "10.1.2.3"}},
+      {true, "ignored", "", {"127.0.0.1"}},  // the card is automatic: this computer only
+      {true, "ignored", "127.0.0.1", {"127.0.0.1"}},
+      {false, "0.0.0.0", "10.1.2.3", {"0.0.0.0"}},  // every card, 127.0.0.1 included: one listener
+      {false, "0.0.0.0", "", {"0.0.0.0"}},
+      {false, "10.9.8.7", "10.1.2.3", {"127.0.0.1", "10.9.8.7"}},  // a specific address: and 127.0.0.1
+      {false, "127.0.0.1", "10.1.2.3", {"127.0.0.1"}},
+      {false, "nonsense", "10.1.2.3", {"127.0.0.1"}},  // never wider than this computer
+  };
+  for (const Row& r : table) {
+    auto c = be::default_encoder_config();
+    c.http_bind_icecast = r.icecast;
+    c.http_bind = r.bind;
+    c.icecast_interface_ip = r.card;
+    CHECK_MESSAGE(be::panel_listen_addresses(c) == r.want, (r.icecast ? "icecast" : r.bind) << " / card '" << r.card << "'");
+  }
+}
+
+TEST_CASE("encoder config: migration of a file written before 1.7 (no http_bind_icecast)") {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("bam-encoder-bind-" + std::to_string(bam::platform::current_pid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const std::string path = (dir / "config.json").string();
+  struct Row {
+    const char* bind;
+    const char* card;
+    bool want_icecast;
+    const char* want_bind;
+  };
+  const std::vector<Row> table = {
+      {"0.0.0.0", "10.1.2.3", true, "10.1.2.3"},  // the migration: the panel follows the card
+      {"0.0.0.0", "", false, "0.0.0.0"},          // an automatic card: stays
+      {"10.9.8.7", "10.1.2.3", false, "10.9.8.7"},
+      {"127.0.0.1", "10.1.2.3", false, "127.0.0.1"},
+      {"127.0.0.1", "", false, "127.0.0.1"},
+  };
+  for (const Row& r : table) {
+    const std::string text = std::string(R"({"version": 1, "interface_ip": "", "icecast_interface_ip": ")") + r.card +
+                             R"(", "http_bind": ")" + r.bind + R"(", "http_port": 8070})";  // as 1.6 wrote it
+    {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      out << text;
+    }
+    std::string err;
+    auto c = be::load_config_file(path, &err);
+    REQUIRE_MESSAGE(c, err);
+    CHECK_MESSAGE(c->http_bind_icecast == r.want_icecast, r.bind << " / card '" << r.card << "'");
+    CHECK_MESSAGE(c->http_bind == r.want_bind, r.bind << " / card '" << r.card << "'");
+    CHECK(be::validate_config(*c).empty());
+  }
+
+  // a file that has the key is not migrated: a deliberate "0.0.0.0" with a card stays
+  std::string err;
+  auto c = be::default_encoder_config();
+  c.icecast_interface_ip = "10.1.2.3";
+  c.http_bind_icecast = false;
+  c.http_bind = "0.0.0.0";
+  REQUIRE_MESSAGE(be::save_config_file(path, c, &err), err);
+  auto back = be::load_config_file(path, &err);
+  REQUIRE_MESSAGE(back, err);
+  CHECK_FALSE(back->http_bind_icecast);
+  CHECK(back->http_bind == "0.0.0.0");
+  // an explicit key wins over the address
+  auto explicit_key = be::config_from_json(
+      R"({"http_bind": "0.0.0.0", "http_bind_icecast": true, "icecast_interface_ip": "10.1.2.3"})", &err);
+  REQUIRE_MESSAGE(explicit_key, err);
+  CHECK(explicit_key->http_bind_icecast);
+  CHECK(explicit_key->http_bind == "10.1.2.3");
+  fs::remove_all(dir);
+}

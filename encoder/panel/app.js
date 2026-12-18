@@ -1805,7 +1805,11 @@ async function openSettings() {
     .map((o) => el("option", { value: o.value }, o.label)));
   $("#set-icecast-iface").value = net.icecast_interface_ip;
   $("#set-port").value = c.http_port;
+  $("#set-bind-mode").replaceChildren(...L.PANEL_BIND_CHOICES.map((o) => el("option", { value: o.value }, o.label)));
+  $("#set-bind-mode").value = L.panelBindChoice(c);
   $("#set-bind").value = c.http_bind;
+  $("#set-bind-now").textContent = L.panelAddressesText(state.live?.panel);
+  renderSettingsBind();
   $("#set-st-port").min = LIM.webPortBaseMin;
   $("#set-st-port").max = LIM.webPortBaseMax;
   $("#set-st-port").value = c.stereotool_web_port_base;
@@ -1828,6 +1832,16 @@ function renderSettingsRole() {
   $("#set-role-warning").hidden = !warning;
   $("#set-prio1").disabled = $("#set-prio2").disabled = !L.ptpPrioritiesEnabled(role);
 }
+// The text field of „inny adres” and the warning of „karta sieciowa Icecast” with the card on „automatycznie”.
+function renderSettingsBind() {
+  const choice = $("#set-bind-mode").value;
+  $("#set-bind").hidden = choice !== "custom";
+  const warning = L.panelBindWarning(choice, $("#set-icecast-iface").value);
+  $("#set-bind-warning").textContent = warning;
+  $("#set-bind-warning").hidden = !warning;
+}
+$("#set-bind-mode").addEventListener("change", renderSettingsBind);
+$("#set-icecast-iface").addEventListener("change", renderSettingsBind);
 $("#set-iface").addEventListener("change", renderSettingsRole);  // the warning asks for a card by hand while it is "automatycznie"
 $("#set-role").addEventListener("change", () => {
   $("#set-prio1").value = L.priority1ForRole($("#set-role").value, $("#set-prio1").value);  // the text: empty = unset, never 0
@@ -1881,7 +1895,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
     ptp_domain: Math.trunc(L.parseNumber($("#set-domain").value)),
     ...net.values,
     icecast_interface_ip: $("#set-icecast-iface").value,
-    http_bind: $("#set-bind").value.trim(),
+    ...L.panelBindValues($("#set-bind-mode").value, $("#set-bind").value, c),
     http_port: Math.trunc(L.parseNumber($("#set-port").value)),
     stereotool_web_port_base: Math.trunc(L.parseNumber($("#set-st-port").value)),
     meter_reference_dbfs: Math.trunc(L.parseNumber($("#set-meter-ref").value)),
