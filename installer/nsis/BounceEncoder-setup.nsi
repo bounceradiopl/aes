@@ -19,7 +19,7 @@
 ;
 ; Kreator: Welcome -> Licencja (GPLv3) -> folder -> Instalacja -> Finish.
 ; Instalacja: pliki (kodeki i Stereo Tool obok programu: ładowane są tylko z jego folderu), usługa Windows
-; "Bounce Encoder" (auto, restart po awarii), źródło Dziennika zdarzeń, dwie reguły zapory dla programu (UDP z podsieci lokalnych, TCP dla panelu),
+; "Bounce Encoder" (auto, restart po awarii), źródło Dziennika zdarzeń, dwie reguły zapory dla programu (UDP dla kart AoIP, TCP dla panelu; istniejące reguły tylko dostają nową ścieżkę programu),
 ; folder %ProgramData%\Bounce Encoder z uprawnieniami tylko dla administratorów i SYSTEM
 ; (config.json zawiera hasła strumieni) i podfolderem public\ do odczytu dla użytkowników
 ; (panel.json: adres panelu dla ikony w zasobniku), autostart ikony w zasobniku, skróty.
@@ -267,6 +267,20 @@ FunctionEnd
   Sleep 500
 !macroend
 
+; Reguła zapory dla BounceEncoder.exe: jest (netsh show rule kończy się kodem 0) -> poprawiamy tylko program i włączamy ją,
+; nie ma -> dodajemy. Reszta ustawień istniejącej reguły (np. ręcznie dopisany adres) zostaje.
+!macro FIREWALL_RULE NAME PROTO
+  nsExec::ExecToLog 'netsh advfirewall firewall show rule name="${NAME}"'
+  Pop $0
+  ${If} $0 == "0"
+    nsExec::ExecToLog 'netsh advfirewall firewall set rule name="${NAME}" new program="$INSTDIR\BounceEncoder.exe" enable=yes'
+    Pop $0
+  ${Else}
+    nsExec::ExecToLog 'netsh advfirewall firewall add rule name="${NAME}" dir=in action=allow program="$INSTDIR\BounceEncoder.exe" protocol=${PROTO} enable=yes profile=any'
+    Pop $0
+  ${EndIf}
+!macroend
+
 Section "Bounce Encoder" SecMain
   SectionIn RO
   !insertmacro CHECK_INSTDIR
@@ -405,19 +419,14 @@ Section "Bounce Encoder" SecMain
   WriteRegDWORD HKLM "${EVENTLOG_KEY}" "TypesSupported" 7
 
   ; --- zapora (1.7.0): dwie reguły na program zamiast jednej na wszystko; profile=any zostaje (sieci AoIP bywają "Publiczne") ---
-  ; najpierw kasujemy starą regułę z 1.6.0 i obie nowe (czysta aktualizacja)
+  ; stara reguła z 1.6.0 ("Bounce Encoder", na wszystko) znika; nowe reguły są dopisywane tylko wtedy, gdy ich nie ma,
+  ; a istniejącej instalator tylko poprawia ścieżkę programu (ręcznie zmienione ustawienia reguły zostają po aktualizacji)
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Bounce Encoder"'
   Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Bounce Encoder (AoIP UDP)"'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Bounce Encoder (panel TCP)"'
-  Pop $0
-  ; UDP (AES67 RTP, PTP 319/320, SAP 9875) tylko z podsieci lokalnych
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Bounce Encoder (AoIP UDP)" dir=in action=allow program="$INSTDIR\BounceEncoder.exe" protocol=UDP remoteip=LocalSubnet enable=yes profile=any'
-  Pop $0
+  ; UDP (AES67 RTP, PTP 319/320, SAP 9875): bez ograniczenia adresu nadawcy; zawężenie robi wiązanie gniazd z kartą AoIP
+  !insertmacro FIREWALL_RULE "Bounce Encoder (AoIP UDP)" "UDP"
   ; TCP (panel 8070) z dowolnego adresu; zawężenie robi adres, na którym nasłuchuje panel
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Bounce Encoder (panel TCP)" dir=in action=allow program="$INSTDIR\BounceEncoder.exe" protocol=TCP enable=yes profile=any'
-  Pop $0
+  !insertmacro FIREWALL_RULE "Bounce Encoder (panel TCP)" "TCP"
 
   ; --- ikona w zasobniku przy logowaniu (bez --panel: logowanie nie otwiera okna) ---
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "Bounce Encoder" '"$INSTDIR\BounceEncoderTray.exe"'
