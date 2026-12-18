@@ -1523,6 +1523,9 @@ struct EncoderHttpServer::Impl {
         const json stored = doc["stations"];
         for (const auto& [key, value] : body->items())
           if (key != "password_hash") doc[key] = value;  // the panel password changes only through /api/password
+        // ruling 1.7-R5: a client that sets http_bind without http_bind_icecast (1.6.0 knew no such key)
+        // gets that address: the panel leaves the Icecast card, as the old PUT did
+        if (body->contains("http_bind") && !body->contains("http_bind_icecast")) doc["http_bind_icecast"] = false;
         // a station (matched by id) sent without its "processing" keeps the stored one
         if (doc["stations"].is_array())
           for (json& st : doc["stations"]) {

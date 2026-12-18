@@ -4212,6 +4212,30 @@ TEST_CASE("encoder HTTP: the address change notice follows the Icecast card; the
   CHECK(body["notices"][0].get<std::string>().find("automatycznie") != std::string::npos);
 }
 
+TEST_CASE("encoder HTTP: a PUT with http_bind alone (an old client) takes the panel off the Icecast card and applies the address") {
+  Fixture f;
+  f.setup_and_login();
+  REQUIRE(f.put("/api/config", {{"icecast_interface_ip", kLoopback}, {"http_bind_icecast", true}})->status == 200);
+  REQUIRE(f.engine.config().http_bind_icecast);
+  // 1.6.0 clients know no http_bind_icecast: their address is what they get
+  auto r = f.put("/api/config", {{"http_bind", "0.0.0.0"}});
+  REQUIRE(r);
+  CHECK_MESSAGE(r->status == 200, r->body);
+  CHECK_FALSE(f.engine.config().http_bind_icecast);
+  CHECK(f.engine.config().http_bind == "0.0.0.0");
+  CHECK(f.file()["http_bind_icecast"] == false);
+  CHECK(f.file()["http_bind"] == "0.0.0.0");
+  // a request that names the flag keeps it: the 1.7 panel sends both
+  r = f.put("/api/config", {{"http_bind", kLoopback}, {"http_bind_icecast", true}});
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  CHECK(f.engine.config().http_bind_icecast);
+  // a request without http_bind leaves the flag alone
+  r = f.put("/api/config", {{"http_port", 8071}});
+  REQUIRE(r);
+  CHECK(f.engine.config().http_bind_icecast);
+}
+
 TEST_CASE("encoder HTTP: an import with the panel on the Icecast card says when it will be on 127.0.0.1 only") {
   Fixture f;
   f.setup_and_login();
