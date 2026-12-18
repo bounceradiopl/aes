@@ -711,11 +711,35 @@ TEST_CASE("encoder service: startup configuration") {
     const std::string path = unique_path("start");
     json j = json::parse(be::config_to_json(be::default_encoder_config()));
     j["http_bind"] = "127.0.0.l";  // a typo for a local-only address
+    j["http_bind_icecast"] = false;  // with the flag on, the typo is replaced by the card's address before validation
     std::ofstream(path) << j.dump();
     const be::EncoderConfig c = be::load_startup_config(path);
     CHECK(be::validate_config(c).empty());
     CHECK(c.http_bind == "127.0.0.1");
+    CHECK_FALSE(c.http_bind_icecast);
     std::remove(path.c_str());
+  }
+  SUBCASE("an invalid Icecast card with the panel on it listens on 127.0.0.1 only") {
+    be::EncoderConfig c = be::default_encoder_config();
+    c.http_bind_icecast = true;
+    c.icecast_interface_ip = "10.1.2.l";
+    CHECK(be::panel_listen_addresses(c) == std::vector<std::string>{"127.0.0.1"});
+  }
+  SUBCASE("a file no repair can save: the defaults, with the panel on this computer only") {
+    const std::string path = unique_path("start");
+    json j = json::parse(be::config_to_json(be::default_encoder_config()));
+    j["meter_reference_dbfs"] = -100;  // out of range, and no per-field repair exists for it
+    j["http_bind_icecast"] = true;
+    j["icecast_interface_ip"] = "192.0.2.1";
+    std::ofstream(path) << j.dump();
+    const be::EncoderConfig c = be::load_startup_config(path);
+    CHECK(be::validate_config(c).empty());
+    CHECK(exists(path + ".bad"));
+    CHECK_FALSE(c.http_bind_icecast);  // fail closed: not the product default of following the card
+    CHECK(c.http_bind == "127.0.0.1");
+    CHECK(be::panel_listen_addresses(c) == std::vector<std::string>{"127.0.0.1"});
+    std::remove(path.c_str());
+    std::remove((path + ".bad").c_str());
   }
   SUBCASE("a station still invalid while disabled is left out, the file kept as .bad") {
     const std::string path = unique_path("start");
@@ -4123,27 +4147,23 @@ TEST_CASE("encoder HTTP: another address and 127.0.0.1 both answer; a busy addre
     CHECK(rig.status()["panel"]["addresses"] == json::array({kLoopback, "127.0.0.2"}));
   }
   // 127.0.0.2:<port> is in use when the panel starts: 127.0.0.1 is up, the card is retried
-  httplib::Server blocker;
-  const int port = blocker.bind_to_any_port("127.0.0.2");
-  REQUIRE(port > 0);
-  std::thread blocking([&] { blocker.listen_after_bind(); });
-  while (!blocker.is_running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  // The blocker is a bp::TcpListener (SO_REUSEADDR only). An httplib::Server would set SO_REUSEPORT,
+  // and on Linux the panel's own listener could then share the address and the port with it.
+  std::string blocker_err;
+  auto blocker = bp::TcpListener::listen("127.0.0.2", 0, &blocker_err);
+  REQUIRE_MESSAGE(blocker, blocker_err);
+  const uint16_t port = blocker->port();
   {
-    PanelRig rig(true, "127.0.0.1", "127.0.0.2", static_cast<uint16_t>(port));
+    PanelRig rig(true, "127.0.0.1", "127.0.0.2", port);
     CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback});
     CHECK(rig.server.waiting_address() == "127.0.0.2");
     CHECK(rig.answers(kLoopback));
     CHECK_FALSE(rig.server.retry_waiting_address());
-    blocker.stop();
-    blocking.join();
+    blocker.reset();  // the address is free again
     CHECK(rig.server.retry_waiting_address());
     CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback, "127.0.0.2"});
     CHECK(rig.server.waiting_address().empty());
     CHECK(rig.answers("127.0.0.2"));
-  }
-  if (blocking.joinable()) {
-    blocker.stop();
-    blocking.join();
   }
 }
 #endif
