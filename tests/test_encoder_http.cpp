@@ -4182,7 +4182,8 @@ TEST_CASE("encoder HTTP: the address change notice follows the Icecast card; the
   CHECK(json::parse(r->body)["notices"].empty());
   CHECK(f.file()["http_bind_icecast"] == true);
   CHECK(f.file()["http_bind"] == kLoopback);  // always an address, for a 1.6.0 reader
-  // another card while the panel follows it: the panel moves after a restart
+  // another card while the panel follows it: http_bind follows (the card and the old bind are both 127.0.0.1
+  // here, so this checks the notice and the state; the sync itself is tested in 'encoder config: the panel on the Icecast card keeps http_bind an IPv4 address')
   r = f.put("/api/config", {{"icecast_interface_ip", kLoopback}});
   REQUIRE(r);
   CHECK(r->status == 200);
