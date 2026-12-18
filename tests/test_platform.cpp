@@ -157,6 +157,29 @@ TEST_CASE("open with a local address still receives loopback multicast") {
   CHECK(recv_with_timeout(*rx, buf, 500) == 2);
 }
 
+// BounceAES Master's situation on the same PC: its socket is on 0.0.0.0 (same port, address reuse), the
+// encoder's is bound to the card. One multicast datagram must reach both. On POSIX both are wildcard
+// sockets; on Windows this is the co-residence half of the bind-to-card assumption. Port 15008 is private.
+TEST_CASE("a wildcard socket and a socket bound to the card both receive the same multicast datagram") {
+  constexpr uint16_t kPort = 15008;
+  const std::string iface = "127.0.0.1";
+  std::string err;
+  auto wildcard = bp::UdpSocket::open(kPort, &err);
+  REQUIRE_MESSAGE(wildcard, err);
+  auto bound = bp::UdpSocket::open(kPort, &err, iface);
+  REQUIRE_MESSAGE(bound, err);
+  REQUIRE_MESSAGE(wildcard->join("239.69.200.31", iface, "", &err), err);
+  REQUIRE_MESSAGE(bound->join("239.69.200.31", iface, "", &err), err);
+  auto tx = bp::UdpSocket::open(0, &err);
+  REQUIRE_MESSAGE(tx, err);
+  REQUIRE(tx->set_multicast_out(iface, 1, true));
+  const std::vector<uint8_t> msg = {5, 5, 5};
+  REQUIRE(tx->send_to(msg, "239.69.200.31", kPort));
+  std::vector<uint8_t> buf(16);
+  CHECK_MESSAGE(recv_with_timeout(*wildcard, buf, 1000) == 3, "the wildcard socket (Master) got nothing");
+  CHECK_MESSAGE(recv_with_timeout(*bound, buf, 1000) == 3, "the socket bound to the card (encoder) got nothing");
+}
+
 #ifdef _WIN32
 TEST_CASE("open on Windows binds to the given local address") {
   std::string err;
@@ -194,7 +217,9 @@ TEST_CASE("open on Windows with a local address does not see a datagram sent to 
   CHECK_MESSAGE(recv_with_timeout(*wildcard, buf, 1000) == 3, "the control socket got nothing: 127.0.0.2 is not usable here");
   CHECK_MESSAGE(recv_with_timeout(*bound, buf, 300) == -1, "the socket bound to 127.0.0.1 got a datagram sent to 127.0.0.2");
 
-  // to its own address: it gets it
+  // to its own address: it gets it. The control socket goes first: Windows delivers a unicast datagram
+  // between sockets that share a port and an address reuse option in no guaranteed order.
+  wildcard.reset();
   const std::vector<uint8_t> own = {1, 1};
   REQUIRE(tx->send_to(own, "127.0.0.1", kPort));
   CHECK(recv_with_timeout(*bound, buf, 1000) == 2);
