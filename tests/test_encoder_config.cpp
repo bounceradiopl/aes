@@ -2195,8 +2195,6 @@ TEST_CASE("encoder config: the Icecast input password is masked and merged by se
   CHECK(from_panel->stations[0].icecast_input.password == "tajne-ic");
 }
 
-#endif  // BAM_WITH_CODECS
-
 TEST_CASE("encoder config: the panel on the Icecast card keeps http_bind an IPv4 address and round-trips") {
   auto c = be::default_encoder_config();
   CHECK(c.http_bind_icecast);
@@ -2315,3 +2313,5 @@ TEST_CASE("encoder config: migration of a file written before 1.7 (no http_bind_
   CHECK(explicit_key->http_bind == "10.1.2.3");
   fs::remove_all(dir);
 }
+
+#endif  // BAM_WITH_CODECS
