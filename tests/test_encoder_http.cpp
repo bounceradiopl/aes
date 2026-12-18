@@ -4237,6 +4237,47 @@ TEST_CASE("encoder HTTP: a PUT with http_bind alone (an old client) takes the pa
   CHECK(f.engine.config().http_bind_icecast);
 }
 
+TEST_CASE("encoder HTTP: aoip_bind_card is saved, kept by other saves, exported, and an import without the key keeps it") {
+  Fixture f;
+  f.setup_and_login();
+  CHECK(f.get("/api/config")["aoip_bind_card"] == true);  // the default; the panel has no control for it
+  auto r = f.put("/api/config", {{"aoip_bind_card", false}});
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["aoip_bind_card"] == false);
+  CHECK_FALSE(f.engine.config().aoip_bind_card);
+  // a save of other settings (the panel sends only what it shows) keeps it
+  r = f.put("/api/config", {{"ptp_domain", 5}});
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  CHECK(f.file()["aoip_bind_card"] == false);
+  CHECK(f.get("/api/config")["aoip_bind_card"] == false);
+  // export carries it; an import of that file keeps it
+  json file = json::parse(f.client->Get("/api/config/export", f.auth)->body);
+  CHECK(file["aoip_bind_card"] == false);
+  auto done = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(done);
+  REQUIRE_MESSAGE(done->status == 200, done->body);
+  CHECK_FALSE(f.engine.config().aoip_bind_card);
+  // a file written before 1.7.0 has no such key: this computer keeps its own value
+  file.erase("aoip_bind_card");
+  auto p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  REQUIRE_MESSAGE(p->status == 200, p->body);
+  CHECK(json::parse(p->body)["settings_changed"] == json::array());
+  done = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(done);
+  REQUIRE_MESSAGE(done->status == 200, done->body);
+  CHECK_FALSE(f.engine.config().aoip_bind_card);
+  CHECK(f.file()["aoip_bind_card"] == false);
+  // a file that says true changes it, and the preview lists it
+  file["aoip_bind_card"] = true;
+  p = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(p);
+  CHECK(json::parse(p->body)["settings_changed"] == json::array({"aoip_bind_card"}));
+  done = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(done);
+  CHECK(f.engine.config().aoip_bind_card);
+}
+
 TEST_CASE("encoder HTTP: an import with the panel on the Icecast card says when it will be on 127.0.0.1 only") {
   Fixture f;
   f.setup_and_login();

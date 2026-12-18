@@ -2315,4 +2315,29 @@ TEST_CASE("encoder config: migration of a file written before 1.7 (no http_bind_
   fs::remove_all(dir);
 }
 
+TEST_CASE("encoder config: aoip_bind_card (the 1.6 wildcard bind escape hatch) defaults to true and round-trips") {
+  auto c = be::default_encoder_config();
+  CHECK(c.aoip_bind_card);
+  CHECK(be::validate_config(c).empty());
+  CHECK(contains(be::config_to_json(c), "\"aoip_bind_card\": true"));
+  CHECK(contains(be::config_to_api_json(c), "\"aoip_bind_card\": true"));
+  std::string err;
+  // a file without the key (every file before 1.7.0): the card bind
+  auto old = be::config_from_json(R"({"interface_ip": "10.1.2.3"})", &err);
+  REQUIRE_MESSAGE(old, err);
+  CHECK(old->aoip_bind_card);
+  // false survives a save and a load, and the API document
+  c.aoip_bind_card = false;
+  CHECK(contains(be::config_to_json(c), "\"aoip_bind_card\": false"));
+  CHECK(contains(be::config_to_api_json(c), "\"aoip_bind_card\": false"));
+  auto back = be::config_from_json(be::config_to_json(c), &err);
+  REQUIRE_MESSAGE(back, err);
+  CHECK_FALSE(back->aoip_bind_card);
+  CHECK(be::config_to_json(*back) == be::config_to_json(c));
+  // a hand-written false
+  auto by_hand = be::config_from_json(R"({"aoip_bind_card": false})", &err);
+  REQUIRE_MESSAGE(by_hand, err);
+  CHECK_FALSE(by_hand->aoip_bind_card);
+}
+
 #endif  // BAM_WITH_CODECS

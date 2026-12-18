@@ -876,6 +876,7 @@ json settings_changed(const EncoderConfig& prev, const EncoderConfig& next) {
   if (next.interface_ip != prev.interface_ip) out.push_back("interface_ip");
   if (next.icecast_interface_ip != prev.icecast_interface_ip) out.push_back("icecast_interface_ip");
   if (next.ptp_domain != prev.ptp_domain) out.push_back("ptp_domain");
+  if (next.aoip_bind_card != prev.aoip_bind_card) out.push_back("aoip_bind_card");
   if (next.http_bind_icecast != prev.http_bind_icecast) out.push_back("http_bind_icecast");
   // while the panel follows the Icecast card, its address is only the card's (already listed)
   if (next.http_bind != prev.http_bind && !(prev.http_bind_icecast && next.http_bind_icecast)) out.push_back("http_bind");
@@ -1237,6 +1238,8 @@ struct EncoderHttpServer::Impl {
                                             std::to_string(prev.ptp_priority1) + "/" + std::to_string(prev.ptp_priority2) +
                                             ". Zmień je w Ustawieniach, jeśli trzeba."}});
     }
+    // a file written before 1.7.0 has no "aoip_bind_card": this computer keeps its own value
+    if (!file.contains("aoip_bind_card")) next->aoip_bind_card = prev.aoip_bind_card;
     next->ptp_role = prev.ptp_role;
     next->ptp_priority1 = prev.ptp_priority1;
     next->ptp_priority2 = prev.ptp_priority2;

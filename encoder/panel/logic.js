@@ -716,6 +716,7 @@
     ptp_role: "rola PTP", ptp_priority1: "priorytet PTP 1", ptp_priority2: "priorytet PTP 2",
     icecast_interface_ip: "karta sieciowa Icecast",
     http_bind_icecast: "adres panelu (wybór „karta sieciowa Icecast”)",
+    aoip_bind_card: "wiązanie gniazd AoIP z kartą (aoip_bind_card)",
   };
 
   const names = (list) => (list || []).map((n) => `„${n}”`).join(", ");

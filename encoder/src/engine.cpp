@@ -19,6 +19,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 #include "aes67_output.hpp"
 #include "aes67_sap.hpp"
@@ -58,6 +59,7 @@ constexpr int64_t kHousekeepingNs = 100'000'000;        // housekeeping thread p
 // A removed input keeps receiving this long, so the station can fade it out on real audio.
 constexpr int64_t kLingerNs = 500'000'000;
 constexpr int64_t kInterfaceCheckNs = 2'000'000'000;  // the automatic interface, looked up again
+constexpr int64_t kCardPresentCheckNs = 1'000'000'000;  // the AoIP card's address looked for in the interface list
 // The AES67 output's delay D (mix position -> RTP timestamp, spec §3) = the station's receive
 // latency + these two + the processing delay.
 constexpr uint32_t kAes67TickFrames = 480;    // the station's 10 ms tick
@@ -266,6 +268,15 @@ struct EncoderEngine::Impl {
   // only they still hold) once the engine has the only reference, never on the network thread.
   std::vector<std::shared_ptr<const detail::RxSet>> retired_rx_sets;
   int64_t iface_checked_ns = 0;  // the automatic interface was last looked up (housekeeping)
+  // The AoIP card's address (iface) is looked for in the interface list about every second: when it
+  // goes away and returns (a cable, a switch reboot, a driver reset) the sockets bound to it are
+  // opened again (check_card). card_epoch goes into every input's key and, with rebuild_card_sockets,
+  // makes the next apply() rebuild the inputs, PTP and SAP sockets whatever else is unchanged.
+  int64_t card_checked_ns = 0;
+  bool card_present = true;
+  bool bind_card = true;  // aoip_bind_card of the configuration last applied
+  int card_epoch = 0;
+  bool rebuild_card_sockets = false;
   // AES67 outputs: one sender while any station has one
   std::unique_ptr<Aes67Sender> aes67_sender;
   std::unique_ptr<Aes67Sap> aes67_sap;  // while any output is announced
@@ -346,6 +357,7 @@ struct EncoderEngine::Impl {
   void update_rx_set();
   void release_rx_sets();
   void check_interface(int64_t now);
+  void check_card(int64_t now);
   void housekeeping_loop();
   void housekeeping();
   void shutdown();
@@ -473,7 +485,7 @@ void EncoderEngine::Impl::update_inputs(StationRuntime& rt, const StationConfig&
   for (size_t i = 0; i < sc.inputs.size(); ++i) {
     const InputConfig& in = sc.inputs[i];
     if (!in.enabled) continue;
-    const std::string key = detail::input_key(in, iface);
+    const std::string key = detail::input_key(in, iface) + (card_epoch ? "#" + std::to_string(card_epoch) : std::string());
     // the same input by key: at the same position first, else wherever it was
     std::shared_ptr<InputEntry>* found = nullptr;
     if (i < old.size() && old[i] && old[i]->key == key) found = &old[i];
@@ -1044,17 +1056,55 @@ void EncoderEngine::Impl::check_interface(int64_t now) {
   apply(current);
 }
 
+// The AoIP card's address (the configured one, or the automatic one in use) is looked for in the
+// interface list about every second. 1.7 binds the receive sockets to it (Windows), and a socket
+// bound to an address that went away and returned may stay deaf: when it returns, the inputs, PTP
+// and SAP sockets are opened again (the streams keep running). A card that is down at start is
+// retried like the inputs already do (housekeeping); this is for the one that was up.
+void EncoderEngine::Impl::check_card(int64_t now) {
+  if (iface.empty()) {
+    card_present = true;
+    return;
+  }
+  if (now - card_checked_ns < kCardPresentCheckNs) return;
+  card_checked_ns = now;
+  const bool present = detail::address_present(iface);
+  if (present == card_present) return;
+  card_present = present;
+  if (!present) {
+    log_warning("Bounce Encoder: karta sieciowa " + iface + " zniknęła (kabel, przełącznik, sterownik?); strumienie działają dalej");
+    return;
+  }
+  log_info("Bounce Encoder: karta sieciowa " + iface + " wróciła; wejścia, PTP i SAP otwierają gniazda od nowa");
+  ++card_epoch;
+  rebuild_card_sockets = true;
+  const EncoderConfig current = config;
+  apply(current);
+}
+
 void EncoderEngine::Impl::apply(const EncoderConfig& next) {
   const std::string next_iface = next.interface_ip.empty() ? detail::default_interface_ip() : next.interface_ip;
   if (next_iface.empty()) log_warning("Nie znaleziono aktywnej karty sieciowej IPv4");
   if (next_iface != iface) log_info("Bounce Encoder: karta sieciowa " + (next_iface.empty() ? std::string("(brak)") : next_iface));
-  if (next_iface != iface && aes67_sender) {
+  // aoip_bind_card (the 1.6 wildcard bind) changes how every card socket is opened: they are opened again
+  if (next.aoip_bind_card != bind_card) {
+    bind_card = next.aoip_bind_card;
+    log_info(bind_card ? "Bounce Encoder: gniazda AoIP są wiązane z adresem karty sieciowej"
+                       : "Bounce Encoder: gniazda AoIP są wiązane z adresem 0.0.0.0 (aoip_bind_card: false, jak w wersji 1.6)");
+    ++card_epoch;
+    rebuild_card_sockets = true;
+  }
+  if (next_iface != iface) card_present = true;  // looked for again from the next pass (check_card)
+  detail::set_bind_card(bind_card);
+  const bool rebuild = std::exchange(rebuild_card_sockets, false);
+  if ((next_iface != iface || rebuild) && aes67_sender) {
     aes67_sender->set_interface(next_iface);
     aes67_iface_tried_ns = platform::monotonic_ns();
     if (const std::string err = aes67_sender->error(); !err.empty()) log_warning("Wyjście AES67: " + err);
   }
   iface = next_iface;
-  if (opts.enable_ptp && (!ptp || ptp->domain() != next.ptp_domain || ptp->iface() != iface)) {
+  if (rebuild) aes67_sap.reset();  // update_aes67_sap() opens its socket again
+  if (opts.enable_ptp && (!ptp || rebuild || ptp->domain() != next.ptp_domain || ptp->iface() != iface)) {
     ptp.reset();
     ptp = std::make_unique<PtpClient>(clock, next.ptp_domain, iface, detail::ptp_local_from(next));
   } else if (ptp) {
@@ -1188,6 +1238,7 @@ void EncoderEngine::Impl::housekeeping() {
   release_rx_sets();
   aes67_housekeeping();
   check_interface(now);
+  check_card(now);
 }
 
 // Logs the worker's state changes and runs the automatic retries of ruling S1: a Stereo Tool that

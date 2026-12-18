@@ -202,6 +202,11 @@ struct EncoderConfig {
   PtpRole ptp_role = PtpRole::Slave;
   int ptp_priority1 = 250;
   int ptp_priority2 = 128;
+  // Bounce Encoder 1.7: the AoIP receive sockets (inputs, PTP, SAP) are bound to the AoIP card's
+  // address on Windows. false = the 1.6 wildcard bind (0.0.0.0), an on-air escape hatch for a
+  // station whose inputs, PTP or SAP went silent after the upgrade. Not shown in the panel; set it
+  // in config.json (docs: Diagnostyka, ch. 16). Kept by export, import and every save.
+  bool aoip_bind_card = true;
   // The panel's address: always an IPv4 literal (Bounce Encoder 1.6 refuses anything else, so a
   // rollback keeps the whole file): "0.0.0.0" = every card, or one address.
   // Bounce Encoder 1.7: while http_bind_icecast is true the panel follows the Icecast network card

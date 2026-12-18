@@ -254,6 +254,7 @@ json to_json(const EncoderConfig& c, bool api) {
   j["ptp_role"] = ptp_role_name(c.ptp_role);
   j["ptp_priority1"] = c.ptp_priority1;
   j["ptp_priority2"] = c.ptp_priority2;
+  j["aoip_bind_card"] = c.aoip_bind_card;
   j["meter_reference_dbfs"] = c.meter_reference_dbfs;
   {
     EncoderConfig synced = c;  // an IPv4 literal always, as 1.6 needs (rollback)
@@ -441,6 +442,7 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
     }
     read_field(j, "ptp_priority1", c.ptp_priority1, "");
     read_field(j, "ptp_priority2", c.ptp_priority2, "");
+    read_field(j, "aoip_bind_card", c.aoip_bind_card, "");
     read_field(j, "meter_reference_dbfs", c.meter_reference_dbfs, "");
     read_field(j, "http_bind", c.http_bind, "");
     if (j.contains("http_bind_icecast")) {
