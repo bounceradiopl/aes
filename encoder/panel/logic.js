@@ -715,6 +715,7 @@
     stereotool_default_key: "domyślny klucz licencji Stereo Tool",
     ptp_role: "rola PTP", ptp_priority1: "priorytet PTP 1", ptp_priority2: "priorytet PTP 2",
     icecast_interface_ip: "karta sieciowa Icecast",
+    http_bind_icecast: "adres panelu (wybór „karta sieciowa Icecast”)",
   };
 
   const names = (list) => (list || []).map((n) => `„${n}”`).join(", ");
@@ -735,7 +736,7 @@
       out.push({ kind: "info", text: "Stacje bez zmian." });
     const settings = p.settings_changed || [];
     if (settings.length) out.push({ kind: "info", text: `Ustawienia wspólne, które ${done ? "się zmieniły" : "się zmienią"}: ${settings.map((k) => L.SETTING_LABELS[k] || k).join(", ")}` });
-    if (settings.includes("http_port") || settings.includes("http_bind"))
+    if (settings.includes("http_port") || settings.includes("http_bind") || settings.includes("http_bind_icecast"))
       out.push({ kind: "warn", text: "Zmienia się adres lub port panelu: nowy adres zadziała po ponownym uruchomieniu usługi, a panel pod starym adresem przestanie działać." });
     if (settings.includes("interface_ip"))
       out.push({ kind: "warn", text: "Zmienia się karta sieciowa AoIP: wejścia AES67 i zegar PTP przejdą na nią od razu." });
@@ -822,7 +823,7 @@
   L.SETTINGS_FIELD_CONTROLS = {
     interface_ip: "#set-iface", ptp_domain: "#set-domain", ptp_role: "#set-role",
     ptp_priority1: "#set-prio1", ptp_priority2: "#set-prio2", icecast_interface_ip: "#set-icecast-iface",
-    http_bind: "#set-bind", http_port: "#set-port", stereotool_web_port_base: "#set-st-port",
+    http_bind: "#set-bind", http_bind_icecast: "#set-bind-mode", http_port: "#set-port", stereotool_web_port_base: "#set-st-port",
     meter_reference_dbfs: "#set-meter-ref", stereotool_default_key: "#set-st-key",
   };
   L.settingsFieldControl = (field) => Object.hasOwn(L.SETTINGS_FIELD_CONTROLS, field) ? L.SETTINGS_FIELD_CONTROLS[field] : "";
@@ -858,6 +859,50 @@
     return out;
   };
   L.ICECAST_IFACE_AUTO = "automatycznie (system)";
+
+  // ---------------------------------------------------------------- the panel address (1.7)
+  // The „Adres panelu” choices. "icecast" (the default) = the panel listens on the Icecast network
+  // card's address; the service always also listens on 127.0.0.1. The others set http_bind itself.
+  L.PANEL_BIND_CHOICES = [
+    { value: "icecast", label: "karta sieciowa Icecast" },
+    { value: "all", label: "wszystkie karty sieciowe (0.0.0.0)" },
+    { value: "local", label: "tylko ten komputer (127.0.0.1)" },
+    { value: "custom", label: "inny adres" },
+  ];
+
+  // The choice that a configuration (GET /api/config) shows.
+  L.panelBindChoice = (c) => {
+    if (c?.http_bind_icecast === true) return "icecast";
+    if (c?.http_bind === "0.0.0.0") return "all";
+    if (c?.http_bind === "127.0.0.1") return "local";
+    return c?.http_bind ? "custom" : "icecast";
+  };
+
+  // The two fields a save sends for a choice. `typed`: the text of the "inny adres" field;
+  // `current`: the configuration, whose http_bind is sent back unchanged for "icecast" (the
+  // service derives it from the card, so a save without a change stays a save without a change).
+  L.panelBindValues = (choice, typed, current) => {
+    switch (choice) {
+      case "all": return { http_bind_icecast: false, http_bind: "0.0.0.0" };
+      case "local": return { http_bind_icecast: false, http_bind: "127.0.0.1" };
+      case "custom": return { http_bind_icecast: false, http_bind: String(typed ?? "").trim() };
+      default: return { http_bind_icecast: true, http_bind: current?.http_bind ?? "127.0.0.1" };
+    }
+  };
+
+  // The warning under „Adres panelu”: the panel follows the Icecast card while that card is
+  // „automatycznie (system)" (an empty address).
+  L.PANEL_LOCAL_ONLY_WARNING = "Panel będzie dostępny tylko na tym komputerze (127.0.0.1), dopóki nie wybierzesz karty sieciowej Icecast.";
+  L.panelBindWarning = (choice, icecastIp) => (choice === "icecast" && !String(icecastIp ?? "").trim() ? L.PANEL_LOCAL_ONLY_WARNING : "");
+
+  // Where the panel listens now, from the "panel" object of the status ({ port, addresses, waiting_for }):
+  // one line for the hint, or "" when the status has none (an older service, no status yet).
+  L.panelAddressesText = (panel) => {
+    if (!panel || !Array.isArray(panel.addresses) || !panel.addresses.length) return "";
+    const where = panel.addresses.map((a) => `${a === "0.0.0.0" ? "wszystkie karty" : a}:${panel.port}`).join(", ");
+    const waiting = panel.waiting_for ? ` Czeka na adres ${panel.waiting_for}:${panel.port} (karta sieciowa jest niedostępna), próbuje co kilka sekund.` : "";
+    return `Teraz panel działa pod: ${where}.${waiting}`;
+  };
 
   // The settings sent with a save: always every field of the section (rule R4), taken from the
   // current config for anything missing (an old configuration has no ptp_role and the like).
