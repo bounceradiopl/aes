@@ -45,8 +45,9 @@ bool address_present(const std::string& ip) {
     std::lock_guard lock(g_present_hook_m);
     if (g_present_hook) return g_present_hook(ip);
   }
+  // an address Windows still lists on an adapter whose cable is out counts as absent (I1)
   for (const auto& i : platform::list_interfaces())
-    if (i.ipv4 == ip) return true;
+    if (i.ipv4 == ip && i.up) return true;
   return false;
 }
 
