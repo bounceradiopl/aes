@@ -19,11 +19,11 @@
 ;
 ; Kreator: Welcome -> Licencja (GPLv3) -> folder -> Instalacja -> Finish.
 ; Instalacja: pliki (kodeki i Stereo Tool obok programu: ładowane są tylko z jego folderu), usługa Windows
-; "Bounce Encoder" (auto, restart po awarii), źródło Dziennika zdarzeń, reguła zapory dla programu,
+; "Bounce Encoder" (auto, restart po awarii), źródło Dziennika zdarzeń, dwie reguły zapory dla programu (UDP z podsieci lokalnych, TCP dla panelu),
 ; folder %ProgramData%\Bounce Encoder z uprawnieniami tylko dla administratorów i SYSTEM
 ; (config.json zawiera hasła strumieni) i podfolderem public\ do odczytu dla użytkowników
 ; (panel.json: adres panelu dla ikony w zasobniku), autostart ikony w zasobniku, skróty.
-; Deinstalacja: zatrzymuje i usuwa usługę, usuwa regułę zapory, źródło Dziennika zdarzeń, skróty
+; Deinstalacja: zatrzymuje i usuwa usługę, usuwa reguły zapory, źródło Dziennika zdarzeń, skróty
 ; i pliki; konfigurację w %ProgramData%\Bounce Encoder (z folderami Stereo Tool stacji) i presety
 ; Stereo Tool (stereotool\presets) usuwa tylko na wyraźne życzenie, każde osobno (deinstalacja
 ; cicha /S zostawia oba).
@@ -59,7 +59,7 @@ Unicode true
 
 !define APP "Bounce Encoder"
 !define PUBLISHER "BOUNCE SP. Z O.O."
-!define VER "1.6.0"
+!define VER "1.7.0"
 !define SERVICE "BounceEncoder"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BounceEncoder"
 !define EVENTLOG_KEY "SYSTEM\CurrentControlSet\Services\EventLog\Application\Bounce Encoder"
@@ -82,7 +82,7 @@ RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 InstallColors F72868 050505
 
-VIProductVersion "1.6.0.0"
+VIProductVersion "1.7.0.0"
 VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "CompanyName" "${PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP} - instalator"
@@ -404,10 +404,19 @@ Section "Bounce Encoder" SecMain
   WriteRegExpandStr HKLM "${EVENTLOG_KEY}" "EventMessageFile" "%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll"
   WriteRegDWORD HKLM "${EVENTLOG_KEY}" "TypesSupported" 7
 
-  ; --- zapora: odbiór AES67 (RTP), PTP 319/320, panel 8070 (reguła na program, nie na porty) ---
+  ; --- zapora (1.7.0): dwie reguły na program zamiast jednej na wszystko; profile=any zostaje (sieci AoIP bywają "Publiczne") ---
+  ; najpierw kasujemy starą regułę z 1.6.0 i obie nowe (czysta aktualizacja)
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Bounce Encoder"'
   Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Bounce Encoder" dir=in action=allow program="$INSTDIR\BounceEncoder.exe" enable=yes profile=any'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Bounce Encoder (AoIP UDP)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Bounce Encoder (panel TCP)"'
+  Pop $0
+  ; UDP (AES67 RTP, PTP 319/320, SAP 9875) tylko z podsieci lokalnych
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Bounce Encoder (AoIP UDP)" dir=in action=allow program="$INSTDIR\BounceEncoder.exe" protocol=UDP remoteip=LocalSubnet enable=yes profile=any'
+  Pop $0
+  ; TCP (panel 8070) z dowolnego adresu; zawężenie robi adres, na którym nasłuchuje panel
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Bounce Encoder (panel TCP)" dir=in action=allow program="$INSTDIR\BounceEncoder.exe" protocol=TCP enable=yes profile=any'
   Pop $0
 
   ; --- ikona w zasobniku przy logowaniu (bez --panel: logowanie nie otwiera okna) ---
@@ -481,6 +490,10 @@ Section "Uninstall"
   nsExec::ExecToLog 'sc.exe delete ${SERVICE}'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Bounce Encoder"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Bounce Encoder (AoIP UDP)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Bounce Encoder (panel TCP)"'
   Pop $0
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "Bounce Encoder"
   DeleteRegKey HKLM "${EVENTLOG_KEY}"
