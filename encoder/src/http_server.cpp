@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -1895,11 +1896,33 @@ bool EncoderHttpServer::start_panel(const EncoderConfig& cfg, std::string* error
 
 bool EncoderHttpServer::retry_waiting_address() {
   auto& m = *impl_;
+  // A listener whose thread ended (its card went away and accept failed) is dead whatever the
+  // card does later: it goes back to the waiting address and is bound again below, like a card
+  // that was not there at start.
+  std::vector<std::unique_ptr<Impl::Listener>> dead;
+  {
+    std::lock_guard lock(m.listeners_mutex);
+    if (m.stopping || m.listeners.empty()) return false;
+    for (auto it = m.listeners.begin(); it != m.listeners.end();) {
+      if (!(*it)->returned) {
+        ++it;
+        continue;
+      }
+      if (m.waiting_address.empty()) m.waiting_address = (*it)->address;
+      dead.push_back(std::move(*it));
+      it = m.listeners.erase(it);
+    }
+  }
+  for (auto& l : dead) {  // the thread has returned: the join is immediate, and the port is free again
+    if (l->thread.joinable()) l->thread.join();
+    log_warning("Panel: nasłuch na " + l->address + " zakończył się (karta sieciowa się rozłączyła?); ponawiam próbę co kilka sekund.");
+  }
+  dead.clear();
   std::string address;
   uint16_t port = 0;
   {
     std::lock_guard lock(m.listeners_mutex);
-    if (m.waiting_address.empty() || m.listeners.empty()) return false;
+    if (m.stopping || m.waiting_address.empty()) return false;
     if (!m.add_listener(m.waiting_address, m.port)) return false;
     address = std::move(m.waiting_address);
     m.waiting_address.clear();
@@ -1907,6 +1930,18 @@ bool EncoderHttpServer::retry_waiting_address() {
   }
   log_info("Panel Bounce Encoder dostępny także pod " + panel_url(address, port));
   return true;
+}
+
+bool EncoderHttpServer::end_listener_for_test(const std::string& address) {
+  auto& m = *impl_;
+  std::lock_guard lock(m.listeners_mutex);
+  for (auto& l : m.listeners) {
+    if (l->address != address) continue;
+    l->server->stop();
+    for (int i = 0; i < 200 && !l->returned; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return l->returned;
+  }
+  return false;
 }
 
 std::vector<std::string> EncoderHttpServer::addresses() const {

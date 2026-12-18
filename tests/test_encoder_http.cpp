@@ -4124,6 +4124,22 @@ TEST_CASE("encoder HTTP: a panel card that is not on this computer leaves 127.0.
   CHECK(logged);
 }
 
+TEST_CASE("encoder HTTP: a panel listener that ended (its card went away) is bound again by the retry") {
+  PanelRig rig(true, "127.0.0.1", kLoopback);
+  REQUIRE(rig.answers(kLoopback));
+  CHECK_FALSE(rig.server.retry_waiting_address());  // a healthy panel: nothing to do
+  REQUIRE(rig.server.end_listener_for_test(kLoopback));
+  CHECK_FALSE(rig.answers(kLoopback));  // dead: nothing listens
+  CHECK(rig.server.retry_waiting_address());
+  CHECK(rig.answers(kLoopback));
+  CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback});
+  CHECK(rig.server.waiting_address().empty());
+  bool logged = false;
+  for (const bam::LogEntry& e : bam::Logger::instance().recent(200))
+    logged |= e.level == bam::LogLevel::Warning && e.message.find("nasłuch na 127.0.0.1 zakończył się") != std::string::npos;
+  CHECK(logged);
+}
+
 TEST_CASE("encoder HTTP: 127.0.0.1 is the only listener of a configuration that names it") {
   PanelRig rig(false, "127.0.0.1", "10.1.2.3");
   CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback});
