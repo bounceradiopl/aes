@@ -141,6 +141,47 @@ TEST_CASE("recv reports the destination group on a shared socket") {
   }
 }
 
+// Port 15006 is private to these two cases (other cases use 15004/15005 and the encoder ports).
+TEST_CASE("open with a local address still receives loopback multicast") {
+  const std::string iface = "127.0.0.1";
+  std::string err;
+  auto rx = bp::UdpSocket::open(15006, &err, "127.0.0.1");
+  REQUIRE_MESSAGE(rx, err);
+  REQUIRE_MESSAGE(rx->join("239.69.200.21", iface, "", &err), err);
+  auto tx = bp::UdpSocket::open(0, &err);
+  REQUIRE(tx);
+  REQUIRE(tx->set_multicast_out(iface, 1, true));
+  const std::vector<uint8_t> msg = {7, 7};
+  REQUIRE(tx->send_to(msg, "239.69.200.21", 15006));
+  std::vector<uint8_t> buf(16);
+  CHECK(recv_with_timeout(*rx, buf, 500) == 2);
+}
+
+#ifdef _WIN32
+TEST_CASE("open on Windows binds to the given local address") {
+  std::string err;
+  auto bad = bp::UdpSocket::open(15006, &err, "not-an-address");
+  CHECK_FALSE(bad);
+  CHECK(err.find("not-an-address") != std::string::npos);
+  auto bad2 = bp::UdpSocket::open(15006, &err, "300.1.1.1");
+  CHECK_FALSE(bad2);
+  CHECK(err.find("300.1.1.1") != std::string::npos);
+  // a literal that is not one of this computer's addresses cannot be bound
+  auto foreign = bp::UdpSocket::open(15006, &err, "203.0.113.77");
+  CHECK_FALSE(foreign);
+  CHECK(err.find("203.0.113.77") != std::string::npos);
+}
+#else
+TEST_CASE("open on POSIX ignores the local address") {
+  std::string err;
+  // not an address at all, and not ours: both are ignored, the socket binds to 0.0.0.0
+  auto a = bp::UdpSocket::open(15006, &err, "not-an-address");
+  CHECK_MESSAGE(a, err);
+  auto b = bp::UdpSocket::open(0, &err, "203.0.113.77");
+  CHECK_MESSAGE(b, err);
+}
+#endif
+
 TEST_CASE("interfaces are listed") {
   auto list = bp::list_interfaces();
   CHECK_FALSE(list.empty());

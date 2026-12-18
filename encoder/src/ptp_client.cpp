@@ -97,8 +97,8 @@ void PtpClient::run() {
   bool warned = false;
   while (running_) {
     std::string err;
-    auto ev = platform::UdpSocket::open(kPtpEventPort, &err);
-    auto gen = ev ? platform::UdpSocket::open(kPtpGeneralPort, &err) : std::nullopt;
+    auto ev = platform::UdpSocket::open(kPtpEventPort, &err, iface_);
+    auto gen = ev ? platform::UdpSocket::open(kPtpGeneralPort, &err, iface_) : std::nullopt;
     if (ev && gen) {
       if (!ev->join(kPtpGroup, iface_, "", &err) || !gen->join(kPtpGroup, iface_, "", &err)) {
         ev.reset();

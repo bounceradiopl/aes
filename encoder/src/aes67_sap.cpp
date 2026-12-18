@@ -115,7 +115,7 @@ void Aes67Sap::run() {
         continue;
       }
       std::string err;
-      sock = platform::UdpSocket::open(kSapPort, &err);
+      sock = platform::UdpSocket::open(kSapPort, &err, iface);
       if (sock && !sock->join(kSapGroup, iface, "", &err)) sock.reset();
       if (!sock) {
         if (!warned) log_warning("SAP niedostępny: " + err);

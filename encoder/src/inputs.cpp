@@ -104,7 +104,8 @@ std::shared_ptr<InputRx> make_input_rx(const InputConfig& in, const std::string&
   if (int n = g_fail_opens.load(); n > 0 && g_fail_opens.compare_exchange_strong(n, n - 1)) {
     err = "błąd testowy";
   } else {
-    sock = platform::UdpSocket::open(s.port, &err);
+    // Windows binds to the AoIP card (empty iface: 0.0.0.0); POSIX ignores the address
+    sock = platform::UdpSocket::open(s.port, &err, iface);
   }
   if (!sock) {
     rx->error = "gniazdo odbiorcze: " + err;

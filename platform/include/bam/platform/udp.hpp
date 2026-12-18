@@ -20,8 +20,9 @@ bool net_init();  // WSAStartup on Windows; idempotent
 std::vector<NetInterface> list_interfaces();
 std::string default_interface_ip();  // first up, non-loopback IPv4, or "" when none
 
-// Non-blocking IPv4 UDP socket bound to 0.0.0.0:port with address reuse, so several sockets
-// (and other AES67 software) can share port 5004/319/320/9875.
+// Non-blocking IPv4 UDP socket bound to port with address reuse, so several sockets (and other
+// AES67 software) can share port 5004/319/320/9875. The local address is 0.0.0.0 unless open()
+// is given a local_ip (Windows only, see open()).
 // Whether a socket receives only the groups it joined itself is platform dependent (BSD/macOS: yes,
 // Windows and Linux: every group joined on that port). Callers that share a port between streams
 // therefore dispatch on the destination address reported by recv().
@@ -34,7 +35,14 @@ class UdpSocket {
   UdpSocket& operator=(const UdpSocket&) = delete;
   ~UdpSocket();
 
-  static std::optional<UdpSocket> open(uint16_t port, std::string* error);
+  // local_ip: the IPv4 address of the network card to bind the socket to.
+  //  - Windows: a non-empty local_ip binds to that address, so datagrams that arrive on other cards
+  //    never reach the socket (multicast groups are still joined with join()). An empty local_ip binds
+  //    to 0.0.0.0. A string that is not an IPv4 literal is an error that names it.
+  //  - POSIX (Linux, macOS): local_ip is IGNORED and the socket always binds to 0.0.0.0. A multicast
+  //    receiver bound to a unicast address gets no multicast there: the kernel matches the group
+  //    address against the bound address. No validation happens either, a bad literal is not an error.
+  static std::optional<UdpSocket> open(uint16_t port, std::string* error, const std::string& local_ip = "");
 
   // source != "" uses source-specific multicast (IGMPv3).
   bool join(const std::string& group, const std::string& iface_ip, const std::string& source, std::string* error);
