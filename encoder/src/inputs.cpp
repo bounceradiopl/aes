@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 
@@ -27,8 +28,41 @@ std::atomic<int> g_freed_on_rx{0};  // InputRx destroyed on a network thread (mu
 thread_local bool t_rx_thread = false;
 std::mutex g_iface_hook_m;
 std::function<std::string()> g_iface_hook;  // test hook for default_interface_ip()
+std::mutex g_card_opens_m;
+bool g_record_card_opens = false;         // test hook
+std::map<uint16_t, std::string> g_card_opens;  // test hook: port -> the card address of the last open
+std::map<uint16_t, int> g_card_open_counts;     // test hook: port -> how many opens
+std::atomic<bool> g_bind_card{true};            // EncoderConfig::aoip_bind_card (set by the engine)
+std::mutex g_present_hook_m;
+std::function<bool(const std::string&)> g_present_hook;  // test hook for address_present()
 constexpr int64_t kRetryNs = 5'000'000'000;
 }  // namespace
+
+void set_bind_card(bool on) { g_bind_card.store(on); }
+
+bool address_present(const std::string& ip) {
+  {
+    std::lock_guard lock(g_present_hook_m);
+    if (g_present_hook) return g_present_hook(ip);
+  }
+  // an address Windows still lists on an adapter whose cable is out counts as absent (I1)
+  for (const auto& i : platform::list_interfaces())
+    if (i.ipv4 == ip && i.up) return true;
+  return false;
+}
+
+std::optional<platform::UdpSocket> open_card_socket(uint16_t port, std::string* error, const std::string& card_ip) {
+  // aoip_bind_card false: the 1.6 wildcard bind (the card is still where the group is joined)
+  const std::string bind = g_bind_card.load() ? card_ip : std::string();
+  {
+    std::lock_guard lock(g_card_opens_m);
+    if (g_record_card_opens) {
+      g_card_opens[port] = bind;
+      ++g_card_open_counts[port];
+    }
+  }
+  return platform::UdpSocket::open(port, error, bind);
+}
 
 int64_t input_retry_ns() {
   const int ms = g_retry_ms.load();
@@ -62,6 +96,27 @@ namespace testing {
 int live_input_receivers() { return g_live_rx.load(); }
 int live_delay_lines() { return g_live_lines.load(); }
 void fail_next_input_opens(int n) { g_fail_opens.store(n); }
+void record_card_opens(bool on) {
+  std::lock_guard lock(g_card_opens_m);
+  g_record_card_opens = on;
+  g_card_opens.clear();
+  g_card_open_counts.clear();
+}
+int card_open_count(uint16_t port) {
+  std::lock_guard lock(g_card_opens_m);
+  const auto it = g_card_open_counts.find(port);
+  return it == g_card_open_counts.end() ? 0 : it->second;
+}
+void set_address_present_hook(std::function<bool(const std::string&)> hook) {
+  std::lock_guard lock(g_present_hook_m);
+  g_present_hook = std::move(hook);
+}
+std::optional<std::string> last_card_open(uint16_t port) {
+  std::lock_guard lock(g_card_opens_m);
+  const auto it = g_card_opens.find(port);
+  if (it == g_card_opens.end()) return std::nullopt;
+  return it->second;
+}
 void set_input_retry_ms(int ms) { g_retry_ms.store(ms); }
 int input_receivers_freed_on_rx_thread() { return g_freed_on_rx.load(); }
 void set_default_interface_hook(std::function<std::string()> hook) {
@@ -104,7 +159,8 @@ std::shared_ptr<InputRx> make_input_rx(const InputConfig& in, const std::string&
   if (int n = g_fail_opens.load(); n > 0 && g_fail_opens.compare_exchange_strong(n, n - 1)) {
     err = "błąd testowy";
   } else {
-    sock = platform::UdpSocket::open(s.port, &err);
+    // Windows binds to the AoIP card (empty iface: 0.0.0.0); POSIX ignores the address
+    sock = open_card_socket(s.port, &err, iface);
   }
   if (!sock) {
     rx->error = "gniazdo odbiorcze: " + err;

@@ -38,6 +38,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "bam/encoder/config.hpp"
 
@@ -72,6 +73,20 @@ class EncoderHttpServer {
   // Port 0 picks a free port (tests); port() tells which. false with a Polish *error when the
   // address cannot be bound.
   bool start(const std::string& bind, uint16_t port, std::string* error);
+  // Bounce Encoder 1.7: the panel on every address panel_listen_addresses(cfg) names, on
+  // cfg.http_port (0 = a free port). 127.0.0.1 (or 0.0.0.0) must bind, else false with *error;
+  // the second address (the Icecast card, a specific IP) that cannot be bound yet only gets a
+  // Polish log line and is retried by retry_waiting_address().
+  bool start_panel(const EncoderConfig& cfg, std::string* error);
+  // Tries the address start_panel could not bind (the card was not there). true when it came up.
+  // A listener whose thread ended meanwhile (accept failed because its card went away) is taken
+  // back to the same waiting state first and tried at once. The service calls it every few seconds.
+  bool retry_waiting_address();
+  // Test hook: ends the listener on `address` the way a failed accept does (its thread returns, the
+  // object stays until retry_waiting_address finds it). false when there is no such listener.
+  bool end_listener_for_test(const std::string& address);
+  std::vector<std::string> addresses() const;  // where the panel listens now
+  std::string waiting_address() const;         // the address still to come up, or ""
   void stop();
   uint16_t port() const;
 

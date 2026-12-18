@@ -742,6 +742,7 @@ test("1.4 import preview: what changes, what is switched off, the warnings", () 
     stations: { added: [], changed: [], removed: ["Stara"] } }).map((l) => l.text), ["Stacje usunięte (1): „Stara”"]);
   assert.deepEqual(L.importPreviewLines({ ok: true, stations: { added: [], changed: [], removed: [] } }).map((l) => l.text), ["Stacje bez zmian."]);
   assert.match(L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["interface_ip"] }).map((l) => l.text).join("\n"), /karta sieciowa AoIP/);
+  assert.match(L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["aoip_bind_card"] }).map((l) => l.text).join("\n"), /aoip_bind_card/);
   assert.equal(L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["interface_ip"] }).some((l) => l.kind === "warn" && /karta sieciowa/.test(l.text)), true);
   // errors come first and no "no changes" line is added next to them
   const bad = L.importPreviewLines({ ok: false, errors: [{ field: "stations", message: "to nie jest plik konfiguracji Bounce Encoder" }],
@@ -1013,4 +1014,56 @@ test("1.6 the processing line names the processed inputs from the status", () =>
   assert.equal(L.processingStatsText({ ...run, state: "bypass", reason_code: "starting", processed_inputs: ["AES 1"] }, true), "uruchamianie…");
   assert.equal(L.processingStatsText({ enabled: false }, true), "—");
   assert.equal(L.processingStatsText(undefined, true), "—");
+});
+
+test("1.7 the panel address choices: the Icecast card first, and what each choice sends", () => {
+  assert.deepEqual(L.PANEL_BIND_CHOICES.map((o) => o.value), ["icecast", "all", "local", "custom"]);
+  assert.equal(L.PANEL_BIND_CHOICES[0].label, "karta sieciowa Icecast");
+  // what a configuration shows
+  assert.equal(L.panelBindChoice({ http_bind_icecast: true, http_bind: "10.0.0.5" }), "icecast");  // http_bind is the card's address then
+  assert.equal(L.panelBindChoice({ http_bind_icecast: false, http_bind: "0.0.0.0" }), "all");
+  assert.equal(L.panelBindChoice({ http_bind_icecast: false, http_bind: "127.0.0.1" }), "local");
+  assert.equal(L.panelBindChoice({ http_bind_icecast: false, http_bind: "192.168.1.5" }), "custom");
+  assert.equal(L.panelBindChoice({ http_bind: "0.0.0.0" }), "all");  // an older service has no flag
+  assert.equal(L.panelBindChoice({}), "icecast");
+  assert.equal(L.panelBindChoice(null), "icecast");
+  // what a save sends
+  const cur = { http_bind: "10.0.0.5", http_bind_icecast: true };
+  assert.deepEqual(L.panelBindValues("icecast", "ignored", cur), { http_bind_icecast: true, http_bind: "10.0.0.5" });
+  assert.deepEqual(L.panelBindValues("all", "", cur), { http_bind_icecast: false, http_bind: "0.0.0.0" });
+  assert.deepEqual(L.panelBindValues("local", "", cur), { http_bind_icecast: false, http_bind: "127.0.0.1" });
+  assert.deepEqual(L.panelBindValues("custom", "  192.168.1.5 ", cur), { http_bind_icecast: false, http_bind: "192.168.1.5" });
+  assert.deepEqual(L.panelBindValues("custom", undefined, cur), { http_bind_icecast: false, http_bind: "" });  // the server refuses it
+  assert.deepEqual(L.panelBindValues("icecast", "", null), { http_bind_icecast: true, http_bind: "127.0.0.1" });
+  // choice -> values -> choice
+  for (const choice of ["icecast", "all", "local"]) assert.equal(L.panelBindChoice(L.panelBindValues(choice, "", cur)), choice);
+});
+
+test("1.7 the warning when the panel follows an Icecast card that is automatic", () => {
+  const text = "Panel będzie dostępny tylko na tym komputerze (127.0.0.1), dopóki nie wybierzesz karty sieciowej Icecast.";
+  assert.equal(L.panelBindWarning("icecast", ""), text);
+  assert.equal(L.panelBindWarning("icecast", undefined), text);
+  assert.equal(L.panelBindWarning("icecast", "  "), text);
+  assert.equal(L.panelBindWarning("icecast", "10.0.0.5"), "");
+  for (const choice of ["all", "local", "custom"]) assert.equal(L.panelBindWarning(choice, ""), "", choice);
+});
+
+test("1.7 where the panel listens now, from the status", () => {
+  assert.equal(L.panelAddressesText({ port: 8070, addresses: ["127.0.0.1"] }), "Teraz panel działa pod: 127.0.0.1:8070.");
+  assert.equal(L.panelAddressesText({ port: 8070, addresses: ["127.0.0.1", "10.0.0.5"] }), "Teraz panel działa pod: 127.0.0.1:8070, 10.0.0.5:8070.");
+  assert.equal(L.panelAddressesText({ port: 8070, addresses: ["0.0.0.0"] }), "Teraz panel działa pod: wszystkie karty:8070.");
+  const waiting = L.panelAddressesText({ port: 8070, addresses: ["127.0.0.1"], waiting_for: "10.0.0.5" });
+  assert.match(waiting, /Czeka na adres 10\.0\.0\.5:8070/);
+  assert.equal(L.panelAddressesText(undefined), "");
+  assert.equal(L.panelAddressesText({ port: 8070, addresses: [] }), "");
+  assert.equal(L.settingsFieldControl("http_bind_icecast"), "#set-bind-mode");
+  assert.equal(L.settingsFieldControl("http_bind"), "#set-bind");
+});
+
+test("1.7 an import that changes the panel choice says the address changes", () => {
+  const lines = L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["http_bind_icecast"] });
+  assert.match(lines.map((l) => l.text).join("\n"), /adres panelu \(wybór „karta sieciowa Icecast”\)/);
+  assert.equal(lines.some((l) => l.kind === "warn" && /ponownym uruchomieniu usługi/.test(l.text)), true);
+  const warned = L.importPreviewLines({ ok: true, stations: {}, warnings: [{ field: "http_bind", message: "Panel będzie dostępny tylko na tym komputerze (127.0.0.1), dopóki nie wybierzesz karty sieciowej Icecast." }] });
+  assert.equal(warned.some((l) => l.kind === "warn" && /127\.0\.0\.1/.test(l.text)), true);
 });

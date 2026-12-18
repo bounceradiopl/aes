@@ -22,6 +22,7 @@
 #include "bam/config.hpp"  // min_rx_latency_us, kMinRxLatencyUs, kMaxRxLatencyUs
 #include "bam/encoder/dsp.hpp"
 #include "bam/ipv4.hpp"
+#include "bam/log.hpp"
 #include "bam/platform/process.hpp"
 #include "bam/sdp.hpp"
 
@@ -253,8 +254,14 @@ json to_json(const EncoderConfig& c, bool api) {
   j["ptp_role"] = ptp_role_name(c.ptp_role);
   j["ptp_priority1"] = c.ptp_priority1;
   j["ptp_priority2"] = c.ptp_priority2;
+  j["aoip_bind_card"] = c.aoip_bind_card;
   j["meter_reference_dbfs"] = c.meter_reference_dbfs;
-  j["http_bind"] = c.http_bind;
+  {
+    EncoderConfig synced = c;  // an IPv4 literal always, as 1.6 needs (rollback)
+    sync_http_bind(synced);
+    j["http_bind"] = synced.http_bind;
+  }
+  j["http_bind_icecast"] = c.http_bind_icecast;
   j["http_port"] = c.http_port;
   if (!api) j["password_hash"] = c.password_hash;
   j["stereotool_default_key"] = api ? std::string() : c.stereotool_default_key;
@@ -435,8 +442,17 @@ std::optional<EncoderConfig> config_from_json(std::string_view text, std::string
     }
     read_field(j, "ptp_priority1", c.ptp_priority1, "");
     read_field(j, "ptp_priority2", c.ptp_priority2, "");
+    read_field(j, "aoip_bind_card", c.aoip_bind_card, "");
     read_field(j, "meter_reference_dbfs", c.meter_reference_dbfs, "");
     read_field(j, "http_bind", c.http_bind, "");
+    if (j.contains("http_bind_icecast")) {
+      read_field(j, "http_bind_icecast", c.http_bind_icecast, "");
+    } else {
+      // a file or an export of 1.6 or earlier: the panel was on every card and an Icecast card is
+      // chosen -> it follows that card now; any other address stays as it is
+      c.http_bind_icecast = c.http_bind == "0.0.0.0" && !c.icecast_interface_ip.empty();
+    }
+    sync_http_bind(c);
     read_field(j, "http_port", c.http_port, "");
     read_field(j, "password_hash", c.password_hash, "");
     read_field(j, "stereotool_default_key", c.stereotool_default_key, "");
@@ -849,6 +865,24 @@ std::vector<EncoderConfigIssue> validate_config(const EncoderConfig& c) {
   return issues;
 }
 
+void sync_http_bind(EncoderConfig& c) {
+  if (!c.http_bind_icecast) return;
+  if (c.icecast_interface_ip.empty()) c.http_bind = "127.0.0.1";
+  else if (parse_ipv4(c.icecast_interface_ip)) c.http_bind = c.icecast_interface_ip;
+}
+
+std::vector<std::string> panel_listen_addresses(const EncoderConfig& c) {
+  constexpr const char* kLoopback = "127.0.0.1";
+  std::string extra;
+  if (c.http_bind_icecast) extra = c.icecast_interface_ip;
+  else if (c.http_bind == "0.0.0.0") return {"0.0.0.0"};
+  else extra = c.http_bind;
+  if (extra == "0.0.0.0") return {"0.0.0.0"};  // 127.0.0.1 is part of it: never two listeners on one port
+  std::vector<std::string> out = {kLoopback};
+  if (!extra.empty() && extra != kLoopback && parse_ipv4(extra)) out.push_back(extra);
+  return out;
+}
+
 std::vector<EncoderConfigIssue> config_warnings(const EncoderConfig& c) {
   std::vector<EncoderConfigIssue> warnings;
   std::map<std::string, size_t> first_on_key;  // effective key -> the first station using it
@@ -870,6 +904,7 @@ std::vector<EncoderConfigIssue> config_warnings(const EncoderConfig& c) {
 
 std::vector<std::string> normalize_config(EncoderConfig& c) {
   std::vector<std::string> notices;
+  sync_http_bind(c);
   c.stereotool_default_key = trim_blanks(c.stereotool_default_key);
   c.stereotool_default_key_clear = false;
   std::set<std::string> station_ids;  // in lower case: a new id never differs from one only in case
@@ -1020,7 +1055,15 @@ std::optional<EncoderConfig> load_config_file(const std::string& path, std::stri
     if (error) *error = "błąd odczytu " + path;
     return std::nullopt;
   }
-  return config_from_json(text, error, startup_warning);
+  auto cfg = config_from_json(text, error, startup_warning);
+  // 1.7: the migration itself is in config_from_json (no "http_bind_icecast" key); here it is logged
+  if (cfg && cfg->http_bind_icecast) {
+    const json doc = json::parse(text, nullptr, false);
+    if (doc.is_object() && !doc.contains("http_bind_icecast"))
+      log_info("Adres panelu: dotychczasowe „0.0.0.0” zamieniono na „karta sieciowa Icecast” (" + cfg->icecast_interface_ip +
+               "); panel zawsze działa też pod 127.0.0.1");
+  }
+  return cfg;
 }
 
 bool save_config_file(const std::string& path, const EncoderConfig& c, std::string* error) {

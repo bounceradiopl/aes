@@ -141,6 +141,100 @@ TEST_CASE("recv reports the destination group on a shared socket") {
   }
 }
 
+// Port 15006 is private to these two cases (other cases use 15004/15005 and the encoder ports).
+TEST_CASE("open with a local address still receives loopback multicast") {
+  const std::string iface = "127.0.0.1";
+  std::string err;
+  auto rx = bp::UdpSocket::open(15006, &err, "127.0.0.1");
+  REQUIRE_MESSAGE(rx, err);
+  REQUIRE_MESSAGE(rx->join("239.69.200.21", iface, "", &err), err);
+  auto tx = bp::UdpSocket::open(0, &err);
+  REQUIRE(tx);
+  REQUIRE(tx->set_multicast_out(iface, 1, true));
+  const std::vector<uint8_t> msg = {7, 7};
+  REQUIRE(tx->send_to(msg, "239.69.200.21", 15006));
+  std::vector<uint8_t> buf(16);
+  CHECK(recv_with_timeout(*rx, buf, 500) == 2);
+}
+
+// BounceAES Master's situation on the same PC: its socket is on 0.0.0.0 (same port, address reuse), the
+// encoder's is bound to the card. One multicast datagram must reach both. On POSIX both are wildcard
+// sockets; on Windows this is the co-residence half of the bind-to-card assumption. Port 15008 is private.
+TEST_CASE("a wildcard socket and a socket bound to the card both receive the same multicast datagram") {
+  constexpr uint16_t kPort = 15008;
+  const std::string iface = "127.0.0.1";
+  std::string err;
+  auto wildcard = bp::UdpSocket::open(kPort, &err);
+  REQUIRE_MESSAGE(wildcard, err);
+  auto bound = bp::UdpSocket::open(kPort, &err, iface);
+  REQUIRE_MESSAGE(bound, err);
+  REQUIRE_MESSAGE(wildcard->join("239.69.200.31", iface, "", &err), err);
+  REQUIRE_MESSAGE(bound->join("239.69.200.31", iface, "", &err), err);
+  auto tx = bp::UdpSocket::open(0, &err);
+  REQUIRE_MESSAGE(tx, err);
+  REQUIRE(tx->set_multicast_out(iface, 1, true));
+  const std::vector<uint8_t> msg = {5, 5, 5};
+  REQUIRE(tx->send_to(msg, "239.69.200.31", kPort));
+  std::vector<uint8_t> buf(16);
+  CHECK_MESSAGE(recv_with_timeout(*wildcard, buf, 1000) == 3, "the wildcard socket (Master) got nothing");
+  CHECK_MESSAGE(recv_with_timeout(*bound, buf, 1000) == 3, "the socket bound to the card (encoder) got nothing");
+}
+
+#ifdef _WIN32
+TEST_CASE("open on Windows binds to the given local address") {
+  std::string err;
+  auto bad = bp::UdpSocket::open(15006, &err, "not-an-address");
+  CHECK_FALSE(bad);
+  CHECK(err.find("not-an-address") != std::string::npos);
+  auto bad2 = bp::UdpSocket::open(15006, &err, "300.1.1.1");
+  CHECK_FALSE(bad2);
+  CHECK(err.find("300.1.1.1") != std::string::npos);
+  // a literal that is not one of this computer's addresses cannot be bound
+  auto foreign = bp::UdpSocket::open(15006, &err, "203.0.113.77");
+  CHECK_FALSE(foreign);
+  CHECK(err.find("203.0.113.77") != std::string::npos);
+}
+
+// The spec's negative test: a socket bound to one local address does not see a datagram that was sent
+// to another local address. Windows has all of 127.0.0.0/8 on the loopback adapter, so 127.0.0.2 stands
+// in for "another card". A wildcard socket on the same port is the control: it is what BounceAES Master
+// has (0.0.0.0, same port, address reuse), and it must get the datagram for 127.0.0.2, which shows that
+// the datagram was deliverable and that the bound socket's silence is the bind. Port 15007 is private.
+TEST_CASE("open on Windows with a local address does not see a datagram sent to another local address") {
+  constexpr uint16_t kPort = 15007;
+  std::string err;
+  auto bound = bp::UdpSocket::open(kPort, &err, "127.0.0.1");
+  REQUIRE_MESSAGE(bound, err);
+  auto wildcard = bp::UdpSocket::open(kPort, &err);
+  REQUIRE_MESSAGE(wildcard, err);
+  auto tx = bp::UdpSocket::open(0, &err);
+  REQUIRE_MESSAGE(tx, err);
+  std::vector<uint8_t> buf(16);
+
+  // to the other address: only the wildcard socket gets it
+  const std::vector<uint8_t> other = {2, 2, 2};
+  REQUIRE(tx->send_to(other, "127.0.0.2", kPort));
+  CHECK_MESSAGE(recv_with_timeout(*wildcard, buf, 1000) == 3, "the control socket got nothing: 127.0.0.2 is not usable here");
+  CHECK_MESSAGE(recv_with_timeout(*bound, buf, 300) == -1, "the socket bound to 127.0.0.1 got a datagram sent to 127.0.0.2");
+
+  // to its own address: it gets it. The control socket goes first: Windows delivers a unicast datagram
+  // between sockets that share a port and an address reuse option in no guaranteed order.
+  wildcard.reset();
+  const std::vector<uint8_t> own = {1, 1};
+  REQUIRE(tx->send_to(own, "127.0.0.1", kPort));
+  CHECK(recv_with_timeout(*bound, buf, 1000) == 2);
+}
+#else
+TEST_CASE("open on POSIX ignores the local address") {
+  std::string err;
+  // not an address at all, and not ours: both are ignored, the socket binds to 0.0.0.0
+  auto a = bp::UdpSocket::open(15006, &err, "not-an-address");
+  CHECK_MESSAGE(a, err);
+  auto b = bp::UdpSocket::open(0, &err, "203.0.113.77");
+  CHECK_MESSAGE(b, err);
+}
+#endif
+
 TEST_CASE("interfaces are listed") {
   auto list = bp::list_interfaces();
   CHECK_FALSE(list.empty());

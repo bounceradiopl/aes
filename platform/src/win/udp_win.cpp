@@ -112,8 +112,14 @@ void UdpSocket::close() {
   }
 }
 
-std::optional<UdpSocket> UdpSocket::open(uint16_t port, std::string* error) {
+std::optional<UdpSocket> UdpSocket::open(uint16_t port, std::string* error, const std::string& local_ip) {
   net_init();
+  in_addr bind_addr{};
+  bind_addr.s_addr = htonl(INADDR_ANY);
+  if (!local_ip.empty() && inet_pton(AF_INET, local_ip.c_str(), &bind_addr) != 1) {
+    if (error) *error = "nieprawidłowy adres IPv4 karty: " + local_ip;
+    return std::nullopt;
+  }
   SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (s == INVALID_SOCKET) {
     if (error) *error = wsa_error("socket");
@@ -131,9 +137,10 @@ std::optional<UdpSocket> UdpSocket::open(uint16_t port, std::string* error) {
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
-  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_addr = bind_addr;
   if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    if (error) *error = wsa_error(("bind na porcie " + std::to_string(port)).c_str());
+    if (error)
+      *error = wsa_error(("bind na " + (local_ip.empty() ? std::string("porcie ") : local_ip + ":") + std::to_string(port)).c_str());
     closesocket(s);
     return std::nullopt;
   }

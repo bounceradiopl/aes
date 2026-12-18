@@ -3823,6 +3823,184 @@ TEST_CASE("AES67 output: announced by SAP with its SDP, withdrawn when disabled 
   CHECK(del.hash == ann.hash);
 }
 
+// Windows binds these sockets to the card, POSIX ignores the address, so only the call itself can be
+// checked on every system: each caller hands the AoIP card to UdpSocket::open (via open_card_socket).
+// A caller that passes "" (0.0.0.0) or opens the socket another way fails here.
+TEST_CASE("encoder engine: inputs, PTP and SAP open their sockets on the AoIP card") {
+  namespace dt = be::detail::testing;
+  struct Restore {
+    ~Restore() {
+      dt::record_card_opens(false);
+      dt::set_default_interface_hook({});
+    }
+  } restore;
+  constexpr uint16_t kInPort = 15272;
+  const auto run = [&](const std::string& configured_card) {
+    be::EncoderConfig cfg = sap_config("239.69.172.1", kInPort);  // an input, and an AES67 output announced by SAP
+    cfg.interface_ip = configured_card;
+    be::EncoderEngineOptions opts = sap_options();
+    opts.enable_ptp = true;
+    dt::record_card_opens(true);
+    be::EncoderEngine engine(opts);
+    std::string err;
+    REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+    const uint16_t ports[] = {kInPort, bam::kPtpEventPort, bam::kPtpGeneralPort, bam::kSapPort};
+    CHECK(wait_for(
+        [&] {
+          for (uint16_t port : ports)
+            if (!dt::last_card_open(port)) return false;
+          return true;
+        },
+        5000));
+    for (uint16_t port : ports) {
+      const auto card = dt::last_card_open(port);
+      REQUIRE_MESSAGE(card, "port " << port << ": no socket was opened through open_card_socket");
+      CHECK_MESSAGE(*card == kLoopback, "port " << port << " was opened for card '" << *card << "'");
+    }
+    engine.stop();
+  };
+  SUBCASE("the card is chosen in the settings") { run(kLoopback); }
+  SUBCASE("the card is automatic: the one the system picks") {
+    dt::set_default_interface_hook([] { return std::string(kLoopback); });
+    run("");
+  }
+}
+
+// Ruling 1.7-R7: "aoip_bind_card": false is the 1.6 wildcard bind. Every caller then passes "" to
+// UdpSocket::open, which open_card_socket records.
+TEST_CASE("encoder engine: aoip_bind_card false opens the inputs, PTP and SAP sockets on 0.0.0.0") {
+  namespace dt = be::detail::testing;
+  struct Restore {
+    ~Restore() { dt::record_card_opens(false); }
+  } restore;
+  constexpr uint16_t kInPort = 15278;
+  be::EncoderConfig cfg = sap_config("239.69.178.1", kInPort);
+  cfg.interface_ip = kLoopback;  // the card is still the multicast interface
+  cfg.aoip_bind_card = false;
+  be::EncoderEngineOptions opts = sap_options();
+  opts.enable_ptp = true;
+  dt::record_card_opens(true);
+  be::EncoderEngine engine(opts);
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  const uint16_t ports[] = {kInPort, bam::kPtpEventPort, bam::kPtpGeneralPort, bam::kSapPort};
+  CHECK(wait_for(
+      [&] {
+        for (uint16_t port : ports)
+          if (!dt::last_card_open(port)) return false;
+        return true;
+      },
+      5000));
+  for (uint16_t port : ports) {
+    const auto card = dt::last_card_open(port);
+    REQUIRE_MESSAGE(card, "port " << port << ": no socket was opened through open_card_socket");
+    CHECK_MESSAGE(card->empty(), "port " << port << " was opened for card '" << *card << "'");
+  }
+  // the input still works, on the wildcard socket joined on the card
+  AesSender sender(engine, "239.69.178.1", kInPort, sig_a);
+  CHECK(wait_for([&] {
+    const auto in = engine.status().stations.at(0).inputs.at(0);
+    return in.error.empty() && in.signal;
+  }, 5000));
+  engine.stop();
+}
+
+// A card whose address goes away (cable out, switch reboot, driver reset) and comes back: the
+// sockets bound to it are opened again, the panel is not the engine's business (see the HTTP tests).
+TEST_CASE("encoder engine: a card whose address goes away and returns gets its input, PTP and SAP sockets rebuilt") {
+  namespace dt = be::detail::testing;
+  struct Present {
+    std::atomic<bool> up{true};
+  };
+  static Present present;
+  present.up = true;
+  struct Restore {
+    ~Restore() {
+      dt::record_card_opens(false);
+      dt::set_address_present_hook({});
+    }
+  } restore;
+  dt::set_address_present_hook([](const std::string& ip) { return ip != kLoopback || present.up.load(); });
+  constexpr uint16_t kInPort = 15279;
+  be::EncoderConfig cfg = sap_config("239.69.179.1", kInPort);  // the card is chosen: interface_ip = 127.0.0.1
+  be::EncoderEngineOptions opts = sap_options();
+  opts.enable_ptp = true;
+  dt::record_card_opens(true);
+  be::EncoderEngine engine(opts);
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  const uint16_t ports[] = {kInPort, bam::kPtpEventPort, bam::kPtpGeneralPort, bam::kSapPort};
+  REQUIRE(wait_for(
+      [&] {
+        for (uint16_t port : ports)
+          if (dt::card_open_count(port) == 0) return false;
+        return true;
+      },
+      5000));
+  const uint64_t receiver = engine.status().stations.at(0).inputs.at(0).receiver_id;
+  std::map<uint16_t, int> before;
+  for (uint16_t port : ports) before[port] = dt::card_open_count(port);
+
+  // the address is gone for a while: nothing is rebuilt meanwhile
+  present.up = false;
+  bp::sleep_ns(2'500'000'000);
+  for (uint16_t port : ports) CHECK_MESSAGE(dt::card_open_count(port) == before[port], "port " << port << " reopened while the card was gone");
+  CHECK(engine.status().stations[0].inputs[0].receiver_id == receiver);
+
+  // and back: every socket bound to the card is opened again
+  present.up = true;
+  CHECK(wait_for(
+      [&] {
+        for (uint16_t port : ports)
+          if (dt::card_open_count(port) <= before[port]) return false;
+        return true;
+      },
+      8000));
+  for (uint16_t port : ports) CHECK_MESSAGE(dt::card_open_count(port) > before[port], "port " << port << " was not reopened");
+  CHECK(engine.status().stations[0].inputs[0].receiver_id != receiver);
+  AesSender sender(engine, "239.69.179.1", kInPort, sig_a);
+  CHECK(wait_for([&] {
+    const auto in = engine.status().stations.at(0).inputs.at(0);
+    return in.error.empty() && in.signal;
+  }, 5000));
+  // a card that stays does not cause more rebuilds
+  const int settled = dt::card_open_count(kInPort);
+  bp::sleep_ns(2'500'000'000);
+  CHECK(dt::card_open_count(kInPort) == settled);
+  engine.stop();
+}
+
+// The same for the card the system picks (automatic): the address is the same when it returns.
+TEST_CASE("encoder engine: the automatic card that goes away and returns at the same address gets its sockets rebuilt") {
+  namespace dt = be::detail::testing;
+  static std::atomic<bool> up;
+  up = true;
+  struct Restore {
+    ~Restore() {
+      dt::record_card_opens(false);
+      dt::set_address_present_hook({});
+      dt::set_default_interface_hook({});
+    }
+  } restore;
+  dt::set_default_interface_hook([] { return up.load() ? std::string(kLoopback) : std::string(); });
+  dt::set_address_present_hook([](const std::string& ip) { return ip != kLoopback || up.load(); });
+  constexpr uint16_t kInPort = 15280;
+  be::EncoderConfig cfg = sap_config("239.69.180.1", kInPort);
+  cfg.interface_ip = "";  // automatic
+  dt::record_card_opens(true);
+  be::EncoderEngine engine(sap_options());
+  std::string err;
+  REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+  REQUIRE(wait_for([&] { return dt::card_open_count(kInPort) > 0; }, 5000));
+  const int before = dt::card_open_count(kInPort);
+  up = false;
+  bp::sleep_ns(2'500'000'000);
+  CHECK(dt::card_open_count(kInPort) == before);
+  up = true;
+  CHECK(wait_for([&] { return dt::card_open_count(kInPort) > before; }, 8000));
+  engine.stop();
+}
+
 TEST_CASE("AES67 output: another device announcing the same address is reported, the address stays") {
   be::EncoderConfig cfg = sap_config("239.69.171.1", 15271);
   be::EncoderEngine engine(sap_options());

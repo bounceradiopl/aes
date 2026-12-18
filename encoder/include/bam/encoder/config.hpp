@@ -202,7 +202,19 @@ struct EncoderConfig {
   PtpRole ptp_role = PtpRole::Slave;
   int ptp_priority1 = 250;
   int ptp_priority2 = 128;
-  std::string http_bind = "0.0.0.0";
+  // Bounce Encoder 1.7: the AoIP receive sockets (inputs, PTP, SAP) are bound to the AoIP card's
+  // address on Windows. false = the 1.6 wildcard bind (0.0.0.0), an on-air escape hatch for a
+  // station whose inputs, PTP or SAP went silent after the upgrade. Not shown in the panel; set it
+  // in config.json (docs: Diagnostyka, ch. 16). Kept by export, import and every save.
+  bool aoip_bind_card = true;
+  // The panel's address: always an IPv4 literal (Bounce Encoder 1.6 refuses anything else, so a
+  // rollback keeps the whole file): "0.0.0.0" = every card, or one address.
+  // Bounce Encoder 1.7: while http_bind_icecast is true the panel follows the Icecast network card
+  // instead, and http_bind is that card's address (icecast_interface_ip), or 127.0.0.1 while the
+  // card is automatic (sync_http_bind keeps it so; a 1.6 reader then listens on the same address).
+  // The panel always also listens on 127.0.0.1 (panel_listen_addresses).
+  std::string http_bind = "127.0.0.1";
+  bool http_bind_icecast = true;  // a new configuration: the panel on the Icecast card
   int http_port = kDefaultEncoderHttpPort;
   std::string password_hash;  // panel login (bam/auth.hpp make_password_hash)
   std::string stereotool_default_key;  // secret; used by stations without their own key
@@ -330,7 +342,23 @@ EncoderConfig mask_passwords(const EncoderConfig& c);
 // case, and port); another server, or an address that does not parse, needs the password again.
 void merge_passwords(EncoderConfig& next, const EncoderConfig& previous);
 
+// While http_bind_icecast: http_bind = icecast_interface_ip, or "127.0.0.1" when that is empty
+// (an unparsable card address is left alone: validate_config reports it). Idempotent; run by
+// config_from_json, normalize_config and the import rule that clears a missing card.
+void sync_http_bind(EncoderConfig& c);
+
+// The addresses the panel listens on (Bounce Encoder 1.7), in order, without duplicates:
+//  - http_bind_icecast: 127.0.0.1 and the Icecast card's address (only 127.0.0.1 while the card
+//    is "automatically", icecast_interface_ip empty);
+//  - http_bind "0.0.0.0": just that one (it covers 127.0.0.1);
+//  - another address: 127.0.0.1 and that address ("127.0.0.1" itself: one).
+// An invalid address (validate_config refuses it) gives 127.0.0.1 only.
+std::vector<std::string> panel_listen_addresses(const EncoderConfig& c);
+
 // Reads the configuration file; *missing = true when it does not exist (then nullopt, no error).
+// A file written before 1.7 has no "http_bind_icecast" key: with http_bind "0.0.0.0" and an Icecast
+// card chosen it gets http_bind_icecast = true (the panel follows the card; config_from_json, logged
+// here), otherwise false (http_bind as it is).
 // `startup_warning`: see config_from_json.
 std::optional<EncoderConfig> load_config_file(const std::string& path, std::string* error, bool* missing = nullptr,
                                               std::string* startup_warning = nullptr);

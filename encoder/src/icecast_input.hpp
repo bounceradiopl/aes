@@ -35,7 +35,7 @@ class IcecastInput {
  public:
   // Starts the thread when cfg.enabled and the URL is valid; a bad URL (also "https://") gives
   // State::Error and no thread, and a disabled input State::Off. user_agent: e.g.
-  // encoder_user_agent() (product name and version constant, e.g. "Bounce Encoder/1.6.0").
+  // encoder_user_agent() (product name and version constant, e.g. "Bounce Encoder/1.7.0").
   // local_ip: the Icecast network card (IPv4 to connect from; empty = the system's choice); an
   // address that is not on this computer shows as the error "karta sieciowa Icecast niedostępna
   // (adres ...)" and is retried like any other.

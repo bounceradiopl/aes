@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -829,6 +830,25 @@ bool icecast_interface_missing(const EncoderConfig& next, const EncoderConfig& p
          !address_on_this_computer(next.icecast_interface_ip);
 }
 
+// The panel on "karta sieciowa Icecast" while that card is "automatycznie": 127.0.0.1 only.
+constexpr const char* kPanelLocalOnlyWarning =
+    "Panel będzie dostępny tylko na tym komputerze (127.0.0.1), dopóki nie wybierzesz karty sieciowej Icecast.";
+
+bool panel_waits_for_card(const EncoderConfig& c) { return c.http_bind_icecast && c.icecast_interface_ip.empty(); }
+
+// The panel moves only after the service restarts (the listeners are made at start). A notice for a
+// change of the addresses it listens on (the address, the Icecast card while the panel follows it)
+// or of the port.
+std::optional<std::string> panel_address_notice(const EncoderConfig& prev, const EncoderConfig& next) {
+  const std::vector<std::string> before = panel_listen_addresses(prev), after = panel_listen_addresses(next);
+  if (before == after && next.http_port == prev.http_port) return std::nullopt;
+  const std::string port = std::to_string(next.http_port);
+  std::string where;
+  for (const std::string& a : after) where += (where.empty() ? "" : " i ") + a + ":" + port;
+  if (panel_waits_for_card(next)) where += ", karta sieciowa Icecast jest ustawiona na „automatycznie”";
+  return "Nowy adres panelu (" + where + ") zadziała po ponownym uruchomieniu usługi";
+}
+
 // The stations of a configuration in the file form, by id (compared field by field, secrets included,
 // in memory only).
 std::map<std::string, json> stations_by_id(const EncoderConfig& c) {
@@ -857,7 +877,10 @@ json settings_changed(const EncoderConfig& prev, const EncoderConfig& next) {
   if (next.interface_ip != prev.interface_ip) out.push_back("interface_ip");
   if (next.icecast_interface_ip != prev.icecast_interface_ip) out.push_back("icecast_interface_ip");
   if (next.ptp_domain != prev.ptp_domain) out.push_back("ptp_domain");
-  if (next.http_bind != prev.http_bind) out.push_back("http_bind");
+  if (next.aoip_bind_card != prev.aoip_bind_card) out.push_back("aoip_bind_card");
+  if (next.http_bind_icecast != prev.http_bind_icecast) out.push_back("http_bind_icecast");
+  // while the panel follows the Icecast card, its address is only the card's (already listed)
+  if (next.http_bind != prev.http_bind && !(prev.http_bind_icecast && next.http_bind_icecast)) out.push_back("http_bind");
   if (next.http_port != prev.http_port) out.push_back("http_port");
   if (next.meter_reference_dbfs != prev.meter_reference_dbfs) out.push_back("meter_reference_dbfs");
   if (next.stereotool_web_port_base != prev.stereotool_web_port_base) out.push_back("stereotool_web_port_base");
@@ -911,10 +934,18 @@ std::string write_backup(const std::string& config_path, const EncoderConfig& cu
 struct EncoderHttpServer::Impl {
   EncoderEngine& engine;
   const std::string config_path;
-  // A failed bind leaves an httplib::Server unusable, so start() builds a fresh one (with its
-  // routes, registered once per server) when the previous attempt failed.
-  std::unique_ptr<httplib::Server> server;
-  bool server_used = false;  // a bind was tried on `server`
+  // One httplib::Server per listening address (Bounce Encoder 1.7: 127.0.0.1 and the Icecast
+  // card, say), every one with the same routes. A failed bind leaves an httplib::Server unusable,
+  // so a fresh one is built for every attempt.
+  struct Listener {
+    std::string address;
+    std::unique_ptr<httplib::Server> server;
+    std::thread thread;
+    std::atomic<bool> returned{false};  // the listen thread is past listen_after_bind()
+  };
+  mutable std::mutex listeners_mutex;  // listeners, waiting_address, port
+  std::vector<std::unique_ptr<Listener>> listeners;
+  std::string waiting_address;  // an address that could not be bound yet (the card is not there): retried
   std::mutex sessions_mutex;
   std::shared_ptr<SessionStore> sessions_ = std::make_shared<SessionStore>();  // replaced on a password change
   uint64_t sessions_generation_ = 0;  // counts the replacements (sessions_mutex)
@@ -933,17 +964,53 @@ struct EncoderHttpServer::Impl {
   std::mutex meter_mutex;
   std::shared_ptr<const MeterSnapshot> meter_snapshot_;
   int64_t meter_read_ns = 0;
-  std::atomic<bool> listen_returned{false};  // the listen thread is past listen_after_bind()
   uint16_t port = 0;
 
-  // A stop() right after start() must reach a running server (bam/http/guard.hpp).
-  void wait_listening() const { http::wait_listening(*server, listen_returned); }
+  Impl(EncoderEngine& e, std::string path) : engine(e), config_path(std::move(path)) {}
 
-  Impl(EncoderEngine& e, std::string path) : engine(e), config_path(std::move(path)) { make_server(); }
+  // Binds and starts one more listener. `want_port` 0 picks a free port (then `port` tells which).
+  // Caller holds listeners_mutex.
+  bool add_listener(const std::string& address, uint16_t want_port) {
+    auto l = std::make_unique<Listener>();
+    l->address = address;
+    l->server = make_server();
+    const int bound = want_port == 0 ? l->server->bind_to_any_port(address)
+                                     : (l->server->bind_to_port(address, want_port) ? want_port : -1);
+    if (bound <= 0) return false;
+    port = static_cast<uint16_t>(bound);
+    Listener& m = *l;
+    m.thread = std::thread([&m] {
+      m.server->listen_after_bind();
+      m.returned = true;
+    });
+    // a stop() right after this start must reach a running server (bam/http/guard.hpp)
+    http::wait_listening(*m.server, m.returned);
+    listeners.push_back(std::move(l));
+    return true;
+  }
 
-  void make_server() {
-    server = std::make_unique<httplib::Server>();
-    server_used = false;
+  // Caller does NOT hold listeners_mutex: a request in progress may be waiting for it (panel_json)
+  // while its server thread is joined here.
+  void stop_listeners() {
+    std::vector<std::unique_ptr<Listener>> taken;
+    {
+      std::lock_guard lock(listeners_mutex);
+      taken = std::move(listeners);
+      listeners.clear();
+      waiting_address.clear();
+    }
+    for (auto& l : taken) {
+      if (!l->thread.joinable()) continue;
+      http::wait_listening(*l->server, l->returned);
+      l->server->stop();
+    }
+    for (auto& l : taken)
+      if (l->thread.joinable()) l->thread.join();
+  }
+
+  std::unique_ptr<httplib::Server> make_server() {
+    auto owned = std::make_unique<httplib::Server>();
+    httplib::Server* server = owned.get();
     server->new_task_queue = [] { return new httplib::ThreadPool(kHttpThreads); };
     // Ruling E11: one request per connection, the request allowlist before any body is read, JSON
     // answers for httplib's own refusals (bam/http/guard.hpp). The body limit is 1 MB for every
@@ -960,6 +1027,24 @@ struct EncoderHttpServer::Impl {
           return true;
         });
     routes(*server);
+    return owned;
+  }
+
+  // The panel's addresses for /api/status: where it listens, the port, and the address it waits for.
+  json panel_json() const {
+    std::lock_guard lock(listeners_mutex);
+    json addresses = json::array();
+    for (const auto& l : listeners) addresses.push_back(l->address);
+    json out = {{"port", port}, {"addresses", std::move(addresses)}};
+    if (!waiting_address.empty()) out["waiting_for"] = waiting_address;
+    return out;
+  }
+
+  // The /api/status document: the engine's status and "panel": {port, addresses, waiting_for?}.
+  json status_with_panel() const {
+    json doc = status_json(engine.status());
+    doc["panel"] = panel_json();
+    return doc;
   }
 
   std::shared_ptr<SessionStore> sessions() {
@@ -1056,9 +1141,7 @@ struct EncoderHttpServer::Impl {
                 500);
       return;
     }
-    if (next->http_bind != prev.http_bind || next->http_port != prev.http_port)
-      notices.push_back("Nowy adres panelu (" + next->http_bind + ":" + std::to_string(next->http_port) +
-                        ") zadziała po ponownym uruchomieniu usługi");
+    if (const auto notice = panel_address_notice(prev, *next)) notices.push_back(*notice);
     json out = {{"ok", true},
                 {"issues", json::array()},
                 {"notices", notices},
@@ -1156,6 +1239,8 @@ struct EncoderHttpServer::Impl {
                                             std::to_string(prev.ptp_priority1) + "/" + std::to_string(prev.ptp_priority2) +
                                             ". Zmień je w Ustawieniach, jeśli trzeba."}});
     }
+    // a file written before 1.7.0 has no "aoip_bind_card": this computer keeps its own value
+    if (!file.contains("aoip_bind_card")) next->aoip_bind_card = prev.aoip_bind_card;
     next->ptp_role = prev.ptp_role;
     next->ptp_priority1 = prev.ptp_priority1;
     next->ptp_priority2 = prev.ptp_priority2;
@@ -1190,7 +1275,11 @@ struct EncoderHttpServer::Impl {
                           {"message", "Karta sieciowa Icecast: adresu " + next->icecast_interface_ip +
                                           " nie ma na tym komputerze — zaimportowano wybór „automatycznie”"}});
       next->icecast_interface_ip.clear();
+      sync_http_bind(*next);
     }
+    // "icecast" with the card on "automatycznie" (also after the rule above): the panel is on 127.0.0.1 only
+    if (issues.empty() && panel_waits_for_card(*next))
+      warnings.push_back({{"field", "http_bind"}, {"message", kPanelLocalOnlyWarning}});
     // a preset that is not on this computer does not stop an import (R13): processing comes in off
     if (issues.empty())
       for (const size_t i : stations_missing_preset(*next, prev)) {
@@ -1247,9 +1336,7 @@ struct EncoderHttpServer::Impl {
         plan.preview["errors"] = json::array({{{"field", ""}, {"message", "nie można zapisać konfiguracji: " + err}}});
         return send_json(res, plan.preview, 500);
       }
-      if (plan.next->http_bind != prev.http_bind || plan.next->http_port != prev.http_port)
-        plan.preview["notices"].push_back("Nowy adres panelu (" + plan.next->http_bind + ":" + std::to_string(plan.next->http_port) +
-                                          ") zadziała po ponownym uruchomieniu usługi");
+      if (const auto notice = panel_address_notice(prev, *plan.next)) plan.preview["notices"].push_back(*notice);
       plan.preview["backup"] = backup;
       log_info("Zaimportowano konfigurację" + (backup.empty() ? std::string() : " (kopia poprzedniej: " + backup + ")"));
     }
@@ -1440,6 +1527,9 @@ struct EncoderHttpServer::Impl {
         const json stored = doc["stations"];
         for (const auto& [key, value] : body->items())
           if (key != "password_hash") doc[key] = value;  // the panel password changes only through /api/password
+        // ruling 1.7-R5: a client that sets http_bind without http_bind_icecast (1.6.0 knew no such key)
+        // gets that address: the panel leaves the Icecast card, as the old PUT did
+        if (body->contains("http_bind") && !body->contains("http_bind_icecast")) doc["http_bind_icecast"] = false;
         // a station (matched by id) sent without its "processing" keeps the stored one
         if (doc["stations"].is_array())
           for (json& st : doc["stations"]) {
@@ -1509,7 +1599,7 @@ struct EncoderHttpServer::Impl {
       });
     });
 
-    get("/api/status", kSession, [this](const httplib::Request&, httplib::Response& res) { send_json(res, status_json(engine.status())); });
+    get("/api/status", kSession, [this](const httplib::Request&, httplib::Response& res) { send_json(res, status_with_panel()); });
 
     get("/api/codecs", kSession, [](const httplib::Request&, httplib::Response& res) { send_json(res, codecs_json()); });
 
@@ -1677,7 +1767,7 @@ struct EncoderHttpServer::Impl {
       res.set_header("X-Accel-Buffering", "no");
       res.set_chunked_content_provider("text/event-stream", [this, token = session_cookie(req)](size_t, httplib::DataSink& sink) {
         if (stopping || !sessions()->alive(token, now_ns())) return false;  // alive: an open feed does not extend the session
-        const std::string msg = "event: status\ndata: " + status_json(engine.status()).dump() + "\n\n";
+        const std::string msg = "event: status\ndata: " + status_with_panel().dump() + "\n\n";
         if (!sink.write(msg.data(), msg.size())) return false;
         platform::sleep_ns(kLiveIntervalNs);
         return !stopping.load();
@@ -1747,42 +1837,138 @@ EncoderHttpServer::EncoderHttpServer(EncoderEngine& engine, std::string config_p
 
 EncoderHttpServer::~EncoderHttpServer() { stop(); }
 
+namespace {
+std::string panel_url(const std::string& address, uint16_t port) {
+  return "http://" + (address == "0.0.0.0" ? std::string("127.0.0.1") : address) + ":" + std::to_string(port);
+}
+}  // namespace
+
 bool EncoderHttpServer::start(const std::string& bind, uint16_t port, std::string* error) {
   auto& m = *impl_;
-  if (m.thread.joinable()) {
-    if (error) *error = "panel już działa";
-    return false;
+  {
+    std::lock_guard lock(m.listeners_mutex);
+    if (!m.listeners.empty()) {
+      if (error) *error = "panel już działa";
+      return false;
+    }
+    m.stopping = false;
+    if (!m.add_listener(bind, port)) {
+      if (error) *error = "nie można otworzyć portu panelu " + bind + ":" + std::to_string(port);
+      return false;
+    }
   }
-  if (m.server_used) m.make_server();  // the last attempt failed (or the server was stopped)
-  m.server_used = true;
-  m.stopping = false;
-  const int bound = port == 0 ? m.server->bind_to_any_port(bind) : (m.server->bind_to_port(bind, port) ? port : -1);
-  if (bound <= 0) {
-    if (error) *error = "nie można otworzyć portu panelu " + bind + ":" + std::to_string(port);
-    return false;
-  }
-  m.port = static_cast<uint16_t>(bound);
-  m.listen_returned = false;
-  m.thread = std::thread([&m] {
-    m.server->listen_after_bind();
-    m.listen_returned = true;
-  });
-  m.wait_listening();  // a stop() right after this start must reach a running server
-  log_info("Panel Bounce Encoder dostępny pod http://" + (bind == "0.0.0.0" ? std::string("127.0.0.1") : bind) + ":" +
-           std::to_string(m.port));
+  log_info("Panel Bounce Encoder dostępny pod " + panel_url(bind, m.port));
   return true;
+}
+
+bool EncoderHttpServer::start_panel(const EncoderConfig& cfg, std::string* error) {
+  auto& m = *impl_;
+  const std::vector<std::string> addresses = panel_listen_addresses(cfg);  // [0] is always required
+  bool waiting = false;
+  uint16_t port = 0;
+  {
+    std::lock_guard lock(m.listeners_mutex);
+    if (!m.listeners.empty()) {
+      if (error) *error = "panel już działa";
+      return false;
+    }
+    m.stopping = false;
+    const uint16_t want = static_cast<uint16_t>(cfg.http_port);
+    if (!m.add_listener(addresses[0], want)) {
+      if (error) *error = "nie można otworzyć portu panelu " + addresses[0] + ":" + std::to_string(cfg.http_port);
+      return false;
+    }
+    if (addresses.size() > 1 && !m.add_listener(addresses[1], m.port)) m.waiting_address = addresses[1];
+    waiting = !m.waiting_address.empty();
+    port = m.port;
+  }
+  log_info("Panel Bounce Encoder dostępny pod " + panel_url(addresses[0], port));
+  if (addresses.size() > 1) {
+    if (!waiting)
+      log_info("Panel Bounce Encoder dostępny także pod " + panel_url(addresses[1], port));
+    else
+      log_warning("Panel: adres " + addresses[1] + " nie jest teraz dostępny na tym komputerze (karta sieciowa nie jest podłączona?). Panel działa pod 127.0.0.1, ponawiam próbę co kilka sekund.");
+  } else if (panel_waits_for_card(cfg)) {
+    log_warning("Panel: karta sieciowa Icecast jest ustawiona na „automatycznie”, więc panel jest dostępny tylko na tym komputerze (127.0.0.1). Wybierz kartę sieciową Icecast w Ustawieniach.");
+  }
+  return true;
+}
+
+bool EncoderHttpServer::retry_waiting_address() {
+  auto& m = *impl_;
+  // A listener whose thread ended (its card went away and accept failed) is dead whatever the
+  // card does later: it goes back to the waiting address and is bound again below, like a card
+  // that was not there at start.
+  std::vector<std::unique_ptr<Impl::Listener>> dead;
+  {
+    std::lock_guard lock(m.listeners_mutex);
+    if (m.stopping || m.listeners.empty()) return false;
+    for (auto it = m.listeners.begin(); it != m.listeners.end();) {
+      if (!(*it)->returned) {
+        ++it;
+        continue;
+      }
+      if (m.waiting_address.empty()) m.waiting_address = (*it)->address;
+      dead.push_back(std::move(*it));
+      it = m.listeners.erase(it);
+    }
+  }
+  for (auto& l : dead) {  // the thread has returned: the join is immediate, and the port is free again
+    if (l->thread.joinable()) l->thread.join();
+    log_warning("Panel: nasłuch na " + l->address + " zakończył się (karta sieciowa się rozłączyła?); ponawiam próbę co kilka sekund.");
+  }
+  dead.clear();
+  std::string address;
+  uint16_t port = 0;
+  {
+    std::lock_guard lock(m.listeners_mutex);
+    if (m.stopping || m.waiting_address.empty()) return false;
+    // a card that is still not there: no new httplib::Server is built for nothing every few seconds
+    // 127.x is always this computer (Linux lists only 127.0.0.1 on lo, but binds all of 127/8)
+    if (m.waiting_address.rfind("127.", 0) != 0 && !address_on_this_computer(m.waiting_address)) return false;
+    if (!m.add_listener(m.waiting_address, m.port)) return false;
+    address = std::move(m.waiting_address);
+    m.waiting_address.clear();
+    port = m.port;
+  }
+  log_info("Panel Bounce Encoder dostępny także pod " + panel_url(address, port));
+  return true;
+}
+
+bool EncoderHttpServer::end_listener_for_test(const std::string& address) {
+  auto& m = *impl_;
+  std::lock_guard lock(m.listeners_mutex);
+  for (auto& l : m.listeners) {
+    if (l->address != address) continue;
+    l->server->stop();
+    for (int i = 0; i < 200 && !l->returned; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return l->returned;
+  }
+  return false;
+}
+
+std::vector<std::string> EncoderHttpServer::addresses() const {
+  std::lock_guard lock(impl_->listeners_mutex);
+  std::vector<std::string> out;
+  for (const auto& l : impl_->listeners) out.push_back(l->address);
+  return out;
+}
+
+std::string EncoderHttpServer::waiting_address() const {
+  std::lock_guard lock(impl_->listeners_mutex);
+  return impl_->waiting_address;
 }
 
 void EncoderHttpServer::stop() {
   auto& m = *impl_;
-  if (!m.thread.joinable()) return;
   m.stopping = true;
-  m.wait_listening();
-  m.server->stop();
-  m.thread.join();
+  m.stop_listeners();
 }
 
-uint16_t EncoderHttpServer::port() const { return impl_->port; }
+uint16_t EncoderHttpServer::port() const {
+  std::lock_guard lock(impl_->listeners_mutex);
+  return impl_->port;
+}
 
 // ---- startup configuration ----
 
@@ -1969,6 +2155,7 @@ EncoderConfig startup_config(const std::string& path) {
   if (!backed_up) platform::copy_file(path, path + ".bad");
   EncoderConfig fallback = default_encoder_config();
   fallback.http_bind = "127.0.0.1";  // fail closed: the panel only on this computer
+  fallback.http_bind_icecast = false;
   fallback.password_hash = cfg.password_hash;
   return fallback;
 }

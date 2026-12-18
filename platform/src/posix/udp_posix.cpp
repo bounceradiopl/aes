@@ -74,7 +74,8 @@ void UdpSocket::close() {
   }
 }
 
-std::optional<UdpSocket> UdpSocket::open(uint16_t port, std::string* error) {
+std::optional<UdpSocket> UdpSocket::open(uint16_t port, std::string* error, const std::string& /*local_ip*/) {
+  // local_ip is ignored on purpose (see udp.hpp): the socket stays on 0.0.0.0 to receive multicast.
   int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) {
     if (error) *error = std::string("socket: ") + std::strerror(errno);

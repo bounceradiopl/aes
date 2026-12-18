@@ -97,6 +97,19 @@ using RxSet = std::vector<std::shared_ptr<InputRx>>;
 // hook); empty when none is up.
 std::string default_interface_ip();
 
+// Opens an AoIP receive socket (inputs, PTP, SAP) on the AoIP card: the card's address goes to
+// platform::UdpSocket::open (Windows binds to it, POSIX ignores it; an empty address is 0.0.0.0).
+// One place for all three callers, so a test can see what each of them passes (testing::last_card_open).
+std::optional<platform::UdpSocket> open_card_socket(uint16_t port, std::string* error, const std::string& card_ip);
+
+// EncoderConfig::aoip_bind_card, set by the engine on every apply: false makes open_card_socket
+// pass "" (the 1.6 wildcard bind) whatever card the callers name.
+void set_bind_card(bool on);
+
+// Whether `ip` is an IPv4 address of one of this computer's cards (loopback included); the test
+// hook replaces the interface list.
+bool address_present(const std::string& ip);
+
 // A delay line counted by testing::live_delay_lines().
 std::shared_ptr<DelayLine> make_delay_line();
 // How long a receiver whose socket failed waits before the next attempt (5 s).
@@ -110,6 +123,15 @@ void set_input_retry_ms(int ms);    // retry interval for failed sockets (0 = th
 int input_receivers_freed_on_rx_thread();  // InputRx objects destroyed on the network thread
 // Replaces platform::default_interface_ip() for the automatic interface (empty = the real one).
 void set_default_interface_hook(std::function<std::string()> hook);
+// While on, open_card_socket remembers the card address of its last call per port (on = false forgets all).
+void record_card_opens(bool on);
+// The address the last open_card_socket call for `port` was given ("" is 0.0.0.0), or nullopt when
+// there was none (a caller that skips open_card_socket shows as nullopt).
+std::optional<std::string> last_card_open(uint16_t port);
+// How many times open_card_socket was called for `port` since record_card_opens(true).
+int card_open_count(uint16_t port);
+// Replaces the interface list address_present() reads (empty = the real one).
+void set_address_present_hook(std::function<bool(const std::string&)> hook);
 }  // namespace testing
 
 // The network thread: receives every input of the current set (re-read every pass), dispatching
