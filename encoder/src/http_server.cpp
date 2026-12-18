@@ -1923,6 +1923,8 @@ bool EncoderHttpServer::retry_waiting_address() {
   {
     std::lock_guard lock(m.listeners_mutex);
     if (m.stopping || m.waiting_address.empty()) return false;
+    // a card that is still not there: no new httplib::Server is built for nothing every few seconds
+    if (!address_on_this_computer(m.waiting_address)) return false;
     if (!m.add_listener(m.waiting_address, m.port)) return false;
     address = std::move(m.waiting_address);
     m.waiting_address.clear();

@@ -742,6 +742,7 @@ test("1.4 import preview: what changes, what is switched off, the warnings", () 
     stations: { added: [], changed: [], removed: ["Stara"] } }).map((l) => l.text), ["Stacje usunięte (1): „Stara”"]);
   assert.deepEqual(L.importPreviewLines({ ok: true, stations: { added: [], changed: [], removed: [] } }).map((l) => l.text), ["Stacje bez zmian."]);
   assert.match(L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["interface_ip"] }).map((l) => l.text).join("\n"), /karta sieciowa AoIP/);
+  assert.match(L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["aoip_bind_card"] }).map((l) => l.text).join("\n"), /aoip_bind_card/);
   assert.equal(L.importPreviewLines({ ok: true, stations: {}, settings_changed: ["interface_ip"] }).some((l) => l.kind === "warn" && /karta sieciowa/.test(l.text)), true);
   // errors come first and no "no changes" line is added next to them
   const bad = L.importPreviewLines({ ok: false, errors: [{ field: "stations", message: "to nie jest plik konfiguracji Bounce Encoder" }],
