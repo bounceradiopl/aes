@@ -123,6 +123,7 @@ struct Fixture {
     be::EncoderConfig cfg = be::default_encoder_config();
     cfg.interface_ip = kLoopback;  // tests never join groups on a real network
     cfg.http_bind = kLoopback;
+    cfg.http_bind_icecast = false;  // the product default follows the Icecast card; these tests bind 127.0.0.1 themselves
     std::string err;
     REQUIRE(be::save_config_file(config_path, cfg, &err));
     REQUIRE_MESSAGE(engine.start(cfg, &err), err);
@@ -651,7 +652,8 @@ TEST_CASE("encoder service: startup configuration") {
     const std::string path = unique_path("start");
     const be::EncoderConfig c = be::load_startup_config(path);
     CHECK(c.http_port == 8070);
-    CHECK(c.http_bind == "0.0.0.0");  // the product default; tests bind 127.0.0.1 themselves
+    CHECK(c.http_bind_icecast);  // the product default (1.7): the panel on the Icecast card, 127.0.0.1 while it is automatic
+    CHECK(c.http_bind == "127.0.0.1");
     CHECK(exists(path));
     std::remove(path.c_str());
   }
@@ -4013,6 +4015,240 @@ TEST_CASE("encoder HTTP: an import with no configuration file path writes no bac
     CHECK_MESSAGE(e.path().filename().string().rfind(".bak-", 0) != 0, e.path().string());
   server.stop();
   engine.stop();
+}
+
+namespace {
+// A server started the way the service starts it (start_panel) on a free port, with its own engine.
+struct PanelRig {
+  be::EncoderEngine engine{http_engine_options("")};
+  be::EncoderHttpServer server{engine, ""};
+  be::EncoderConfig cfg = be::default_encoder_config();
+
+  PanelRig(bool follow_icecast, const std::string& bind, const std::string& card, uint16_t port = 0) {
+    cfg.interface_ip = kLoopback;  // the engine's own card: loopback only
+    cfg.http_bind_icecast = follow_icecast;
+    cfg.http_bind = bind;
+    cfg.icecast_interface_ip = card;
+    cfg.http_port = port;
+    be::sync_http_bind(cfg);
+    std::string err;
+    REQUIRE_MESSAGE(engine.start(cfg, &err), err);
+    REQUIRE_MESSAGE(server.start_panel(cfg, &err), err);
+  }
+  ~PanelRig() {
+    server.stop();
+    engine.stop();
+  }
+  bool answers(const std::string& address) {
+    httplib::Client client(address, server.port());
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(5, 0);
+    auto r = client.Get("/api/health");
+    return r && r->status == 200;
+  }
+  json status() {
+    httplib::Client client(kLoopback, server.port());
+    client.set_read_timeout(10, 0);
+    auto setup = client.Post("/api/setup", json{{"password", kPassword}}.dump(), "application/json");
+    REQUIRE(setup);
+    const std::string cookie = setup->get_header_value("Set-Cookie");
+    auto r = client.Get("/api/status", httplib::Headers{{"Cookie", cookie.substr(0, cookie.find(';'))}});
+    REQUIRE(r);
+    REQUIRE(r->status == 200);
+    return json::parse(r->body);
+  }
+};
+}  // namespace
+
+TEST_CASE("encoder HTTP: the panel on the Icecast card also answers on 127.0.0.1") {
+  PanelRig rig(true, "127.0.0.1", kLoopback);  // the card is this computer's loopback
+  CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback});
+  CHECK(rig.server.waiting_address().empty());
+  CHECK(rig.answers(kLoopback));
+  const json s = rig.status();
+  CHECK(s["panel"]["port"] == rig.server.port());
+  CHECK(s["panel"]["addresses"] == json::array({kLoopback}));
+  CHECK_FALSE(s["panel"].contains("waiting_for"));
+}
+
+TEST_CASE("encoder HTTP: the panel on the Icecast card while the card is automatic listens on 127.0.0.1 only") {
+  PanelRig rig(true, "127.0.0.1", "");
+  CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback});
+  CHECK(rig.server.waiting_address().empty());  // nothing to wait for: no card is chosen
+  CHECK_FALSE(rig.server.retry_waiting_address());
+  CHECK(rig.answers(kLoopback));
+  CHECK(rig.status()["panel"]["addresses"] == json::array({kLoopback}));
+  bool logged = false;
+  for (const bam::LogEntry& e : bam::Logger::instance().recent(200))
+    logged |= e.level == bam::LogLevel::Warning && e.message.find("automatycznie") != std::string::npos &&
+              e.message.find("127.0.0.1") != std::string::npos;
+  CHECK(logged);
+}
+
+TEST_CASE("encoder HTTP: a panel card that is not on this computer leaves 127.0.0.1 up and is retried") {
+  PanelRig rig(true, "192.0.2.1", "192.0.2.1");  // TEST-NET-1: no card here has it
+  CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback});
+  CHECK(rig.server.waiting_address() == "192.0.2.1");
+  CHECK(rig.answers(kLoopback));
+  CHECK_FALSE(rig.server.retry_waiting_address());  // still not there
+  CHECK(rig.server.waiting_address() == "192.0.2.1");
+  CHECK(rig.status()["panel"]["waiting_for"] == "192.0.2.1");
+  bool logged = false;
+  for (const bam::LogEntry& e : bam::Logger::instance().recent(200))
+    logged |= e.level == bam::LogLevel::Warning && e.message.find("192.0.2.1") != std::string::npos &&
+              e.message.find("ponawiam") != std::string::npos;
+  CHECK(logged);
+}
+
+TEST_CASE("encoder HTTP: 127.0.0.1 is the only listener of a configuration that names it") {
+  PanelRig rig(false, "127.0.0.1", "10.1.2.3");
+  CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback});
+  CHECK(rig.answers(kLoopback));
+}
+
+#ifdef __linux__
+// Only Linux has all of 127.0.0.0/8 on the loopback interface.
+TEST_CASE("encoder HTTP: another address and 127.0.0.1 both answer; a busy address comes up when it is free") {
+  {
+    PanelRig rig(false, "127.0.0.2", "");  // a specific address: and 127.0.0.1
+    CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback, "127.0.0.2"});
+    CHECK(rig.answers(kLoopback));
+    CHECK(rig.answers("127.0.0.2"));
+  }
+  {
+    PanelRig rig(true, "127.0.0.1", "127.0.0.2");  // the Icecast card is 127.0.0.2
+    CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback, "127.0.0.2"});
+    CHECK(rig.answers(kLoopback));
+    CHECK(rig.answers("127.0.0.2"));
+    CHECK(rig.status()["panel"]["addresses"] == json::array({kLoopback, "127.0.0.2"}));
+  }
+  // 127.0.0.2:<port> is in use when the panel starts: 127.0.0.1 is up, the card is retried
+  httplib::Server blocker;
+  const int port = blocker.bind_to_any_port("127.0.0.2");
+  REQUIRE(port > 0);
+  std::thread blocking([&] { blocker.listen_after_bind(); });
+  while (!blocker.is_running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  {
+    PanelRig rig(true, "127.0.0.1", "127.0.0.2", static_cast<uint16_t>(port));
+    CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback});
+    CHECK(rig.server.waiting_address() == "127.0.0.2");
+    CHECK(rig.answers(kLoopback));
+    CHECK_FALSE(rig.server.retry_waiting_address());
+    blocker.stop();
+    blocking.join();
+    CHECK(rig.server.retry_waiting_address());
+    CHECK(rig.server.addresses() == std::vector<std::string>{kLoopback, "127.0.0.2"});
+    CHECK(rig.server.waiting_address().empty());
+    CHECK(rig.answers("127.0.0.2"));
+  }
+  if (blocking.joinable()) {
+    blocker.stop();
+    blocking.join();
+  }
+}
+#endif
+
+TEST_CASE("encoder HTTP: the address change notice follows the Icecast card; the status shows the panel's addresses") {
+  Fixture f;  // 127.0.0.1, not following the card
+  f.setup_and_login();
+  const json s = f.get("/api/status");
+  CHECK(s["panel"]["port"] == f.server->port());
+  CHECK(s["panel"]["addresses"] == json::array({kLoopback}));
+
+  // to the Icecast card (automatic): the same listeners, no notice
+  auto r = f.put("/api/config", {{"http_bind_icecast", true}});
+  REQUIRE(r);
+  CHECK_MESSAGE(r->status == 200, r->body);
+  CHECK(json::parse(r->body)["notices"].empty());
+  CHECK(f.file()["http_bind_icecast"] == true);
+  CHECK(f.file()["http_bind"] == kLoopback);  // always an address, for a 1.6.0 reader
+  // another card while the panel follows it: the panel moves after a restart
+  r = f.put("/api/config", {{"icecast_interface_ip", kLoopback}});
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  CHECK(f.engine.config().http_bind == kLoopback);
+  // every card: a new address
+  r = f.put("/api/config", {{"http_bind_icecast", false}, {"http_bind", "0.0.0.0"}});
+  REQUIRE(r);
+  CHECK(r->status == 200);
+  json body = json::parse(r->body);
+  REQUIRE(body["notices"].size() == 1);
+  CHECK(body["notices"][0].get<std::string>().find("Nowy adres panelu (0.0.0.0:") == 0);
+  CHECK(f.file()["http_bind_icecast"] == false);
+  CHECK(f.file()["http_bind"] == "0.0.0.0");
+  // back to the card: 127.0.0.1 and the card's address (the same here: one address)
+  r = f.put("/api/config", {{"http_bind_icecast", true}});
+  REQUIRE(r);
+  body = json::parse(r->body);
+  REQUIRE(body["notices"].size() == 1);
+  CHECK(body["notices"][0].get<std::string>().find("zadziała po ponownym uruchomieniu usługi") != std::string::npos);
+  // the card is automatic again: the panel is on this computer only, and the notice says why
+  r = f.put("/api/config", {{"http_bind", "0.0.0.0"}, {"http_bind_icecast", false}});
+  REQUIRE(r);
+  r = f.put("/api/config", {{"http_bind_icecast", true}, {"icecast_interface_ip", ""}});
+  REQUIRE(r);
+  body = json::parse(r->body);
+  REQUIRE(body["notices"].size() == 1);
+  CHECK(body["notices"][0].get<std::string>().find("automatycznie") != std::string::npos);
+}
+
+TEST_CASE("encoder HTTP: an import with the panel on the Icecast card says when it will be on 127.0.0.1 only") {
+  Fixture f;
+  f.setup_and_login();
+  json file = json::parse(f.client->Get("/api/config/export?secrets=1", f.auth)->body);
+  CHECK(file.contains("http_bind_icecast"));
+
+  // a card of this computer: no warning about the panel
+  file["http_bind_icecast"] = true;
+  file["icecast_interface_ip"] = kLoopback;
+  auto r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  json p = json::parse(r->body);
+  CHECK(p["ok"] == true);
+  CHECK(p["warnings"].empty());
+  CHECK(p["settings_changed"] == json::array({"icecast_interface_ip", "http_bind_icecast"}));
+
+  // a card of another computer: automatic, with the warning, and the panel on 127.0.0.1 only
+  file["icecast_interface_ip"] = "192.0.2.1";
+  file["http_bind"] = "192.0.2.1";
+  r = f.client->Post("/api/config/import?dry_run=1", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  p = json::parse(r->body);
+  CHECK(p["ok"] == true);
+  REQUIRE(p["warnings"].size() == 2);
+  CHECK(p["warnings"][0]["field"] == "icecast_interface_ip");
+  CHECK(p["warnings"][1]["field"] == "http_bind");
+  CHECK(p["warnings"][1]["message"] ==
+        "Panel będzie dostępny tylko na tym komputerze (127.0.0.1), dopóki nie wybierzesz karty sieciowej Icecast.");
+  r = f.client->Post("/api/config/import", f.auth, file.dump(), "application/json");
+  REQUIRE(r);
+  CHECK_MESSAGE(r->status == 200, r->body);
+  CHECK(f.engine.config().http_bind_icecast);
+  CHECK(f.engine.config().icecast_interface_ip.empty());
+  CHECK(f.engine.config().http_bind == kLoopback);
+  CHECK(f.file()["http_bind"] == kLoopback);
+
+  // a 1.6 file: 0.0.0.0 with a card chosen becomes "follow the card"
+  REQUIRE(f.put("/api/config", {{"http_bind_icecast", false}, {"http_bind", "0.0.0.0"}})->status == 200);
+  json old = {{"version", 1}, {"http_bind", "0.0.0.0"}, {"icecast_interface_ip", kLoopback}, {"stations", json::array()}};
+  r = f.client->Post("/api/config/import?dry_run=1", f.auth, old.dump(), "application/json");
+  REQUIRE(r);
+  REQUIRE_MESSAGE(r->status == 200, r->body);
+  p = json::parse(r->body);
+  CHECK(p["warnings"].empty());
+  const json changed = p["settings_changed"];
+  CHECK(std::find(changed.begin(), changed.end(), "http_bind_icecast") != changed.end());
+}
+
+TEST_CASE("encoder HTTP: the export carries the panel choice") {
+  Fixture f;
+  f.setup_and_login();
+  CHECK(f.get("/api/config")["http_bind_icecast"] == false);
+  const json e = f.get("/api/config/export");
+  CHECK(e["http_bind_icecast"] == false);
+  CHECK(e["http_bind"] == kLoopback);
 }
 
 #endif  // BAM_WITH_CODECS

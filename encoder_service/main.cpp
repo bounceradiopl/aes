@@ -114,13 +114,24 @@ int run(const std::string& config_path, bool protect, const std::string& dir_err
     return 1;
   }
   // the tray reads the panel address from public\panel.json: config.json is for administrators and
-  // the service only (paths.hpp)
-  if (!be::write_panel_file(be::panel_file_path(config_path), cfg.http_bind, cfg.http_port, &err))
+  // the service only (paths.hpp). The panel always listens on 127.0.0.1 too (1.7), so the tray
+  // gets that whenever the panel follows the Icecast card.
+  const std::string tray_address = cfg.http_bind_icecast ? "127.0.0.1" : cfg.http_bind;
+  if (!be::write_panel_file(be::panel_file_path(config_path), tray_address, cfg.http_port, &err))
     bam::log_warning("Nie można zapisać adresu panelu dla ikony w zasobniku: " + err);
   be::EncoderHttpServer http(engine, config_path);
-  if (!http.start(cfg.http_bind, static_cast<uint16_t>(cfg.http_port), &err))
-    bam::log_error(err + " (strumienie działają dalej, panel niedostępny)");
-  while (!stop) bam::platform::sleep_ns(100'000'000);
+  if (!http.start_panel(cfg, &err)) bam::log_error(err + " (strumienie działają dalej, panel niedostępny)");
+  // the Icecast card (or the chosen address) that was not there at start: tried again like the streams
+  constexpr int64_t kPanelRetryNs = 5'000'000'000;
+  int64_t since_retry_ns = 0;
+  while (!stop) {
+    bam::platform::sleep_ns(100'000'000);
+    since_retry_ns += 100'000'000;
+    if (since_retry_ns >= kPanelRetryNs) {
+      since_retry_ns = 0;
+      http.retry_waiting_address();
+    }
+  }
   http.stop();
   engine.stop();
   if (const int left = be::stereotool_threads_left_behind(); left > 0)
