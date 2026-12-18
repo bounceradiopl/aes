@@ -33,9 +33,9 @@ After the 1.6.0 Windows VM test the owner asked to narrow two things:
    - The service's fail-closed fallback (`http_bind` = 127.0.0.1 on a bad config) stays; it also sets `http_bind_icecast` = false.
    - **Representation (ruling 1.7-R3).** `http_bind` always stays an IPv4 literal, so a 1.6.0 rollback keeps the file (1.6.0 rejects a non-IPv4 `http_bind` and would discard the whole config). The choice is a new bool `http_bind_icecast` (file and API key, default true). While it is true, `http_bind` is derived: the Icecast card address, or "127.0.0.1" when the card is automatic. After a rollback 1.6.0 reads that address and the panel stays on it. A file that has the key is never migrated. A PUT of `http_bind` alone is ignored while the flag is true; the panel sends both fields. The status documents (`/api/status`, `/api/live`) carry `"panel": {port, addresses[], waiting_for?}`.
 3. **Firewall (installer).** Replace the single rule "Bounce Encoder" (program, dir=in, any protocol, profile=any) with two program-scoped inbound rules for `$INSTDIR\BounceEncoder.exe`, both still profile=any (Windows often classifies AoIP networks as Public):
-   - „Bounce Encoder (AoIP UDP)”: protocol=UDP, remoteip=LocalSubnet;
+   - „Bounce Encoder (AoIP UDP)”: protocol=UDP, any remote address (ruling 1.7-R6: remoteip=LocalSubnet would silence sources on the same switch in another subnet, e.g. 169.254 Dante; the UDP narrowing is the Windows bind to the AoIP card);
    - „Bounce Encoder (panel TCP)”: protocol=TCP, any remote address; the panel's own bind (point 2) does the narrowing.
-   - Install deletes the old single rule and both new ones before adding, so upgrades are clean. Uninstall deletes all three.
+   - Install deletes only the old single rule; each new rule is added when missing, else its program path is updated and it is enabled (ruling 1.7-R8: a manual narrowing survives an update). Uninstall deletes all three.
 4. **Version** 1.7.0, docs: ch.4 (Adres panelu, the new option, the migration), ch.2 and ch.12/15/17 firewall text, troubleshooting rows, ENCODER-TESTING new tests, README.
 
 ## Testing
@@ -44,4 +44,4 @@ After the 1.6.0 Windows VM test the owner asked to narrow two things:
 - **Encoder:** the inputs, PTP and SAP pass `interface_ip` (focused tests; all on 127.0.0.1).
 - **Config:** migration table, default, round trip, import rule.
 - **HTTP:** with the choice and card 127.0.0.1 the panel answers on 127.0.0.1. Add a test with a second local address only where the OS has one (Linux 127.0.0.2). The always-on 127.0.0.1 listener is tested, and the automatic card gives 127.0.0.1 only.
-- **Installer:** a makensis smoke test. In the VM: install, `netsh advfirewall firewall show rule name=all` shows the two rules with UDP/LocalSubnet and TCP, and the old rule is gone after an upgrade from 1.6.0.
+- **Installer:** a makensis smoke test. In the VM: install, `netsh advfirewall firewall show rule name=all` shows the two rules (UDP, TCP), and the old rule is gone after an upgrade from 1.6.0.
