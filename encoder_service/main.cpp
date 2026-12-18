@@ -114,9 +114,10 @@ int run(const std::string& config_path, bool protect, const std::string& dir_err
     return 1;
   }
   // the tray reads the panel address from public\panel.json: config.json is for administrators and
-  // the service only (paths.hpp). The panel always listens on 127.0.0.1 too (1.7), so the tray
-  // gets that whenever the panel follows the Icecast card.
-  const std::string tray_address = cfg.http_bind_icecast ? "127.0.0.1" : cfg.http_bind;
+  // the service only (paths.hpp). The panel always listens on 127.0.0.1 too (1.7), so the tray gets
+  // the first listen address ("127.0.0.1", or "0.0.0.0" which the tray reads as 127.0.0.1): it works
+  // while a specific address still waits for its card.
+  const std::string tray_address = be::panel_listen_addresses(cfg).front();
   if (!be::write_panel_file(be::panel_file_path(config_path), tray_address, cfg.http_port, &err))
     bam::log_warning("Nie można zapisać adresu panelu dla ikony w zasobniku: " + err);
   be::EncoderHttpServer http(engine, config_path);

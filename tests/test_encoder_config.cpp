@@ -2245,6 +2245,7 @@ TEST_CASE("encoder config: the addresses the panel listens on") {
       {true, "ignored", "10.1.2.3", {"127.0.0.1", "10.1.2.3"}},
       {true, "ignored", "", {"127.0.0.1"}},  // the card is automatic: this computer only
       {true, "ignored", "127.0.0.1", {"127.0.0.1"}},
+      {true, "ignored", "0.0.0.0", {"0.0.0.0"}},  // a hand-edited card: one wildcard listener, not two on one port
       {false, "0.0.0.0", "10.1.2.3", {"0.0.0.0"}},  // every card, 127.0.0.1 included: one listener
       {false, "0.0.0.0", "", {"0.0.0.0"}},
       {false, "10.9.8.7", "10.1.2.3", {"127.0.0.1", "10.9.8.7"}},  // a specific address: and 127.0.0.1

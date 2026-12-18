@@ -875,6 +875,7 @@ std::vector<std::string> panel_listen_addresses(const EncoderConfig& c) {
   if (c.http_bind_icecast) extra = c.icecast_interface_ip;
   else if (c.http_bind == "0.0.0.0") return {"0.0.0.0"};
   else extra = c.http_bind;
+  if (extra == "0.0.0.0") return {"0.0.0.0"};  // 127.0.0.1 is part of it: never two listeners on one port
   std::vector<std::string> out = {kLoopback};
   if (!extra.empty() && extra != kLoopback && parse_ipv4(extra)) out.push_back(extra);
   return out;
