@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 
@@ -27,8 +28,19 @@ std::atomic<int> g_freed_on_rx{0};  // InputRx destroyed on a network thread (mu
 thread_local bool t_rx_thread = false;
 std::mutex g_iface_hook_m;
 std::function<std::string()> g_iface_hook;  // test hook for default_interface_ip()
+std::mutex g_card_opens_m;
+bool g_record_card_opens = false;         // test hook
+std::map<uint16_t, std::string> g_card_opens;  // test hook: port -> the card address of the last open
 constexpr int64_t kRetryNs = 5'000'000'000;
 }  // namespace
+
+std::optional<platform::UdpSocket> open_card_socket(uint16_t port, std::string* error, const std::string& card_ip) {
+  {
+    std::lock_guard lock(g_card_opens_m);
+    if (g_record_card_opens) g_card_opens[port] = card_ip;
+  }
+  return platform::UdpSocket::open(port, error, card_ip);
+}
 
 int64_t input_retry_ns() {
   const int ms = g_retry_ms.load();
@@ -62,6 +74,17 @@ namespace testing {
 int live_input_receivers() { return g_live_rx.load(); }
 int live_delay_lines() { return g_live_lines.load(); }
 void fail_next_input_opens(int n) { g_fail_opens.store(n); }
+void record_card_opens(bool on) {
+  std::lock_guard lock(g_card_opens_m);
+  g_record_card_opens = on;
+  g_card_opens.clear();
+}
+std::optional<std::string> last_card_open(uint16_t port) {
+  std::lock_guard lock(g_card_opens_m);
+  const auto it = g_card_opens.find(port);
+  if (it == g_card_opens.end()) return std::nullopt;
+  return it->second;
+}
 void set_input_retry_ms(int ms) { g_retry_ms.store(ms); }
 int input_receivers_freed_on_rx_thread() { return g_freed_on_rx.load(); }
 void set_default_interface_hook(std::function<std::string()> hook) {
@@ -105,7 +128,7 @@ std::shared_ptr<InputRx> make_input_rx(const InputConfig& in, const std::string&
     err = "błąd testowy";
   } else {
     // Windows binds to the AoIP card (empty iface: 0.0.0.0); POSIX ignores the address
-    sock = platform::UdpSocket::open(s.port, &err, iface);
+    sock = open_card_socket(s.port, &err, iface);
   }
   if (!sock) {
     rx->error = "gniazdo odbiorcze: " + err;

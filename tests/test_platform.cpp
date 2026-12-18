@@ -171,6 +171,34 @@ TEST_CASE("open on Windows binds to the given local address") {
   CHECK_FALSE(foreign);
   CHECK(err.find("203.0.113.77") != std::string::npos);
 }
+
+// The spec's negative test: a socket bound to one local address does not see a datagram that was sent
+// to another local address. Windows has all of 127.0.0.0/8 on the loopback adapter, so 127.0.0.2 stands
+// in for "another card". A wildcard socket on the same port is the control: it is what BounceAES Master
+// has (0.0.0.0, same port, address reuse), and it must get the datagram for 127.0.0.2, which shows that
+// the datagram was deliverable and that the bound socket's silence is the bind. Port 15007 is private.
+TEST_CASE("open on Windows with a local address does not see a datagram sent to another local address") {
+  constexpr uint16_t kPort = 15007;
+  std::string err;
+  auto bound = bp::UdpSocket::open(kPort, &err, "127.0.0.1");
+  REQUIRE_MESSAGE(bound, err);
+  auto wildcard = bp::UdpSocket::open(kPort, &err);
+  REQUIRE_MESSAGE(wildcard, err);
+  auto tx = bp::UdpSocket::open(0, &err);
+  REQUIRE_MESSAGE(tx, err);
+  std::vector<uint8_t> buf(16);
+
+  // to the other address: only the wildcard socket gets it
+  const std::vector<uint8_t> other = {2, 2, 2};
+  REQUIRE(tx->send_to(other, "127.0.0.2", kPort));
+  CHECK_MESSAGE(recv_with_timeout(*wildcard, buf, 1000) == 3, "the control socket got nothing: 127.0.0.2 is not usable here");
+  CHECK_MESSAGE(recv_with_timeout(*bound, buf, 300) == -1, "the socket bound to 127.0.0.1 got a datagram sent to 127.0.0.2");
+
+  // to its own address: it gets it
+  const std::vector<uint8_t> own = {1, 1};
+  REQUIRE(tx->send_to(own, "127.0.0.1", kPort));
+  CHECK(recv_with_timeout(*bound, buf, 1000) == 2);
+}
 #else
 TEST_CASE("open on POSIX ignores the local address") {
   std::string err;

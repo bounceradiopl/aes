@@ -10,6 +10,7 @@
 #include "bam/log.hpp"
 #include "bam/platform/time.hpp"
 #include "bam/platform/udp.hpp"
+#include "engine_internal.hpp"  // open_card_socket
 
 namespace bam::encoder::detail {
 
@@ -115,7 +116,7 @@ void Aes67Sap::run() {
         continue;
       }
       std::string err;
-      sock = platform::UdpSocket::open(kSapPort, &err, iface);
+      sock = open_card_socket(kSapPort, &err, iface);
       if (sock && !sock->join(kSapGroup, iface, "", &err)) sock.reset();
       if (!sock) {
         if (!warned) log_warning("SAP niedostępny: " + err);
